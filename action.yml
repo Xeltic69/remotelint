@@ -1,0 +1,82 @@
+name: remotelint
+description: Install a prebuilt remotelint (static exploit linter for Roblox remote handlers) and optionally run it.
+author: Xeltic69
+branding:
+  icon: shield
+  color: red
+inputs:
+  version:
+    description: >-
+      remotelint version to install, e.g. 0.4.1. Empty (default): the version
+      of the action ref you use, so `Xeltic69/remotelint@v0.4.1` installs 0.4.1.
+    required: false
+    default: ''
+  args:
+    description: >-
+      Arguments for a remotelint run after installing, e.g.
+      `src --format sarif --output remotelint.sarif`. Empty (default): only
+      install and put remotelint on PATH.
+    required: false
+    default: ''
+outputs:
+  version:
+    description: The installed remotelint version.
+    value: ${{ steps.install.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - name: Install remotelint
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        version="${INPUT_VERSION#v}"
+        if [ -z "$version" ]; then
+          version=$(grep -m1 '^version' "$ACTION_PATH/Cargo.toml" | cut -d'"' -f2)
+        fi
+        case "$RUNNER_OS" in
+          Windows) os=windows ;;
+          macOS) os=macos ;;
+          Linux) os=linux ;;
+          *) echo "::error::remotelint: unsupported runner OS $RUNNER_OS"; exit 1 ;;
+        esac
+        case "$RUNNER_ARCH" in
+          X64) arch=x86_64 ;;
+          ARM64) arch=aarch64 ;;
+          *) echo "::error::remotelint: unsupported runner architecture $RUNNER_ARCH"; exit 1 ;;
+        esac
+        # No Windows Arm build: Windows 11 on Arm runs the x86_64 binary emulated.
+        if [ "$os" = windows ]; then arch=x86_64; fi
+        name="remotelint-$version-$os-$arch.zip"
+        base="https://github.com/Xeltic69/remotelint/releases/download/v$version"
+        dir="$RUNNER_TEMP/remotelint-$version-$os-$arch"
+        mkdir -p "$dir"
+        cd "$dir"
+        curl -fsSL --retry 3 -o "$name" "$base/$name"
+        curl -fsSL --retry 3 -o sha256sums.txt "$base/remotelint-$version-sha256sums.txt"
+        grep -F " $name" sha256sums.txt > check.txt
+        if command -v sha256sum > /dev/null; then sha256sum -c check.txt; else shasum -a 256 -c check.txt; fi
+        if [ "$os" = windows ]; then
+          pwsh -NoProfile -Command "Expand-Archive -Force -Path '$name' -DestinationPath ."
+          cygpath -w "$dir" >> "$GITHUB_PATH"
+        else
+          unzip -o -q "$name"
+          chmod +x remotelint
+          echo "$dir" >> "$GITHUB_PATH"
+        fi
+        ./remotelint --version
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
+    - name: Run remotelint
+      if: inputs.args != ''
+      shell: bash
+      env:
+        INPUT_ARGS: ${{ inputs.args }}
+        REMOTELINT_DIR: ${{ steps.install.outputs.dir }}
+      run: |
+        set -f
+        # Word splitting of the arguments is intended; globbing is off.
+        "$REMOTELINT_DIR/remotelint" $INPUT_ARGS

@@ -10,11 +10,19 @@ permissions:
 jobs:
   remotelint:
     runs-on: ubuntu-latest
+    env:
+      REMOTELINT_VERSION: 0.4.1
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Prebuilt static Linux binary from the GitHub release: no Rust toolchain,
+      # no compile step. Alternative: `uses: Xeltic69/remotelint@v0.4.1`
+      # (see the README), which also verifies the release checksum.
       - name: Install remotelint
-        run: cargo install --git https://github.com/Xeltic69/remotelint --tag v0.4.0 --locked
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/remotelint.zip" \
+            "https://github.com/Xeltic69/remotelint/releases/download/v$REMOTELINT_VERSION/remotelint-$REMOTELINT_VERSION-linux-x86_64.zip"
+          unzip -q "$RUNNER_TEMP/remotelint.zip" -d "$RUNNER_TEMP/remotelint"
+          echo "$RUNNER_TEMP/remotelint" >> "$GITHUB_PATH"
       - name: Run remotelint
         # --fail-on never: let code scanning decide; drop it to fail the job on findings.
         run: remotelint src --format sarif --output remotelint.sarif --fail-on never

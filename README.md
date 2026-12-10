@@ -17,7 +17,7 @@ DataStore, purchase and position sinks, costly handlers without a rate limit,
 and server-side `InvokeClient`. It is a Rust library and CLI with text, JSON
 and SARIF 2.1.0 output, so findings show up in GitHub code scanning.
 
-Status: **alpha** (v0.4.0). Heuristic, syntactic analysis; see
+Status: **alpha** (v0.4.1). Heuristic, syntactic analysis; see
 [Limitations](#limitations) and the [real-world check](#tested-against).
 
 ## Why this exists / what exists already
@@ -40,10 +40,37 @@ remotelint fills the gap with a small CI-friendly static check. It complements
 
 ## Install
 
-From GitHub (not published to crates.io):
+Every [release](https://github.com/Xeltic69/remotelint/releases) has prebuilt
+binaries, no Rust needed: Windows x86_64, Linux x86_64 and aarch64 (static
+musl builds), macOS x86_64 and aarch64 (Apple silicon). Each is a zip named
+`remotelint-<version>-<os>-<arch>.zip` with the binary at its root, plus a
+`remotelint-<version>-sha256sums.txt`.
+
+**[Rokit](https://github.com/rojo-rbx/rokit)** (recommended for Roblox
+projects; pins the version in `rokit.toml`):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.4.0
+rokit add Xeltic69/remotelint
+```
+
+**[Aftman](https://github.com/LPGhatguy/aftman)** (archived; Rokit is its
+successor and reads `aftman.toml`):
+
+```sh
+aftman add Xeltic69/remotelint
+```
+
+**Direct download:** pick the zip for your system from the
+[latest release](https://github.com/Xeltic69/remotelint/releases/latest),
+unzip it and put `remotelint` (`remotelint.exe` on Windows) on your `PATH`.
+
+**GitHub Actions:** see [GitHub Actions and code scanning](#github-actions-and-code-scanning).
+
+**From source** with Cargo (not published to crates.io; requires Rust 1.85+,
+edition 2024):
+
+```sh
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.4.1 --locked
 ```
 
 As a library:
@@ -51,8 +78,6 @@ As a library:
 ```sh
 cargo add --git https://github.com/Xeltic69/remotelint remotelint
 ```
-
-Requires Rust 1.85+ (edition 2024).
 
 ## Quickstart
 
@@ -238,9 +263,24 @@ See [`examples/library.rs`](examples/library.rs) (`cargo run --example library`)
 ## GitHub Actions and code scanning
 
 [`examples/github-actions-sarif.yml`](examples/github-actions-sarif.yml)
-installs remotelint, writes SARIF and uploads it with
-`github/codeql-action/upload-sarif`. Rules carry a `security-severity`
-property so GitHub shows severities.
+downloads the prebuilt Linux binary (no Rust toolchain or compile step),
+writes SARIF and uploads it with `github/codeql-action/upload-sarif`. Rules
+carry a `security-severity` property so GitHub shows severities.
+
+The repository is also a composite action that installs the release binary
+for the runner (Linux, macOS or Windows; x86_64 or arm64), checks it against
+the release checksums and puts it on `PATH`:
+
+```yaml
+- uses: Xeltic69/remotelint@v0.4.1
+  with:
+    # optional: run remotelint right away; omit to only install it
+    args: src --format sarif --output remotelint.sarif --fail-on never
+```
+
+Inputs: `version` (default: the version of the ref you use, `0.4.1` for
+`@v0.4.1`) and `args`. Output: `version`. Pin a release tag; there is no
+moving `v0` tag.
 
 ## Supported specs and formats
 

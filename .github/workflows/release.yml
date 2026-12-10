@@ -1,0 +1,176 @@
+# Builds prebuilt remotelint binaries and attaches them to the GitHub release.
+#
+# Asset names follow remotelint-<version>-<os>-<arch>.zip with the binary at
+# the zip root, so Rokit and Aftman pick the right asset by name:
+# - Rokit matches OS keywords ("windows", "macos", "linux") and arch keywords
+#   ("x86_64", "aarch64") as substrings, and reads .zip archives:
+#   https://github.com/rojo-rbx/rokit/blob/c8f279983046739d3a80a2d5fe976da08d26add7/lib/descriptor/os.rs
+#   https://github.com/rojo-rbx/rokit/blob/c8f279983046739d3a80a2d5fe976da08d26add7/lib/descriptor/arch.rs
+#   https://github.com/rojo-rbx/rokit/blob/c8f279983046739d3a80a2d5fe976da08d26add7/lib/sources/artifact/format.rs
+# - Aftman only considers assets ending in .zip, matches the same keywords and
+#   installs the zip entry named exactly "remotelint" / "remotelint.exe":
+#   https://github.com/LPGhatguy/aftman/blob/138e9b359d597fe64c93ecca0f1b347ef7f91703/src/tool_source/github.rs
+#   https://github.com/LPGhatguy/aftman/blob/138e9b359d597fe64c93ecca0f1b347ef7f91703/src/tool_source/mod.rs
+#   https://github.com/LPGhatguy/aftman/blob/138e9b359d597fe64c93ecca0f1b347ef7f91703/src/tool_storage.rs
+#
+# Pull requests that touch this file run the build and packaging jobs as a dry
+# run; only a pushed v* tag publishes.
+name: Release
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - action.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    name: build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            native: true
+          # musl: static binaries that run on any Linux distribution.
+          - platform: linux-x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            native: true
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            native: true
+          # macos-latest is Apple silicon; the x86_64 build is cross-compiled
+          # there and cannot be smoke-tested.
+          - platform: macos-x86_64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            native: false
+          - platform: macos-aarch64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            native: true
+    env:
+      # Static MSVC runtime: the Windows binary does not need the VC++
+      # redistributable. Ignored by the other targets.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl and zip tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools zip unzip
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          name="remotelint-$version-${{ matrix.platform }}.zip"
+          mkdir -p dist
+          cd "target/${{ matrix.target }}/release"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path remotelint.exe -DestinationPath '../../../dist/$name'"
+          else
+            # zip stores the executable bit, so a manual unzip keeps the binary runnable.
+            zip -9 "../../../dist/$name" remotelint
+          fi
+          cd ../../..
+          ls -l dist
+      - name: Smoke test
+        if: matrix.native
+        shell: bash
+        run: |
+          mkdir smoke
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            pwsh -NoProfile -Command 'Expand-Archive -Path (Get-Item dist/*.zip) -DestinationPath smoke'
+          else
+            unzip -q dist/*.zip -d smoke
+          fi
+          ls -l smoke
+          cd smoke
+          ./remotelint --version
+          set +e
+          ./remotelint ../examples/rojo-game
+          code=$?
+          test "$code" -eq 1 || { echo "expected exit 1 (findings), got $code"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remotelint-${{ matrix.platform }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: remotelint-*
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          version="${TAG#v}"
+          cd dist && sha256sum *.zip > "remotelint-$version-sha256sums.txt" && cat "remotelint-$version-sha256sums.txt"
+          test "$(ls *.zip | wc -l)" -eq 5
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version="${TAG#v}"
+          awk -v head="## [$version]" 'index($0, head) == 1 { found = 1; next } found && /^## \[/ { exit } found { print }' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "no CHANGELOG.md section for $version"; exit 1; }
+          cat notes.md
+      - name: Create or update the release
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --notes-file notes.md
+          fi
+
+  verify:
+    name: verify action (${{ matrix.os }})
+    needs: release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      # Installs the release of this tag through action.yml, as users do.
+      - uses: ./
+      # The args input runs remotelint in the action.
+      - uses: ./
+        with:
+          args: examples/rojo-game --format sarif --output example.sarif --fail-on never
+      - shell: bash
+        run: |
+          remotelint --version | grep -F "${GITHUB_REF_NAME#v}"
+          set +e
+          remotelint examples/rojo-game
+          code=$?
+          test "$code" -eq 1 || { echo "expected exit 1 (findings), got $code"; exit 1; }
+          test -s example.sarif

@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-10
+
+No change to the analysis; this release is about installing.
+
+### Added
+- Prebuilt binaries on every GitHub release, no Rust needed: Windows x86_64,
+  Linux x86_64 and aarch64 (static musl), macOS x86_64 and aarch64. Assets
+  are `remotelint-<version>-<os>-<arch>.zip` with the binary at the zip root,
+  so `rokit add Xeltic69/remotelint` and `aftman add Xeltic69/remotelint`
+  pick the right one, plus a `remotelint-<version>-sha256sums.txt`. Built and
+  published by `.github/workflows/release.yml` on every `v*` tag.
+- Composite GitHub Action (`uses: Xeltic69/remotelint@v0.4.1`): installs the
+  release binary for the runner, verifies its checksum, puts it on `PATH` and
+  optionally runs remotelint with the `args` input.
+
+### Changed
+- `examples/github-actions-sarif.yml` downloads the prebuilt Linux binary
+  instead of compiling remotelint with `cargo install` in every CI run.
+- README: install with Rokit, Aftman, direct download or Cargo.
+- Release builds use LTO and are stripped; the Windows binary links the C
+  runtime statically (no VC++ redistributable needed).
+
 ## [0.4.0] - 2026-12-10
 
 ### Changed
