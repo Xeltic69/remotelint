@@ -1,0 +1,147 @@
+//! Rule catalogue: stable IDs, names, default levels and descriptions.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Severity of a finding. Maps 1:1 to SARIF `level` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Note,
+    Warning,
+    Error,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Note => "note",
+            Level::Warning => "warning",
+            Level::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Level> {
+        match s.to_ascii_lowercase().as_str() {
+            "note" | "info" => Some(Level::Note),
+            "warning" | "warn" => Some(Level::Warning),
+            "error" => Some(Level::Error),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Level {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Static description of one rule.
+#[derive(Debug, Clone, Copy)]
+pub struct Rule {
+    /// Stable identifier, e.g. `RL001`. Never reused.
+    pub id: &'static str,
+    /// Kebab-case name, accepted wherever an ID is accepted.
+    pub name: &'static str,
+    pub default_level: Level,
+    pub short: &'static str,
+    pub full: &'static str,
+    /// GitHub code scanning `security-severity` (0.0 - 10.0).
+    pub security_severity: &'static str,
+}
+
+impl Rule {
+    pub fn help_uri(&self) -> String {
+        format!(
+            "https://github.com/Xeltic69/remotelint/blob/main/docs/rules/{}.md",
+            self.id
+        )
+    }
+}
+
+pub const RULES: &[Rule] = &[
+    Rule {
+        id: "RL001",
+        name: "unvalidated-argument",
+        default_level: Level::Warning,
+        short: "Client argument used without a type check",
+        full: "A value received from the client in a RemoteEvent/RemoteFunction server handler is used directly (arithmetic, comparison, indexing, method call, iteration) but the handler never checks its type with typeof/type/tonumber/assert, the t library, or a configured validator.",
+        security_severity: "5.0",
+    },
+    Rule {
+        id: "RL002",
+        name: "number-not-finite",
+        default_level: Level::Warning,
+        short: "Client number used without a NaN/infinity check",
+        full: "A client argument is type-checked as a number and then used in arithmetic or comparisons, but the handler never rejects NaN or infinity (x ~= x, math.isfinite, comparison with math.huge). NaN passes every range check because all comparisons with NaN are false.",
+        security_severity: "6.0",
+    },
+    Rule {
+        id: "RL003",
+        name: "instance-without-ownership",
+        default_level: Level::Warning,
+        short: "Client-supplied Instance modified without an ownership check",
+        full: "A client argument is used as an Instance and modified (Destroy, Clone, SetAttribute, property assignment, TakeDamage, PivotTo ...) without an ownership or location check such as IsDescendantOf, IsAncestorOf, FindFirstAncestor*, GetPlayerFromCharacter or a comparison against a server-side value.",
+        security_severity: "7.0",
+    },
+    Rule {
+        id: "RL004",
+        name: "client-value-to-sink",
+        default_level: Level::Warning,
+        short: "Client-controlled value reaches a sensitive sink",
+        full: "A client argument flows directly into a sensitive operation: Humanoid:TakeDamage, Health/MaxHealth, leaderstats or incremented .Value objects, DataStore SetAsync/UpdateAsync/IncrementAsync/RemoveAsync, MarketplaceService calls, :Destroy on an instance looked up by a client value, or CFrame/Position/velocity/WalkSpeed sets. Damage, health and currency increments are always reported; the others only when no bounds or membership check is visible.",
+        security_severity: "8.0",
+    },
+    Rule {
+        id: "RL005",
+        name: "missing-rate-limit",
+        default_level: Level::Note,
+        short: "Costly or state-changing handler without a rate limit",
+        full: "The handler performs costly or state-changing work (DataStore or HTTP calls, Instance.new, Clone, raycasts, pathfinding, damage, currency changes) but contains no visible rate limit or debounce (cooldown/debounce/throttle names, time calls such as os.clock or tick, or a configured rate-limiter function).",
+        security_severity: "4.0",
+    },
+    Rule {
+        id: "RL006",
+        name: "server-invoke-client",
+        default_level: Level::Warning,
+        short: "RemoteFunction:InvokeClient called on the server",
+        full: "The server calls RemoteFunction:InvokeClient. A client can delay its answer indefinitely (yielding the server thread forever), disconnect, or throw an error that propagates to the server. Prefer RemoteEvents for server-to-client messages.",
+        security_severity: "5.0",
+    },
+];
+
+/// Look up a rule by ID (`RL001`) or name (`unvalidated-argument`), case-insensitive.
+pub fn find_rule(key: &str) -> Option<&'static Rule> {
+    let key = key.trim();
+    RULES
+        .iter()
+        .find(|r| r.id.eq_ignore_ascii_case(key) || r.name.eq_ignore_ascii_case(key))
+}
+
+/// Index of a rule in [`RULES`] (used for SARIF `ruleIndex`).
+pub fn rule_index(id: &str) -> Option<usize> {
+    RULES.iter().position(|r| r.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_unique_and_lookup_works() {
+        for (i, r) in RULES.iter().enumerate() {
+            assert_eq!(rule_index(r.id), Some(i));
+            assert_eq!(find_rule(r.name).unwrap().id, r.id);
+            assert_eq!(find_rule(&r.id.to_lowercase()).unwrap().id, r.id);
+        }
+        assert!(find_rule("RL999").is_none());
+    }
+
+    #[test]
+    fn level_parse() {
+        assert_eq!(Level::parse("WARN"), Some(Level::Warning));
+        assert_eq!(Level::parse("off"), None);
+        assert!(Level::Error > Level::Note);
+    }
+}

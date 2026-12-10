@@ -1,0 +1,32 @@
+[package]
+name = "remotelint"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Static exploit linter for Roblox RemoteEvent/RemoteFunction server handlers (Luau)"
+license = "MIT"
+repository = "https://github.com/Xeltic69/remotelint"
+readme = "README.md"
+keywords = ["roblox", "luau", "linter", "security", "sarif"]
+categories = ["command-line-utilities", "development-tools"]
+publish = false
+
+[lib]
+name = "remotelint"
+path = "src/lib.rs"
+
+[[bin]]
+name = "remotelint"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+full_moon = { version = "3.1.0", features = ["luau"] }
+globset = "0.4.22"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+walkdir = "3.1.0"
+
+[dev-dependencies]
+jsonschema = { version = "0.65.0", default-features = false }
