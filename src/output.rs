@@ -20,9 +20,16 @@ pub fn to_text(report: &Report) -> String {
     for p in &report.parse_failures {
         s.push_str(&format!("{}: parse error: {}\n", p.path, p.message));
     }
+    let files_with_findings = report
+        .findings
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
     s.push_str(&format!(
-        "{} finding(s) in {} file(s); {} handler(s) analysed, {} unresolved; {} client file(s) skipped; {} parse error(s)\n",
+        "{} finding(s) in {} file(s) ({} scanned); {} handler(s) analysed, {} unresolved; {} client file(s) skipped; {} parse error(s)\n",
         report.findings.len(),
+        files_with_findings,
         report.files_scanned,
         report.handlers,
         report.unresolved_handlers,

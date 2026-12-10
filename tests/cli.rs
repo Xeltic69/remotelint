@@ -85,3 +85,16 @@ fn list_rules() {
         assert!(s.contains(id));
     }
 }
+
+#[test]
+fn summary_counts_files_with_findings() {
+    // Regression (0.1.1): the summary used to print the number of scanned
+    // files as "in N file(s)". The example project has 3 findings in 1 of 2
+    // scanned files.
+    let out = bin().arg(fixture("examples/rojo-game")).output().unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("3 finding(s) in 1 file(s) (2 scanned);"),
+        "unexpected summary: {s}"
+    );
+}

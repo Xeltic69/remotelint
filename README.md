@@ -11,7 +11,7 @@ DataStore, purchase and position sinks, costly handlers without a rate limit,
 and server-side `InvokeClient`. It is a Rust library and CLI with text, JSON
 and SARIF 2.1.0 output, so findings show up in GitHub code scanning.
 
-Status: **alpha** (v0.1.0). Heuristic, syntactic analysis; see
+Status: **alpha** (v0.1.1). Heuristic, syntactic analysis; see
 [Limitations](#limitations) and the [real-world check](#tested-against).
 
 ## Why this exists / what exists already
@@ -37,7 +37,7 @@ remotelint fills the gap with a small CI-friendly static check. It complements
 From GitHub (not published to crates.io):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.1.0
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.1.1
 ```
 
 As a library:
@@ -63,7 +63,7 @@ Output for [`examples/rojo-game`](examples/rojo-game):
 src/server/Shop.server.luau:8:1: note[RL005/missing-rate-limit] OnServerEvent handler for `Remotes.Buy` does costly or state-changing work (value change) with no visible rate limit or debounce
 src/server/Shop.server.luau:13:42: warning[RL002/number-not-finite] number argument `amount` is used without a NaN/infinity check (`amount ~= amount` or math.isfinite); NaN passes every range check
 src/server/Shop.server.luau:42:2: warning[RL003/instance-without-ownership] client-supplied Instance `tool` is modified (assignment to `tool.Parent`) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison)
-3 finding(s) in 2 file(s); 3 handler(s) analysed, 0 unresolved; 1 client file(s) skipped; 0 parse error(s)
+3 finding(s) in 1 file(s) (2 scanned); 3 handler(s) analysed, 0 unresolved; 1 client file(s) skipped; 0 parse error(s)
 ```
 
 Exit codes: `0` no findings at or above `--fail-on` (default `note`, i.e. any
