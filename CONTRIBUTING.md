@@ -1,0 +1,17 @@
+# Contributing
+
+Thanks for helping. Issues with a minimal Luau snippet (false positive or
+missed exploit) are the most useful contribution.
+
+1. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
+   `cargo test` must pass.
+2. Behaviour changes need a golden vector in `tests/vectors/` (see its README).
+   Regenerate with `REMOTELINT_BLESS=1 cargo test --test golden` and review the diff.
+3. New rules get the next free `RLxxx` ID (IDs are never reused), an entry in
+   `src/rules.rs`, a page in `docs/rules/` and a changelog line.
+4. Keep heuristics conservative: a missed issue is better than noise that
+   teaches people to ignore the tool. Back claims about Roblox behaviour with a
+   link to the official documentation.
+
+Commits: small and logical. By contributing you agree your work is released
+under the MIT licence.

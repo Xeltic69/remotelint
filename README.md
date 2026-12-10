@@ -1,0 +1,213 @@
+# remotelint
+
+**Static exploit linter for Roblox RemoteEvent / RemoteFunction server handlers.**
+
+remotelint parses the Luau code of a Roblox (Rojo) project, finds every
+`OnServerEvent` / `OnServerInvoke` handler and reports the classic remote
+exploits before they ship: client arguments used without a type check, numbers
+without a NaN/infinity check, client-supplied Instances modified without an
+ownership check, client values flowing into damage, health, currency,
+DataStore, purchase and position sinks, costly handlers without a rate limit,
+and server-side `InvokeClient`. It is a Rust library and CLI with text, JSON
+and SARIF 2.1.0 output, so findings show up in GitHub code scanning.
+
+Status: **alpha** (v0.1.0). Heuristic, syntactic analysis; see
+[Limitations](#limitations) and the [real-world check](#tested-against).
+
+## Why this exists / what exists already
+
+Remote validation is the most common Roblox security advice
+([Roblox: client-server boundary](https://create.roblox.com/docs/scripting/security/client-server-boundary)),
+but the existing tools do not check it statically:
+
+* [selene](https://github.com/Kampfkarren/selene) is a general Lua/Luau linter
+  with no remote-validation rules.
+* [luau-lsp](https://github.com/JohnnyMorganz/luau-lsp) and the
+  [built-in Luau lints](https://luau.org/lint) have no security lints.
+* [RemoteGuard](https://github.com/Blixsmh/RemoteGuard) and similar libraries
+  validate and rate-limit at **runtime**; they help only where you use them.
+* Commercial or AI "safety check" skills work on text, not on a parse tree,
+  and are not usable as a CI gate with SARIF.
+
+remotelint fills the gap with a small CI-friendly static check. It complements
+(not replaces) a runtime guard layer and code review.
+
+## Install
+
+From GitHub (not published to crates.io):
+
+```sh
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.1.0
+```
+
+As a library:
+
+```sh
+cargo add --git https://github.com/Xeltic69/remotelint remotelint
+```
+
+Requires Rust 1.85+ (edition 2024).
+
+## Quickstart
+
+```sh
+remotelint                      # scan the current directory
+remotelint src                  # scan a Rojo src folder
+remotelint src -f sarif -o remotelint.sarif
+remotelint --list-rules
+```
+
+Output for [`examples/rojo-game`](examples/rojo-game):
+
+```text
+src/server/Shop.server.luau:8:1: note[RL005/missing-rate-limit] OnServerEvent handler for `Remotes.Buy` does costly or state-changing work (value change) with no visible rate limit or debounce
+src/server/Shop.server.luau:13:42: warning[RL002/number-not-finite] number argument `amount` is used without a NaN/infinity check (`amount ~= amount` or math.isfinite); NaN passes every range check
+src/server/Shop.server.luau:42:2: warning[RL003/instance-without-ownership] client-supplied Instance `tool` is modified (assignment to `tool.Parent`) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison)
+3 finding(s) in 2 file(s); 3 handler(s) analysed, 0 unresolved; 1 client file(s) skipped; 0 parse error(s)
+```
+
+Exit codes: `0` no findings at or above `--fail-on` (default `note`, i.e. any
+finding), `1` findings, `2` usage/config/I-O error. `--fail-on never` always
+exits 0 on success.
+
+## Rules
+
+| ID | Name | Default | Reports |
+|---|---|---|---|
+| [RL001](docs/rules/RL001.md) | unvalidated-argument | warning | client argument used directly without typeof/type/tonumber/assert/t/validator |
+| [RL002](docs/rules/RL002.md) | number-not-finite | warning | number argument used without NaN/infinity check |
+| [RL003](docs/rules/RL003.md) | instance-without-ownership | warning | client Instance modified (Destroy, Clone, Parent=, ...) without IsDescendantOf/owner check |
+| [RL004](docs/rules/RL004.md) | client-value-to-sink | warning/error | client value reaches TakeDamage, Health, leaderstats/Value, DataStore writes, MarketplaceService, Destroy lookups, CFrame/Position |
+| [RL005](docs/rules/RL005.md) | missing-rate-limit | note | costly or state-changing handler without debounce/rate limit |
+| [RL006](docs/rules/RL006.md) | server-invoke-client | warning | `RemoteFunction:InvokeClient` on the server |
+
+IDs are stable and never reused. Rule names are accepted wherever IDs are.
+
+### What is a handler
+
+* `X.OnServerEvent:Connect(function(player, ...) end)`, also `:connect`,
+  `:Once`, `:ConnectParallel`
+* `X.OnServerInvoke = function(player, ...) end`
+* handlers passed by name: `local function onBuy(...)`, `local onBuy = function`,
+  `function Handlers.buy(...)`, then `:Connect(onBuy)` / `= Handlers.buy`
+
+The first parameter is the sending Player; all later named parameters are
+client-controlled. Handlers wrapped in another call
+(`:Connect(RateLimit.wrap(function ... end))`) are counted as "unresolved" and
+not analysed.
+
+## Suppression and configuration
+
+```lua
+humanoid:TakeDamage(damage) -- remotelint-ignore: RL004
+-- remotelint-ignore: unvalidated-argument, RL002
+print(slot.Name)
+-- remotelint-ignore-file: RL005
+```
+
+A line comment applies to its own line and the next line; without a rule list
+it suppresses all rules there.
+
+`remotelint.toml` (current directory, or `--config <file>`), see
+[`examples/remotelint.toml`](examples/remotelint.toml):
+
+```toml
+validators = ["Guard.number", "isValidItem"]   # count as full validation
+rate_limiters = ["RateLimiter.consume"]       # silence RL005
+exclude = ["**/Vendor/**"]                     # globs relative to the scanned root
+client_dirs = ["UI"]                           # extra client-only folder names
+include_client = false
+[rules]
+RL005 = "off"                                  # off / note / warning / error
+```
+
+Skipped by default: folders named `client`, `clients`, `StarterPlayer`,
+`StarterPlayerScripts`, `StarterCharacterScripts`, `StarterGui`,
+`StarterPack`, `ReplicatedFirst` (case-insensitive), files ending in
+`.client.lua(u)`, and vendor folders (`Packages`, `DevPackages`,
+`ServerPackages`, `_Index`, `node_modules`, `roblox_packages`, `.git`, `target`).
+
+## Library usage
+
+```rust
+use remotelint::{Config, lint_paths, lint_source, output};
+
+let report = lint_source(source, "Shop.server.luau", &Config::default())?;
+for f in &report.findings {
+    println!("{}:{} {} {}", f.line, f.column, f.rule_id, f.message);
+}
+
+let all = lint_paths(&["src".into()], &Config::default());
+let sarif = output::to_sarif(&all); // serde_json::Value
+```
+
+See [`examples/library.rs`](examples/library.rs) (`cargo run --example library`).
+
+## GitHub Actions and code scanning
+
+[`examples/github-actions-sarif.yml`](examples/github-actions-sarif.yml)
+installs remotelint, writes SARIF and uploads it with
+`github/codeql-action/upload-sarif`. Rules carry a `security-severity`
+property so GitHub shows severities.
+
+## Supported specs and formats
+
+* Luau syntax as parsed by [full_moon](https://github.com/Kampfkarren/full-moon)
+  3.1 with the `luau` feature ([Luau syntax](https://luau.org/syntax)).
+* [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html)
+  (OASIS Standard). The output is validated in tests against the official
+  [errata01 JSON schema](https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json).
+  Columns use `columnKind: unicodeCodePoints`; URIs are relative with
+  `uriBaseId: %SRCROOT%`.
+* Roblox behaviour referenced by the rules:
+  [client-server boundary](https://create.roblox.com/docs/scripting/security/client-server-boundary),
+  [remote events and callbacks](https://create.roblox.com/docs/scripting/events/remote).
+
+## Tested against
+
+Real-world check on 2026-12-10: 11 public open-source Roblox game repositories
+(1126 server-side files, 184 handlers), all 35 findings reviewed by hand. Full
+table: [docs/real-world-check.md](docs/real-world-check.md).
+
+| | Findings | True positive | Correct, low impact | FP / unclear |
+|---|---|---|---|---|
+| All rules | 35 | 21 (60%) | 8 (23%) | 6 (17%) |
+| Without RL005 | 24 | 16 | 8 | 0 |
+| Holdout repos only (not used for tuning) | 8 | 4 | 3 | 1 |
+
+* 83% of findings are factually correct (29/35); 60% point at a genuinely
+  abusable handler (stalled InvokeClient, spoofable table-as-Player,
+  client-chosen inventory keys, unbounded spawning, client-placed deployables).
+* All FPs come from RL005 (note level), which cannot see state guards or caps.
+* 8 of the 11 repositories were used to tune heuristics; 3 were held out.
+  Recall was not measured.
+
+Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
+[`tests/vectors/`](tests/vectors) (plain data files, reusable by ports).
+
+## Limitations
+
+* Syntactic and flow-insensitive within a handler: a check anywhere in the
+  handler counts, regardless of order or branch. Aliases are not tracked
+  (`local n = tonumber(a)` then `n` used: `n` is not analysed).
+* Validation done in another function is invisible; arguments that are only
+  forwarded are therefore not reported (fewer false positives, more misses).
+* `...` varargs and wrapped handlers are not analysed. Remote wrapper libraries
+  (Knit, Net, BridgeNet2, Red, Blink, ...) are not understood yet.
+* Validator detection uses names (`isValid*`, `check*`, `t.*`, config list);
+  a function named `checkSomething` that does not validate silences findings.
+* `t` library calls are trusted as complete validation (including NaN).
+* Client/server split is path-based, not read from `default.project.json`.
+* Files that full_moon cannot parse are reported and skipped.
+
+## Assumptions
+
+* The first handler parameter is the sending Player (true for `OnServerEvent`
+  and `OnServerInvoke`).
+* Instance-only members (`Parent`, `FindFirstChild`, `GetAttribute`,
+  modifying methods, ...) are taken as evidence that a value is an Instance.
+* Equality with a non-literal value is taken as an identity/ownership check.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Contributions welcome, see [CONTRIBUTING.md](CONTRIBUTING.md).

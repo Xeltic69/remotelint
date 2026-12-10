@@ -1,0 +1,25 @@
+# Copy to .github/workflows/remotelint.yml in your Roblox (Rojo) repository.
+name: remotelint
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+  security-events: write # needed to upload SARIF to code scanning
+jobs:
+  remotelint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install remotelint
+        run: cargo install --git https://github.com/Xeltic69/remotelint --tag v0.1.0 --locked
+      - name: Run remotelint
+        # --fail-on never: let code scanning decide; drop it to fail the job on findings.
+        run: remotelint src --format sarif --output remotelint.sarif --fail-on never
+      - name: Upload SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: remotelint.sarif
+          category: remotelint

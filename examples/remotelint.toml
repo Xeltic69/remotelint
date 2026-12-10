@@ -1,0 +1,23 @@
+# Example remotelint.toml (place it in the directory you run remotelint from,
+# or pass it with --config).
+
+# Custom validators: a call counts as full validation of the arguments passed in.
+# Match by full callee text ("Guard.number") or by bare function name ("isValidItem").
+validators = ["Guard.number", "Guard.instanceOwnedBy", "isValidItem"]
+
+# Custom rate limiters: any call inside a handler silences RL005.
+rate_limiters = ["RateLimiter.consume"]
+
+# Extra globs (relative to the scanned root) to skip.
+exclude = ["**/Vendor/**", "**/*.spec.luau"]
+
+# Extra client-only folder names (in addition to client/, StarterPlayer/ ...).
+client_dirs = ["UI"]
+
+# Scan client folders too (default false).
+include_client = false
+
+# Per-rule level: off / note / warning / error (IDs or names).
+[rules]
+RL005 = "off"
+client-value-to-sink = "error"
