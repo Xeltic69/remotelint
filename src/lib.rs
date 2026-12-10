@@ -16,6 +16,7 @@
 pub mod analyze;
 pub mod config;
 pub mod output;
+pub mod place;
 pub mod rojo;
 pub mod rules;
 pub mod scan;
@@ -24,4 +25,4 @@ pub mod suppress;
 pub use analyze::{FileReport, Finding, ParseFailure, lint_source};
 pub use config::Config;
 pub use rules::{Level, RULES, Rule};
-pub use scan::{Report, lint_paths};
+pub use scan::{Report, lint_paths, lint_paths_with_decoder};

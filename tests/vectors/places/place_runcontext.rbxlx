@@ -1,0 +1,245 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+  <Item class="ServerScriptService" referent="RBX0001">
+    <Properties>
+      <string name="Name">ServerScriptService</string>
+    </Properties>
+    <Item class="Folder" referent="RBX0002">
+      <Properties>
+        <string name="Name">Shop</string>
+      </Properties>
+      <Item class="Script" referent="RBX0003">
+        <Properties>
+          <string name="Name">Handler</string>
+          <token name="RunContext">0</token>
+          <ProtectedString name="Source"><![CDATA[local Remotes = game:GetService("ReplicatedStorage").Remotes
+Remotes.Buy.OnServerEvent:Connect(function(player, item, amount)
+	if typeof(item) ~= "string" or typeof(amount) ~= "number" then return end
+	player.leaderstats.Coins.Value -= amount
+end)
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+    <Item class="Script" referent="RBX0004">
+      <Properties>
+        <string name="Name">ClientRunContext</string>
+        <token name="RunContext">2</token>
+        <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="Script" referent="RBX0005">
+      <Properties>
+        <string name="Name">PluginRunContext</string>
+        <token name="RunContext">3</token>
+        <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="Script" referent="RBX0006">
+      <Properties>
+        <string name="Name">Broken</string>
+        <ProtectedString name="Source"><![CDATA[local x = = 1
+]]></ProtectedString>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="ReplicatedStorage" referent="RBX0007">
+    <Properties>
+      <string name="Name">ReplicatedStorage</string>
+    </Properties>
+    <Item class="Folder" referent="RBX0008">
+      <Properties>
+        <string name="Name">Remotes</string>
+      </Properties>
+      <Item class="Script" referent="RBX0009">
+        <Properties>
+          <string name="Name">ServerRunContext</string>
+          <token name="RunContext">1</token>
+          <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+    <Item class="Folder" referent="RBX0010">
+      <Properties>
+        <string name="Name">Shared</string>
+      </Properties>
+      <Item class="ModuleScript" referent="RBX0011">
+        <Properties>
+          <string name="Name">Net</string>
+          <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+    <Item class="Folder" referent="RBX0012">
+      <Properties>
+        <string name="Name">Client</string>
+      </Properties>
+      <Item class="ModuleScript" referent="RBX0013">
+        <Properties>
+          <string name="Name">Ui</string>
+          <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+    <Item class="Folder" referent="RBX0014">
+      <Properties>
+        <string name="Name">Packages</string>
+      </Properties>
+      <Item class="Folder" referent="RBX0015">
+        <Properties>
+          <string name="Name">_Index</string>
+        </Properties>
+        <Item class="ModuleScript" referent="RBX0016">
+          <Properties>
+            <string name="Name">lib</string>
+            <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+          </Properties>
+        </Item>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="StarterPlayer" referent="RBX0017">
+    <Properties>
+      <string name="Name">StarterPlayer</string>
+    </Properties>
+    <Item class="StarterPlayerScripts" referent="RBX0018">
+      <Properties>
+        <string name="Name">StarterPlayerScripts</string>
+      </Properties>
+      <Item class="LocalScript" referent="RBX0019">
+        <Properties>
+          <string name="Name">Main</string>
+          <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="StarterGui" referent="RBX0020">
+    <Properties>
+      <string name="Name">StarterGui</string>
+    </Properties>
+    <Item class="ScreenGui" referent="RBX0021">
+      <Properties>
+        <string name="Name">Menu</string>
+      </Properties>
+      <Item class="ModuleScript" referent="RBX0022">
+        <Properties>
+          <string name="Name">Logic</string>
+          <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="StarterPack" referent="RBX0023">
+    <Properties>
+      <string name="Name">StarterPack</string>
+    </Properties>
+    <Item class="Tool" referent="RBX0024">
+      <Properties>
+        <string name="Name">Sword</string>
+      </Properties>
+      <Item class="Script" referent="RBX0025">
+        <Properties>
+          <string name="Name">Damage</string>
+          <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="ServerStorage" referent="RBX0026">
+    <Properties>
+      <string name="Name">ServerStorage</string>
+    </Properties>
+    <Item class="Folder" referent="RBX0027">
+      <Properties>
+        <string name="Name">Modules</string>
+      </Properties>
+      <Item class="ModuleScript" referent="RBX0028">
+        <Properties>
+          <string name="Name">Combat</string>
+          <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="Workspace" referent="RBX0029">
+    <Properties>
+      <string name="Name">Workspace</string>
+    </Properties>
+    <Item class="Model" referent="RBX0030">
+      <Properties>
+        <string name="Name">Door</string>
+      </Properties>
+      <Item class="Script" referent="RBX0031">
+        <Properties>
+          <string name="Name">Script</string>
+          <ProtectedString name="Source"><![CDATA[local rf = script.Parent.Ask
+rf:InvokeClient(game.Players:GetPlayers()[1])
+]]></ProtectedString>
+        </Properties>
+      </Item>
+      <Item class="RemoteFunction" referent="RBX0032">
+        <Properties>
+          <string name="Name">Ask</string>
+        </Properties>
+      </Item>
+    </Item>
+    <Item class="LocalScript" referent="RBX0033">
+      <Properties>
+        <string name="Name">Camera</string>
+      </Properties>
+      <Item class="ModuleScript" referent="RBX0034">
+        <Properties>
+          <string name="Name">Helper</string>
+          <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+    <Item class="Script" referent="RBX0035">
+      <Properties>
+        <string name="Name">Server</string>
+      </Properties>
+      <Item class="ModuleScript" referent="RBX0036">
+        <Properties>
+          <string name="Name">Lib</string>
+          <ProtectedString name="Source"><![CDATA[local M = {}
+function M.add(a, b) return a + b end
+return M
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+</roblox>

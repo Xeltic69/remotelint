@@ -1,7 +1,8 @@
-//! Recursive file discovery for Rojo-style layouts.
+//! Recursive file discovery for Rojo-style layouts and place/model files.
 
 use crate::analyze::{FileReport, Finding, ParseFailure, lint_source};
 use crate::config::Config;
+use crate::place::{self, PlaceScript, Role, is_place_file};
 use crate::rojo::{Context, RojoProject, find_project, locate, plain_display};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Serialize;
@@ -45,6 +46,12 @@ pub struct Report {
     pub rojo_projects: Vec<String>,
     /// Problems with a Rojo project file (the scan falls back to heuristics).
     pub warnings: Vec<String>,
+    /// Place/model files (`.rbxl`, `.rbxm`, `.rbxlx`, `.rbxmx`) decoded;
+    /// their scripts count in `files_scanned` / `files_skipped_client`.
+    pub place_files: usize,
+    /// Place/model files found in a directory that uses a Rojo project and
+    /// therefore not scanned (usually a `rojo build` output of the same code).
+    pub place_files_skipped: usize,
 }
 
 fn is_luau(path: &Path) -> bool {
@@ -142,21 +149,31 @@ fn display_path(root: &Path, path: &Path) -> String {
     }
 }
 
-/// Collect the Luau files to lint under `root` (a file or a directory).
-/// Returns `(files, skipped_client_count)`.
-/// A Rojo project maps folders to client or server services (see [`crate::rojo`]).
-pub fn collect_files(
-    root: &Path,
-    cfg: &Config,
-    project: Option<&RojoProject>,
-) -> (Vec<PathBuf>, usize) {
+/// Files found under one scan root.
+#[derive(Debug, Default)]
+pub struct Collected {
+    /// Luau and place/model files to lint, in walk order.
+    pub files: Vec<PathBuf>,
+    /// Luau files skipped as client code.
+    pub skipped_client: usize,
+    /// Place/model files skipped because the root uses a Rojo project.
+    pub skipped_place: usize,
+}
+
+/// Collect the Luau and place/model files to lint under `root` (a file or a
+/// directory). A Rojo project maps folders to client or server services (see
+/// [`crate::rojo`]); with a project, place/model files inside the directory
+/// are counted in `skipped_place` instead (name them explicitly to scan them).
+pub fn collect(root: &Path, cfg: &Config, project: Option<&RojoProject>) -> Collected {
     if root.is_file() {
-        return (vec![root.to_path_buf()], 0);
+        return Collected {
+            files: vec![root.to_path_buf()],
+            ..Collected::default()
+        };
     }
     let canon_root = project.and_then(|_| std::fs::canonicalize(root).ok());
     let excludes = build_excludes(cfg);
-    let mut files = Vec::new();
-    let mut skipped = 0;
+    let mut out = Collected::default();
     let walker = walkdir::WalkDir::new(root)
         .sort_by_file_name()
         .into_iter()
@@ -166,11 +183,20 @@ pub fn collect_files(
         });
     for entry in walker.filter_map(Result::ok) {
         let path = entry.path();
-        if !entry.file_type().is_file() || !is_luau(path) {
+        let place = is_place_file(path);
+        if !entry.file_type().is_file() || !(place || is_luau(path)) {
             continue;
         }
         let rel = path.strip_prefix(root).unwrap_or(path);
         if excludes.is_match(rel) {
+            continue;
+        }
+        if place {
+            if project.is_some() {
+                out.skipped_place += 1;
+            } else {
+                out.files.push(path.to_path_buf());
+            }
             continue;
         }
         let ctx = match (project, &canon_root) {
@@ -178,16 +204,95 @@ pub fn collect_files(
             _ => None,
         };
         if !cfg.include_client && is_client_file(rel, ctx, &cfg.client_dirs) {
-            skipped += 1;
+            out.skipped_client += 1;
             continue;
         }
-        files.push(path.to_path_buf());
+        out.files.push(path.to_path_buf());
     }
-    (files, skipped)
+    out
 }
 
-/// Lint every Luau file under the given roots.
+/// Read and decode a place/model file in this process (see
+/// [`place::extract_scripts`]).
+pub fn decode_place_file(path: &Path) -> Result<Vec<PlaceScript>, String> {
+    let size = std::fs::metadata(path)
+        .map_err(|e| format!("cannot read file: {e}"))?
+        .len();
+    if size > place::MAX_PLACE_FILE_BYTES {
+        return Err(format!(
+            "file is larger than {} MiB",
+            place::MAX_PLACE_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read file: {e}"))?;
+    place::extract_scripts(&bytes)
+}
+
+fn lint_place(
+    file: &Path,
+    shown: &str,
+    cfg: &Config,
+    decode: &dyn Fn(&Path) -> Result<Vec<PlaceScript>, String>,
+    report: &mut Report,
+) {
+    let scripts = match decode(file) {
+        Ok(s) => s,
+        Err(message) => {
+            report.parse_failures.push(ParseFailure {
+                path: shown.to_string(),
+                instance: None,
+                message: format!("place/model file not analysed: {message}"),
+            });
+            return;
+        }
+    };
+    report.place_files += 1;
+    let excludes = build_excludes(cfg);
+    for script in scripts {
+        let instance = script.instance_path();
+        if excludes.is_match(script.names.join("/")) {
+            continue;
+        }
+        match place::classify(&script, cfg) {
+            Role::Vendor => continue,
+            Role::Client if !cfg.include_client => {
+                report.files_skipped_client += 1;
+                continue;
+            }
+            _ => {}
+        }
+        report.files_scanned += 1;
+        match lint_source(&script.source, shown, cfg) {
+            Ok(r) => {
+                report.handlers += r.handlers;
+                report.unresolved_handlers += r.unresolved_handlers;
+                report.findings.extend(r.findings.into_iter().map(|mut f| {
+                    f.instance = Some(instance.clone());
+                    f
+                }));
+            }
+            Err(mut e) => {
+                e.instance = Some(instance);
+                report.parse_failures.push(e);
+            }
+        }
+    }
+}
+
+/// Lint every Luau and place/model file under the given roots. Place and
+/// model files are decoded in this process ([`decode_place_file`]).
 pub fn lint_paths(roots: &[PathBuf], cfg: &Config) -> Report {
+    lint_paths_with_decoder(roots, cfg, &decode_place_file)
+}
+
+/// Like [`lint_paths`], with a custom place/model file decoder (the CLI
+/// decodes each file in a child process so that a crafted file cannot abort
+/// the scan).
+pub fn lint_paths_with_decoder(
+    roots: &[PathBuf],
+    cfg: &Config,
+    decode: &dyn Fn(&Path) -> Result<Vec<PlaceScript>, String>,
+) -> Report {
     let mut report = Report::default();
     for root in roots {
         let base = if root.is_file() {
@@ -195,7 +300,9 @@ pub fn lint_paths(roots: &[PathBuf], cfg: &Config) -> Report {
         } else {
             root.clone()
         };
+        // A place/model file named directly has no Rojo folders to classify.
         let project = match project_for(root, cfg) {
+            _ if root.is_file() && is_place_file(root) => None,
             Ok(p) => p,
             Err(e) => {
                 report.warnings.push(e);
@@ -208,15 +315,21 @@ pub fn lint_paths(roots: &[PathBuf], cfg: &Config) -> Report {
                 report.rojo_projects.push(shown);
             }
         }
-        let (files, skipped) = collect_files(root, cfg, project.as_ref());
-        report.files_skipped_client += skipped;
-        for file in files {
+        let found = collect(root, cfg, project.as_ref());
+        report.files_skipped_client += found.skipped_client;
+        report.place_files_skipped += found.skipped_place;
+        for file in found.files {
             let shown = display_path(&base, &file);
+            if is_place_file(&file) {
+                lint_place(&file, &shown, cfg, decode, &mut report);
+                continue;
+            }
             let source = match std::fs::read(&file) {
                 Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                 Err(e) => {
                     report.parse_failures.push(ParseFailure {
                         path: shown,
+                        instance: None,
                         message: format!("cannot read file: {e}"),
                     });
                     continue;

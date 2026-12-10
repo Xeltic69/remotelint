@@ -4,6 +4,39 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Roblox place and model files are scanned directly, for Studio-only
+  projects without Rojo: `remotelint MyGame.rbxl`. Binary `.rbxl` / `.rbxm`
+  and XML `.rbxlx` / `.rbxmx` (format detected from the content), decoded
+  with rbx_binary / rbx_xml 3.0.1 and rbx_dom_weak 4.2.0.
+- Scripts are classified like the Roblox runtime: `LocalScript` and `Script`
+  with RunContext `Client` or `Plugin` are client code; `Script` with
+  RunContext `Server` or `Legacy` is server code in every location;
+  ModuleScripts follow their enclosing script, else the service
+  (ServerScriptService / ServerStorage server, Starter* / ReplicatedFirst
+  client, others through the folder-name heuristics). See the README table.
+- Findings in place files carry the instance path: text
+  `MyGame.rbxl:ServerScriptService.Shop.Handler:4:36: ...`, JSON `instance`
+  field (findings and parse failures) and `stats.place_files` /
+  `stats.place_files_skipped`, SARIF `logicalLocations` with the place file
+  as the artifact.
+- Directories: place/model files are scanned too, except in a folder that
+  uses a Rojo project (usually build outputs of the same sources; counted
+  and reported in the summary, scanned when named explicitly).
+- Corrupt, truncated, oversized (over 512 MiB) or too deeply nested files
+  are reported as not analysed (exit code 1). The CLI decodes each place file
+  in a child process (`--internal-decode-place`, hidden), so a decoder crash
+  or impossible allocation cannot abort the scan.
+- Library: `remotelint::place` (`extract_scripts`, `classify`),
+  `lint_paths_with_decoder`, `scan::collect`; `Finding` and `ParseFailure`
+  have a new `instance` field.
+
+### Changed
+- `scan::collect_files` is replaced by `scan::collect`, which also returns
+  place files and the number skipped in Rojo folders.
+
 ## [0.4.1] - 2026-12-10
 
 No change to the analysis; this release is about installing.

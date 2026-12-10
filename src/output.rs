@@ -14,16 +14,26 @@ pub fn to_text(report: &Report) -> String {
     for f in &report.findings {
         s.push_str(&format!(
             "{}:{}:{}: {}[{}/{}] {}\n",
-            f.path, f.line, f.column, f.level, f.rule_id, f.rule_name, f.message
+            located(&f.path, f.instance.as_deref()),
+            f.line,
+            f.column,
+            f.level,
+            f.rule_id,
+            f.rule_name,
+            f.message
         ));
     }
     for p in &report.parse_failures {
-        s.push_str(&format!("{}: parse error: {}\n", p.path, p.message));
+        s.push_str(&format!(
+            "{}: parse error: {}\n",
+            located(&p.path, p.instance.as_deref()),
+            p.message
+        ));
     }
     let files_with_findings = report
         .findings
         .iter()
-        .map(|f| f.path.as_str())
+        .map(|f| (f.path.as_str(), f.instance.as_deref()))
         .collect::<std::collections::HashSet<_>>()
         .len();
     s.push_str(&format!(
@@ -36,6 +46,12 @@ pub fn to_text(report: &Report) -> String {
         report.files_skipped_client,
         report.parse_failures.len()
     ));
+    if report.place_files > 0 || report.place_files_skipped > 0 {
+        s.push_str(&format!(
+            "{} place/model file(s) decoded; {} skipped in Rojo project folders (name a file to scan it)\n",
+            report.place_files, report.place_files_skipped
+        ));
+    }
     if !report.rojo_projects.is_empty() {
         s.push_str(&format!(
             "client/server folders from Rojo project: {}
@@ -44,6 +60,15 @@ pub fn to_text(report: &Report) -> String {
         ));
     }
     s
+}
+
+/// `MyGame.rbxl:ServerScriptService.Shop.Handler` for a script in a place or
+/// model file, else the file path.
+pub fn located(path: &str, instance: Option<&str>) -> String {
+    match instance {
+        Some(i) => format!("{path}:{i}"),
+        None => path.to_string(),
+    }
 }
 
 /// Stable JSON document (see `docs/json-format.md`).
@@ -57,6 +82,8 @@ pub fn to_json(report: &Report) -> Value {
             "files_skipped_client": report.files_skipped_client,
             "handlers": report.handlers,
             "unresolved_handlers": report.unresolved_handlers,
+            "place_files": report.place_files,
+            "place_files_skipped": report.place_files_skipped,
         },
         "rojo_projects": report.rojo_projects,
         "warnings": report.warnings,
@@ -89,17 +116,33 @@ pub fn to_sarif(report: &Report) -> Value {
         .findings
         .iter()
         .map(|f| {
+            let mut location = json!({
+                "physicalLocation": {
+                    "artifactLocation": { "uri": f.path, "uriBaseId": "%SRCROOT%" },
+                    "region": { "startLine": f.line.max(1), "startColumn": f.column.max(1) },
+                }
+            });
+            let mut text = f.message.clone();
+            // A script inside a place/model file: the artifact is the place
+            // file, the script is the logical location, and the region is the
+            // line and column inside the script's Source.
+            if let Some(instance) = &f.instance {
+                location["logicalLocations"] = json!([{
+                    "fullyQualifiedName": instance,
+                    "name": instance.rsplit('.').next().unwrap_or(instance),
+                    "kind": "module",
+                }]);
+                text = format!(
+                    "{text} (script {instance}, line {} column {})",
+                    f.line, f.column
+                );
+            }
             json!({
                 "ruleId": f.rule_id,
                 "ruleIndex": rule_index(&f.rule_id).unwrap_or(0),
                 "level": f.level.as_str(),
-                "message": { "text": f.message },
-                "locations": [{
-                    "physicalLocation": {
-                        "artifactLocation": { "uri": f.path, "uriBaseId": "%SRCROOT%" },
-                        "region": { "startLine": f.line.max(1), "startColumn": f.column.max(1) },
-                    }
-                }],
+                "message": { "text": text },
+                "locations": [location],
             })
         })
         .collect();
@@ -109,7 +152,10 @@ pub fn to_sarif(report: &Report) -> Value {
         .map(|p| {
             json!({
                 "level": "warning",
-                "message": { "text": format!("parse error: {}", p.message) },
+                "message": { "text": match &p.instance {
+                    Some(i) => format!("parse error in script {i}: {}", p.message),
+                    None => format!("parse error: {}", p.message),
+                } },
                 "locations": [{
                     "physicalLocation": { "artifactLocation": { "uri": p.path, "uriBaseId": "%SRCROOT%" } }
                 }],

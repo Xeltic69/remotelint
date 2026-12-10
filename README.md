@@ -8,7 +8,8 @@
 
 **Static exploit linter for Roblox RemoteEvent / RemoteFunction server handlers.**
 
-remotelint parses the Luau code of a Roblox (Rojo) project, finds every
+remotelint parses the Luau code of a Roblox project (a Rojo folder or a
+Studio place/model file such as `MyGame.rbxl`), finds every
 `OnServerEvent` / `OnServerInvoke` handler and reports the classic remote
 exploits before they ship: client arguments used without a type check, numbers
 without a NaN/infinity check, client-supplied Instances modified without an
@@ -85,6 +86,7 @@ cargo add --git https://github.com/Xeltic69/remotelint remotelint
 remotelint                      # scan the current directory
 remotelint src                  # scan a Rojo src folder
 remotelint src -f sarif -o remotelint.sarif
+remotelint MyGame.rbxl          # a Studio place file, no Rojo needed
 remotelint --list-rules
 ```
 
@@ -244,6 +246,76 @@ Without a project file, or for unmapped paths, skipped by default: folders named
 files, files ending in `.client.lua(u)`, and vendor folders (`Packages`, `DevPackages`,
 `ServerPackages`, `_Index`, `node_modules`, `roblox_packages`, `.git`, `target`).
 
+### Place and model files (Studio, no Rojo)
+
+remotelint reads Roblox place and model files directly, so Studio-only
+projects can be checked without Rojo: `remotelint MyGame.rbxl`. Binary
+`.rbxl` / `.rbxm` and XML `.rbxlx` / `.rbxmx` are supported (the format is
+detected from the content), decoded with
+[rbx_binary and rbx_xml](https://github.com/rojo-rbx/rbx-dom) 3.0. Every
+`Script`, `LocalScript` and `ModuleScript` is read from its `Source`
+property and classified like the Roblox runtime does
+([script types and locations](https://create.roblox.com/docs/scripting/locations),
+[`Enum.RunContext`](https://create.roblox.com/docs/reference/engine/enums/RunContext):
+Legacy = 0, Server = 1, Client = 2, Plugin = 3):
+
+| Script | Runs (Roblox) | remotelint |
+|---|---|---|
+| `LocalScript` | client only | skipped (client) |
+| `Script`, RunContext `Client` | client (ReplicatedStorage, StarterPlayerScripts, StarterCharacterScripts, ...) | skipped (client) |
+| `Script`, RunContext `Plugin` | Studio plugins only | skipped (client) |
+| `Script`, RunContext `Server` | server, from any location including ReplicatedStorage | scanned |
+| `Script`, RunContext `Legacy` (default) | server, only in server containers (Workspace incl. characters and Tools in them, ServerScriptService); not in ServerStorage or ReplicatedStorage | scanned in every location |
+| `ModuleScript` inside a `Script` / `LocalScript` | wherever that script runs | like that script |
+| `ModuleScript` under ServerScriptService or ServerStorage | server (never replicated) | scanned |
+| `ModuleScript` under StarterPlayer, StarterGui, StarterPack, ReplicatedFirst | client | skipped (client) |
+| `ModuleScript` elsewhere (ReplicatedStorage, Workspace, ...) | where it is required | scanned unless an ancestor is named like a client folder (`Client`, `StarterGui`, ... or `client_dirs`) |
+
+A Legacy Script can never run on a client, so it is server code wherever it
+is stored; one in ServerStorage or ReplicatedStorage is usually a template
+cloned into Workspace at runtime, and one in a StarterPack Tool runs once the
+Tool is equipped. This is the same rule as "`*.server.lua(u)` is never
+skipped" for Rojo folders, and the ModuleScript rules match the Rojo service
+mapping above. Disabled scripts (`Enabled = false`) are scanned as well, since
+they can be enabled at runtime. `--include-client` scans every script.
+Scripts under a vendor folder (`Packages`, `_Index`, ... as above) are always
+skipped. `exclude` globs are matched against the instance path with `/`
+(`ServerScriptService/Vendor/**`); a glob that matches the place file itself
+excludes the whole file.
+
+Findings name the place file, the instance path (like
+`Instance:GetFullName()` without `game`) and the line and column inside the
+script's source:
+
+```text
+MyGame.rbxl:ServerScriptService.Shop.Handler:4:36: warning[RL002/number-not-finite] number argument `amount` is used without a NaN/infinity check ...
+```
+
+* JSON: `path` is the place file, `instance` the instance path (also on
+  `parse_failures` entries); `stats` has `place_files` and
+  `place_files_skipped`.
+* SARIF: the artifact (`physicalLocation.artifactLocation`) is the place file
+  and the script is a `logicalLocations` entry (`fullyQualifiedName` =
+  instance path, `kind: "module"`). The `region` gives the line and column
+  inside that script's source, not inside the place file; the message also
+  names the script so that GitHub code scanning shows it.
+
+Directories: place and model files found while scanning a directory are
+decoded too, unless the directory uses a Rojo project. In a Rojo project a
+committed `.rbxl` is usually a `rojo build` output of the same sources (or an
+asset), and scanning it would report every finding twice; such files are
+counted as "skipped in Rojo project folders" in the summary. Name a place
+file on the command line to scan it in any case.
+
+A file that cannot be decoded (corrupt, truncated, not a place file, larger
+than 512 MiB, more than 2 GiB of decompressed chunks, `<Item>`s nested more
+than 2,000 deep) is reported as not analysed and makes the exit code 1, like
+a Luau parse error. The CLI decodes each place file in a child process
+(`remotelint --internal-decode-place`), so a crafted file that makes the
+decoder request an impossible allocation (rbx_binary sizes some buffers from
+counts in the file) only ends that child. Library callers of `lint_paths`
+decode in-process; use `lint_paths_with_decoder` to isolate decoding.
+
 ## Library usage
 
 ```rust
@@ -328,6 +400,11 @@ public Knit repositories, 21 previously invisible Knit handlers are analysed
 and give one finding (true positive: unchecked `newHeight` in a Knit client
 method).
 
+Place files (unreleased): the 17 local corpora give identical Luau results;
+14 place/model files from six public repositories that commit them decode
+without error and give one finding (correct, low impact) and one documented
+miss; see the [real-world check](docs/real-world-check.md#place-and-model-files-unreleased-2026-12-10).
+
 Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
 [`tests/vectors/`](tests/vectors) (plain data files, reusable by ports).
 
@@ -358,9 +435,14 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
 * Validator detection uses names (`isValid*`, `check*`, `t.*`, config list);
   a function named `checkSomething` that does not validate silences findings.
 * `t` library calls are trusted as complete validation (including NaN).
+* Place/model files: the classification uses the stored location only.
+  Scripts that are moved or cloned at runtime, `require`s by asset id,
+  `LinkedSource` and packages that are not stored in the file are not seen.
+  A Studio plugin saved as a model has Legacy Scripts that remotelint treats
+  as server code (`remotelint` cannot tell a plugin model from a game model).
 * The client/server split comes from the Rojo project where one exists, else
   from folder names. Script `RunContext` set in `.meta.json` files or Studio is
-  not read. Every non-`.server` file in a client mount is skipped, including
+  not read (it is read from place files). Every non-`.server` file in a client mount is skipped, including
   ModuleScripts that a server Script in the same Tool requires (a Tool mounted
   under `StarterPack`): handlers wired in such a module are not seen. Scan
   them with `--include-client` or `--no-project`.

@@ -1,0 +1,55 @@
+{
+  "files_scanned": 2,
+  "files_skipped_client": 2,
+  "findings": [
+    {
+      "column": 1,
+      "instance": "Sword.Server",
+      "level": "note",
+      "line": 1,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 17,
+      "instance": "Sword.Server",
+      "level": "warning",
+      "line": 2,
+      "param": "target",
+      "rule": "RL003"
+    },
+    {
+      "column": 17,
+      "instance": "Sword.Server",
+      "level": "error",
+      "line": 2,
+      "param": "damage",
+      "rule": "RL004"
+    }
+  ],
+  "handlers": 1,
+  "parse_failures": [],
+  "scripts": [
+    {
+      "class": "LocalScript",
+      "instance": "Sword.Client",
+      "role": "client"
+    },
+    {
+      "class": "ModuleScript",
+      "instance": "Sword.Client.Anim",
+      "role": "client"
+    },
+    {
+      "class": "ModuleScript",
+      "instance": "Sword.Config",
+      "role": "server"
+    },
+    {
+      "class": "Script",
+      "instance": "Sword.Server",
+      "role": "server"
+    }
+  ],
+  "unresolved_handlers": 0
+}

@@ -34,6 +34,10 @@ pub struct Finding {
     /// Remote expression, e.g. `Remotes.Buy`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+    /// Instance path of the script (`ServerScriptService.Shop.Handler`) when
+    /// `path` is a place or model file; `line`/`column` are in its Source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
 }
 
 /// Result of linting one file.
@@ -50,6 +54,9 @@ pub struct FileReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct ParseFailure {
     pub path: String,
+    /// Instance path of the script when `path` is a place or model file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
     pub message: String,
 }
 
@@ -1459,7 +1466,7 @@ fn longest_operator_chain(source: &str) -> Option<usize> {
     Some(longest)
 }
 
-fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     payload
         .downcast_ref::<String>()
         .cloned()
@@ -1477,6 +1484,7 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 pub fn lint_source(source: &str, path: &str, cfg: &Config) -> Result<FileReport, ParseFailure> {
     let fail = |message: String| ParseFailure {
         path: path.to_string(),
+        instance: None,
         message,
     };
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
@@ -1513,6 +1521,7 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
     if let Some(err) = result.errors().first() {
         return Err(ParseFailure {
             path: path.to_string(),
+            instance: None,
             message: err
                 .to_string()
                 .split_whitespace()
@@ -1586,6 +1595,7 @@ fn make_finding(
         column: pos.1,
         param,
         remote,
+        instance: None,
     }
 }
 

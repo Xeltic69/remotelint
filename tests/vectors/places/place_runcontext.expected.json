@@ -1,0 +1,228 @@
+{
+  "files_scanned": 9,
+  "files_skipped_client": 7,
+  "findings": [
+    {
+      "column": 1,
+      "instance": "ReplicatedStorage.Remotes.ServerRunContext",
+      "level": "note",
+      "line": 1,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 17,
+      "instance": "ReplicatedStorage.Remotes.ServerRunContext",
+      "level": "warning",
+      "line": 2,
+      "param": "target",
+      "rule": "RL003"
+    },
+    {
+      "column": 17,
+      "instance": "ReplicatedStorage.Remotes.ServerRunContext",
+      "level": "error",
+      "line": 2,
+      "param": "damage",
+      "rule": "RL004"
+    },
+    {
+      "column": 1,
+      "instance": "ReplicatedStorage.Shared.Net",
+      "level": "note",
+      "line": 1,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 17,
+      "instance": "ReplicatedStorage.Shared.Net",
+      "level": "warning",
+      "line": 2,
+      "param": "target",
+      "rule": "RL003"
+    },
+    {
+      "column": 17,
+      "instance": "ReplicatedStorage.Shared.Net",
+      "level": "error",
+      "line": 2,
+      "param": "damage",
+      "rule": "RL004"
+    },
+    {
+      "column": 1,
+      "instance": "ServerScriptService.Shop.Handler",
+      "level": "note",
+      "line": 2,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
+      "instance": "ServerScriptService.Shop.Handler",
+      "level": "warning",
+      "line": 4,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 36,
+      "instance": "ServerScriptService.Shop.Handler",
+      "level": "warning",
+      "line": 4,
+      "param": "amount",
+      "rule": "RL002"
+    },
+    {
+      "column": 1,
+      "instance": "ServerStorage.Modules.Combat",
+      "level": "note",
+      "line": 1,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 17,
+      "instance": "ServerStorage.Modules.Combat",
+      "level": "warning",
+      "line": 2,
+      "param": "target",
+      "rule": "RL003"
+    },
+    {
+      "column": 17,
+      "instance": "ServerStorage.Modules.Combat",
+      "level": "error",
+      "line": 2,
+      "param": "damage",
+      "rule": "RL004"
+    },
+    {
+      "column": 1,
+      "instance": "StarterPack.Sword.Damage",
+      "level": "note",
+      "line": 1,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 17,
+      "instance": "StarterPack.Sword.Damage",
+      "level": "warning",
+      "line": 2,
+      "param": "target",
+      "rule": "RL003"
+    },
+    {
+      "column": 17,
+      "instance": "StarterPack.Sword.Damage",
+      "level": "error",
+      "line": 2,
+      "param": "damage",
+      "rule": "RL004"
+    },
+    {
+      "column": 3,
+      "instance": "Workspace.Door.Script",
+      "level": "warning",
+      "line": 2,
+      "param": null,
+      "rule": "RL006"
+    }
+  ],
+  "handlers": 5,
+  "parse_failures": [
+    {
+      "instance": "ServerScriptService.Broken"
+    }
+  ],
+  "scripts": [
+    {
+      "class": "ModuleScript",
+      "instance": "ReplicatedStorage.Client.Ui",
+      "role": "client"
+    },
+    {
+      "class": "ModuleScript",
+      "instance": "ReplicatedStorage.Packages._Index.lib",
+      "role": "vendor"
+    },
+    {
+      "class": "Script",
+      "instance": "ReplicatedStorage.Remotes.ServerRunContext",
+      "role": "server"
+    },
+    {
+      "class": "ModuleScript",
+      "instance": "ReplicatedStorage.Shared.Net",
+      "role": "server"
+    },
+    {
+      "class": "Script",
+      "instance": "ServerScriptService.Broken",
+      "role": "server"
+    },
+    {
+      "class": "Script",
+      "instance": "ServerScriptService.ClientRunContext",
+      "role": "client"
+    },
+    {
+      "class": "Script",
+      "instance": "ServerScriptService.PluginRunContext",
+      "role": "client"
+    },
+    {
+      "class": "Script",
+      "instance": "ServerScriptService.Shop.Handler",
+      "role": "server"
+    },
+    {
+      "class": "ModuleScript",
+      "instance": "ServerStorage.Modules.Combat",
+      "role": "server"
+    },
+    {
+      "class": "ModuleScript",
+      "instance": "StarterGui.Menu.Logic",
+      "role": "client"
+    },
+    {
+      "class": "Script",
+      "instance": "StarterPack.Sword.Damage",
+      "role": "server"
+    },
+    {
+      "class": "LocalScript",
+      "instance": "StarterPlayer.StarterPlayerScripts.Main",
+      "role": "client"
+    },
+    {
+      "class": "LocalScript",
+      "instance": "Workspace.Camera",
+      "role": "client"
+    },
+    {
+      "class": "ModuleScript",
+      "instance": "Workspace.Camera.Helper",
+      "role": "client"
+    },
+    {
+      "class": "Script",
+      "instance": "Workspace.Door.Script",
+      "role": "server"
+    },
+    {
+      "class": "Script",
+      "instance": "Workspace.Server",
+      "role": "server"
+    },
+    {
+      "class": "ModuleScript",
+      "instance": "Workspace.Server.Lib",
+      "role": "server"
+    }
+  ],
+  "unresolved_handlers": 0
+}

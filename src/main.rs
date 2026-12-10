@@ -2,9 +2,10 @@
 
 use clap::{Parser, ValueEnum};
 use remotelint::config::CONFIG_FILE_NAME;
-use remotelint::{Config, Level, RULES, lint_paths, output};
-use std::path::PathBuf;
-use std::process::ExitCode;
+use remotelint::place::PlaceScript;
+use remotelint::{Config, Level, RULES, lint_paths_with_decoder, output};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum Format {
@@ -23,7 +24,8 @@ enum FailOn {
 
 /// Static exploit linter for Roblox RemoteEvent/RemoteFunction server handlers.
 ///
-/// Scans .lua/.luau files (Rojo layouts), finds OnServerEvent / OnServerInvoke
+/// Scans .lua/.luau files (Rojo layouts) and Roblox place/model files
+/// (.rbxl, .rbxm, .rbxlx, .rbxmx), finds OnServerEvent / OnServerInvoke
 /// handlers and reports unvalidated client arguments, missing NaN checks,
 /// unowned Instances, client values reaching sensitive sinks, missing rate
 /// limits and server-side InvokeClient calls.
@@ -34,7 +36,8 @@ enum FailOn {
 #[derive(Parser, Debug)]
 #[command(name = "remotelint", version, about, long_about)]
 struct Cli {
-    /// Files or directories to scan.
+    /// Files or directories to scan: .lua/.luau sources, Rojo folders, or
+    /// place/model files (.rbxl, .rbxm, .rbxlx, .rbxmx).
     #[arg(default_value = ".")]
     paths: Vec<PathBuf>,
 
@@ -77,6 +80,60 @@ struct Cli {
     /// Print the rule catalogue and exit.
     #[arg(long)]
     list_rules: bool,
+
+    /// Internal: decode one place/model file and print its scripts as JSON.
+    /// The scan runs this in a child process so that a corrupt or crafted
+    /// file cannot abort it.
+    #[arg(long, hide = true, value_name = "FILE")]
+    internal_decode_place: Option<PathBuf>,
+}
+
+/// Exit code of the child decoder when the file is not a valid place/model.
+const DECODE_FAILED: u8 = 3;
+
+/// Decode a place/model file in a child process (`--internal-decode-place`).
+/// An allocation failure or crash in the decoder only ends the child; the
+/// file is then reported as not analysed.
+fn decode_in_child(exe: &Path, file: &Path) -> Result<Vec<PlaceScript>, String> {
+    let out = Command::new(exe)
+        .arg("--internal-decode-place")
+        .arg(file)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot start the decoder process: {e}"))?;
+    if out.status.success() {
+        return serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("invalid decoder output: {e}"));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(DECODE_FAILED.into()) {
+        // The child printed exactly one `error: ...` message (maybe multi-line).
+        let msg = stderr.trim().trim_start_matches("error: ");
+        return Err(msg.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    let last = stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && !l.starts_with("note:"))
+        .unwrap_or("")
+        .trim_start_matches("error: ");
+    Err(format!("the decoder crashed ({}): {last}", out.status))
+}
+
+fn decode_command(file: &Path) -> ExitCode {
+    match remotelint::scan::decode_place_file(file) {
+        Ok(scripts) => match write_stdout(&serde_json::to_string(&scripts).unwrap()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        },
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(DECODE_FAILED)
+        }
+    }
 }
 
 fn run(cli: Cli) -> Result<bool, String> {
@@ -131,7 +188,10 @@ fn run(cli: Cli) -> Result<bool, String> {
             return Err(format!("path not found: {}", p.display()));
         }
     }
-    let report = lint_paths(&cli.paths, &cfg);
+    let report = match std::env::current_exe() {
+        Ok(exe) => lint_paths_with_decoder(&cli.paths, &cfg, &|f: &Path| decode_in_child(&exe, f)),
+        Err(_) => remotelint::lint_paths(&cli.paths, &cfg),
+    };
     let text = match cli.format {
         Format::Text => output::to_text(&report),
         Format::Json => serde_json::to_string_pretty(&output::to_json(&report)).unwrap() + "\n",
@@ -173,6 +233,14 @@ fn write_stdout(text: &str) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(file) = cli.internal_decode_place.clone() {
+        return std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(move || decode_command(&file))
+            .expect("spawn worker thread")
+            .join()
+            .unwrap_or(ExitCode::from(DECODE_FAILED));
+    }
     // A panic while analysing one file is reported as a failure for that file
     // (see `lint_source`); keep its raw panic message off stderr.
     let default_hook = std::panic::take_hook();

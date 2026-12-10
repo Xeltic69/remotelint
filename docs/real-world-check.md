@@ -154,3 +154,66 @@ cannot parse now make the run exit 1 (use `--allow-parse-errors` or `exclude`
 them). Warm wall time is about 10-25 % higher (one helper thread per file, and
 a second lexing pass for files over 20 kB): zombie-strike 0.5 s -> 0.6 s,
 Operation-Scorpion 3.3 s -> 3.7 s on the development machine.
+
+## Place and model files (unreleased, 2026-12-10)
+
+**Rescan of the 17 local corpora** (11 original + 6 Knit repositories,
+default options, JSON compared with v0.4.1): findings and parse failures of
+all `.lua(u)` files are identical. Place files appear in three of them:
+
+* `jll123567/ruinexGameScripts` (no Rojo project): `ruinexPlace.rbxl` is now
+  decoded; 34 more scripts are scanned and give one finding,
+  `ruinexPlace.rbxl:ServerScriptService.ruinexMgnt:4:1 RL005`, the same
+  handler as the already reviewed `ruinexMgnt.lua:4 RL005` (TP; the place
+  file holds a copy of the scripts).
+* `tommyscholly/wave` (18 files) and `tue8/InventoryMakerKnit` (1 file): the
+  folders use a Rojo project, so the place/model files are counted as skipped
+  and the results are unchanged.
+
+**New: public repositories that commit place files** (found with GitHub code
+search for `OnServerEvent` in `.rbxlx` files, shallow-cloned on 2026-12-10,
+nothing executed). Each place/model file was also scanned on its own:
+
+| Repository | Commit | Rojo | File | Scripts scanned / client skipped | Handlers | Findings |
+|---|---|---|---|---|---|---|
+| [YarikSuperpro/FPX](https://github.com/YarikSuperpro/FPX) | 52f73b2 | no | `FPX.rbxl`, `.rbxlx`, `.rbxm`, `.rbxmx` | 2 / 1 each | 0 | 0 |
+| [dobachi/roblox-rpg](https://github.com/dobachi/roblox-rpg) | 96633c3 | yes | `place.rbxlx` | 36 / 13 | 6 | 1 |
+| [FiaresAlan/FeedAGiant](https://github.com/FiaresAlan/FeedAGiant) | 374c954 | yes | `FeedAGiant.rbxl` | 17 / 12 | 16 | 0 |
+| | | | `FeedAGiant.rbxlx` | 16 / 12 | 16 | 0 |
+| | | | `tools/Rojo_plugin_v7.4.4.rbxm` | 79 / 0 | 0 | 0 |
+| [LLCOOLTIGHT/TightHunter](https://github.com/LLCOOLTIGHT/TightHunter) | ad1db13 | yes | `TightHunter-Fixed.rbxlx` | 10 / 3 | 5 | 0 |
+| | | | `TightHunter-Test.rbxlx` | 11 / 6 | 5 | 0 |
+| [andyjphu/iron-islands](https://github.com/andyjphu/iron-islands) | 5413fd7 | yes | `iron-islands-lobby.rbxlx` | 5 / 2 | 3 | 0 |
+| | | | `iron-islands-match.rbxlx` | 9 / 5 | 3 | 0 |
+| [mduczzz/Train-To-God](https://github.com/mduczzz/Train-To-God) | 5e8e666 | yes | `TrainToGod.rbxlx`, `test.rbxlx` | 4 / 1 each | 9 | 0 |
+
+| Finding | Verdict | Note |
+|---|---|---|
+| roblox-rpg `place.rbxlx:ServerStorage.ScenarioTests.Harness:66:16` RL006 | correct, low impact | `bridge:InvokeClient(player, ...)` in a scenario-test harness ModuleScript; the claim is right, but it is test tooling, not a game remote |
+
+Observations:
+
+* All 14 files decoded without error (largest 473 kB, 107-232 ms per file
+  including process start on the development machine); the binary and XML
+  saves of FPX give identical scripts (place: 3, model: 3). FPX is the only
+  Studio-only repository and a real RunContext case: `ReplicatedStorage.ServerAuthority`
+  is a Script with RunContext `Server` in ReplicatedStorage (scanned) and
+  `ReplicatedStorage.LocalScript` is a Script with RunContext `Client`
+  (skipped). Its one handler is a **miss**: it is wired through helper
+  functions, `Connect(GetProperty(CameraRotation, "OnServerEvent"), function(plr, data) ... end)`,
+  a shape the handler detection does not recognise (recall gap of the Luau
+  analysis, not of the place-file reader).
+* FeedAGiant's four animation models (`assets/anims/*.rbxmx`) contain no
+  scripts and were not counted in the table.
+* Directory scans of the five Rojo repositories skip their place/model files
+  (14 files) and are unchanged. In `dobachi/roblox-rpg` this hides the six
+  handlers above: they exist only in `place.rbxlx` (the Luau sources in the
+  repository contain no `OnServerEvent`/`OnServerInvoke`), so naming the place
+  file is needed there. The other repositories' place files repeat handlers
+  that the directory scan already analyses.
+* The Rojo plugin model (`Rojo_plugin_v7.4.4.rbxm`) is a Studio plugin, but
+  its Legacy Scripts are scanned as server code (documented limitation; no
+  handlers, no findings).
+* One finding in 15 files is a small sample; precision and recall of the
+  place-file path are those of the Luau analysis, which is unchanged.
+

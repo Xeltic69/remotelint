@@ -1,0 +1,48 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+  <Item class="Tool" referent="RBX0001">
+    <Properties>
+      <string name="Name">Sword</string>
+    </Properties>
+    <Item class="Script" referent="RBX0002">
+      <Properties>
+        <string name="Name">Server</string>
+        <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="LocalScript" referent="RBX0003">
+      <Properties>
+        <string name="Name">Client</string>
+        <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="Folder" referent="RBX0004">
+      <Properties>
+        <string name="Name">Client</string>
+      </Properties>
+      <Item class="ModuleScript" referent="RBX0005">
+        <Properties>
+          <string name="Name">Anim</string>
+          <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+    <Item class="ModuleScript" referent="RBX0006">
+      <Properties>
+        <string name="Name">Config</string>
+        <ProtectedString name="Source"><![CDATA[local M = {}
+function M.add(a, b) return a + b end
+return M
+]]></ProtectedString>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>
