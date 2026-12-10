@@ -1,0 +1,26 @@
+//! remotelint: static exploit linter for Roblox RemoteEvent / RemoteFunction
+//! server handlers written in Luau.
+//!
+//! ```
+//! use remotelint::{Config, lint_source};
+//!
+//! let src = r#"
+//! Remotes.Damage.OnServerEvent:Connect(function(player, target, amount)
+//!     target.Humanoid:TakeDamage(amount)
+//! end)
+//! "#;
+//! let report = lint_source(src, "Combat.server.luau", &Config::default()).unwrap();
+//! assert!(report.findings.iter().any(|f| f.rule_id == "RL004"));
+//! ```
+
+pub mod analyze;
+pub mod config;
+pub mod output;
+pub mod rules;
+pub mod scan;
+pub mod suppress;
+
+pub use analyze::{FileReport, Finding, ParseFailure, lint_source};
+pub use config::Config;
+pub use rules::{Level, RULES, Rule};
+pub use scan::{Report, lint_paths};

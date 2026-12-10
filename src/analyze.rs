@@ -1,0 +1,1451 @@
+//! Core analysis: find server handlers in one Luau file and apply the rules.
+//!
+//! The analysis is purely syntactic and flow-insensitive inside a handler:
+//! a check anywhere in the handler counts, regardless of order. That keeps
+//! false positives low at the cost of missing some real issues (see README).
+
+use crate::config::{Config, RuleSetting, last_segment};
+use crate::rules::{Level, find_rule};
+use full_moon::LuaVersion;
+use full_moon::ast::{
+    Assignment, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall,
+    FunctionDeclaration, GenericFor, Index, LocalAssignment, LocalFunction, NumericFor, Parameter,
+    Prefix, Suffix, Var,
+};
+use full_moon::node::Node;
+use full_moon::tokenizer::{TokenReference, TokenType};
+use full_moon::visitors::{Visit, Visitor};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// One reported problem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub level: Level,
+    pub message: String,
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+    /// Client argument the finding is about, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
+    /// Remote expression, e.g. `Remotes.Buy`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+}
+
+/// Result of linting one file.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FileReport {
+    pub findings: Vec<Finding>,
+    /// Number of server handlers that were analysed.
+    pub handlers: usize,
+    /// Handlers found but not analysable (e.g. wrapped in a call).
+    pub unresolved_handlers: usize,
+}
+
+/// Parse error for one file.
+#[derive(Debug, Clone, Serialize)]
+pub struct ParseFailure {
+    pub path: String,
+    pub message: String,
+}
+
+type Pos = (usize, usize);
+
+fn pos_of(node: &impl Node) -> Pos {
+    node.start_position()
+        .map(|p| (p.line(), p.character()))
+        .unwrap_or((0, 0))
+}
+
+fn ident(t: &TokenReference) -> Option<&str> {
+    match t.token_type() {
+        TokenType::Identifier { identifier } => Some(identifier.as_str()),
+        _ => None,
+    }
+}
+
+/// Source text of a node without comments/whitespace.
+fn compact(node: &impl Node) -> String {
+    let mut s = String::new();
+    for t in node.tokens() {
+        s.push_str(&t.token().to_string());
+    }
+    s
+}
+
+/// Strip parentheses and `::` type assertions.
+fn strip(mut e: &Expression) -> &Expression {
+    loop {
+        match e {
+            Expression::Parentheses { expression, .. } => e = expression,
+            Expression::TypeAssertion { expression, .. } => e = expression,
+            _ => return e,
+        }
+    }
+}
+
+/// `Some(name)` if the expression is a bare identifier.
+fn as_name(e: &Expression) -> Option<&str> {
+    match strip(e) {
+        Expression::Var(Var::Name(t)) => ident(t),
+        _ => None,
+    }
+}
+
+/// Identifiers referenced by a node, skipping field names after `.`/`:`.
+fn referenced_names(node: &impl Node) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut prev_is_access = false;
+    for t in node.tokens() {
+        let text = t.token().to_string();
+        if let Some(name) = ident(t)
+            && !prev_is_access
+        {
+            out.insert(name.to_string());
+        }
+        prev_is_access = text == "." || text == ":";
+    }
+    out
+}
+
+enum Literal {
+    Str(String),
+    Other,
+    Nil,
+}
+
+fn literal(e: &Expression) -> Option<Literal> {
+    match strip(e) {
+        Expression::String(t) => match t.token_type() {
+            TokenType::StringLiteral { literal, .. } => Some(Literal::Str(literal.to_string())),
+            _ => Some(Literal::Other),
+        },
+        Expression::Number(_) => Some(Literal::Other),
+        Expression::Symbol(t) => {
+            if t.token().to_string() == "nil" {
+                Some(Literal::Nil)
+            } else {
+                Some(Literal::Other)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// One call inside a call chain such as `a.b:c(x)(y)`.
+struct CallInfo<'a> {
+    callee: String,
+    method: Option<String>,
+    /// True when the receiver/callee chain mentions a name (computed lazily).
+    receiver_names: HashSet<String>,
+    /// Name of the chain's root if it is a plain identifier.
+    root: Option<String>,
+    /// True when this call is the first suffix after the root identifier.
+    receiver_is_root: bool,
+    args: &'a FunctionArgs,
+    pos: Pos,
+}
+
+fn call_chain(fc: &FunctionCall) -> Vec<CallInfo<'_>> {
+    let mut out = Vec::new();
+    let (mut path, root, mut names) = match fc.prefix() {
+        Prefix::Name(t) => {
+            let n = ident(t).unwrap_or_default().to_string();
+            let mut set = HashSet::new();
+            set.insert(n.clone());
+            (n.clone(), Some(n), set)
+        }
+        Prefix::Expression(e) => (compact(e.as_ref()), None, referenced_names(e.as_ref())),
+        _ => (String::new(), None, HashSet::new()),
+    };
+    for (i, s) in fc.suffixes().enumerate() {
+        match s {
+            Suffix::Index(Index::Dot { name, .. }) => {
+                path.push('.');
+                path.push_str(&name.token().to_string());
+            }
+            Suffix::Index(Index::Brackets { expression, .. }) => {
+                path.push('[');
+                path.push_str(&compact(expression.as_ref()));
+                path.push(']');
+                names.extend(referenced_names(expression.as_ref()));
+            }
+            Suffix::Call(Call::AnonymousCall(args)) => {
+                out.push(CallInfo {
+                    callee: path.clone(),
+                    method: None,
+                    receiver_names: names.clone(),
+                    root: root.clone(),
+                    receiver_is_root: false,
+                    args,
+                    pos: pos_of(s),
+                });
+                names.extend(referenced_names(args.as_ref()));
+                path.push_str("()");
+            }
+            Suffix::Call(Call::MethodCall(mc)) => {
+                let m = mc.name().token().to_string();
+                out.push(CallInfo {
+                    callee: format!("{path}:{m}"),
+                    method: Some(m.clone()),
+                    receiver_names: names.clone(),
+                    root: root.clone(),
+                    receiver_is_root: i == 0 && root.is_some(),
+                    args: mc.args(),
+                    pos: pos_of(s),
+                });
+                names.extend(referenced_names(mc.args()));
+                path.push(':');
+                path.push_str(&m);
+                path.push_str("()");
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// True if the value of `p` flows into `e` directly: as itself, through
+/// arithmetic, a table constructor, or a value constructor/conversion such as
+/// `CFrame.new(p)` or `tonumber(p)`. Lookups like `Players:GetPlayerByUserId(p)`
+/// or `Items[p]` select a server-side value and do not count.
+fn flows_directly(e: &Expression, p: &str) -> bool {
+    match strip(e) {
+        Expression::Var(Var::Name(t)) => ident(t) == Some(p),
+        Expression::BinaryOperator { lhs, rhs, .. } => {
+            flows_directly(lhs, p) || flows_directly(rhs, p)
+        }
+        Expression::UnaryOperator { expression, .. } => flows_directly(expression, p),
+        Expression::TableConstructor(tc) => tc.fields().iter().any(|f| match f {
+            Field::ExpressionKey { value, .. } | Field::NameKey { value, .. } => {
+                flows_directly(value, p)
+            }
+            Field::NoKey(value) => flows_directly(value, p),
+            _ => false,
+        }),
+        Expression::FunctionCall(fc) => {
+            let chain = call_chain(fc);
+            let [call] = chain.as_slice() else {
+                return false;
+            };
+            let constructor = ["CFrame.", "Vector3.", "Vector2.", "math.", "string.format"]
+                .iter()
+                .any(|pre| call.callee.starts_with(pre))
+                || matches!(call.callee.as_str(), "tonumber" | "tostring");
+            constructor && arg_exprs(call.args).iter().any(|a| flows_directly(a, p))
+        }
+        _ => false,
+    }
+}
+
+fn arg_exprs(args: &FunctionArgs) -> Vec<&Expression> {
+    match args {
+        FunctionArgs::Parentheses { arguments, .. } => arguments.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handler discovery
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandlerKind {
+    Event,
+    Invoke,
+}
+
+impl HandlerKind {
+    fn label(self) -> &'static str {
+        match self {
+            HandlerKind::Event => "OnServerEvent",
+            HandlerKind::Invoke => "OnServerInvoke",
+        }
+    }
+}
+
+enum HandlerTarget {
+    Body(Box<FunctionBody>),
+    Named(String),
+    Unresolvable,
+}
+
+struct HandlerSite {
+    remote: String,
+    kind: HandlerKind,
+    pos: Pos,
+    target: HandlerTarget,
+}
+
+#[derive(Default)]
+struct Discovery {
+    handlers: Vec<HandlerSite>,
+    /// Function declarations by name: (line, body).
+    functions: HashMap<String, Vec<(usize, FunctionBody)>>,
+    invoke_client: Vec<(Pos, String)>,
+}
+
+impl Discovery {
+    fn target_from_expr(e: &Expression) -> HandlerTarget {
+        match strip(e) {
+            Expression::Function(f) => HandlerTarget::Body(Box::new(f.body().clone())),
+            Expression::Var(Var::Name(t)) => match ident(t) {
+                Some(n) => HandlerTarget::Named(n.to_string()),
+                None => HandlerTarget::Unresolvable,
+            },
+            Expression::Var(v @ Var::Expression(_)) => HandlerTarget::Named(compact(v)),
+            _ => HandlerTarget::Unresolvable,
+        }
+    }
+
+    fn add_function(&mut self, name: String, line: usize, body: &FunctionBody) {
+        self.functions
+            .entry(name)
+            .or_default()
+            .push((line, body.clone()));
+    }
+}
+
+impl Visitor for Discovery {
+    fn visit_function_call(&mut self, fc: &FunctionCall) {
+        let mut path = match fc.prefix() {
+            Prefix::Name(t) => ident(t).unwrap_or_default().to_string(),
+            Prefix::Expression(e) => compact(e.as_ref()),
+            _ => String::new(),
+        };
+        for s in fc.suffixes() {
+            match s {
+                Suffix::Index(i) => path.push_str(&compact(i)),
+                Suffix::Call(Call::MethodCall(mc)) => {
+                    let m = mc.name().token().to_string();
+                    if matches!(
+                        m.as_str(),
+                        "Connect" | "connect" | "Once" | "ConnectParallel"
+                    ) && let Some(remote) = path.strip_suffix(".OnServerEvent")
+                    {
+                        let target = arg_exprs(mc.args())
+                            .first()
+                            .map(|e| Discovery::target_from_expr(e))
+                            .unwrap_or(HandlerTarget::Unresolvable);
+                        self.handlers.push(HandlerSite {
+                            remote: remote.to_string(),
+                            kind: HandlerKind::Event,
+                            pos: pos_of(fc),
+                            target,
+                        });
+                    }
+                    if m == "InvokeClient" {
+                        self.invoke_client.push((pos_of(s), path.clone()));
+                    }
+                    path.push(':');
+                    path.push_str(&m);
+                    path.push_str("()");
+                }
+                Suffix::Call(Call::AnonymousCall(_)) => path.push_str("()"),
+                _ => {}
+            }
+        }
+    }
+
+    fn visit_assignment(&mut self, a: &Assignment) {
+        let exprs: Vec<&Expression> = a.expressions().iter().collect();
+        for (i, var) in a.variables().iter().enumerate() {
+            let target = compact(var);
+            let Some(rhs) = exprs.get(i) else { continue };
+            if let Some(remote) = target.strip_suffix(".OnServerInvoke") {
+                self.handlers.push(HandlerSite {
+                    remote: remote.to_string(),
+                    kind: HandlerKind::Invoke,
+                    pos: pos_of(var),
+                    target: Discovery::target_from_expr(rhs),
+                });
+            } else if let Expression::Function(f) = strip(rhs) {
+                self.add_function(target, pos_of(var).0, f.body());
+            }
+        }
+    }
+
+    fn visit_local_function(&mut self, lf: &LocalFunction) {
+        if let Some(n) = ident(lf.name()) {
+            self.add_function(n.to_string(), pos_of(lf).0, lf.body());
+        }
+    }
+
+    fn visit_function_declaration(&mut self, fd: &FunctionDeclaration) {
+        // Method declarations (`function M:f`) have an implicit `self` and are
+        // keyed with `:` so they never match a `.`-style reference.
+        self.add_function(compact(fd.name()), pos_of(fd).0, fd.body());
+    }
+
+    fn visit_local_assignment(&mut self, la: &LocalAssignment) {
+        let exprs: Vec<&Expression> = la.expressions().iter().collect();
+        for (i, name) in la.names().iter().enumerate() {
+            if let (Some(n), Some(Expression::Function(f))) =
+                (ident(name), exprs.get(i).map(|e| strip(e)))
+            {
+                self.add_function(n.to_string(), pos_of(name).0, f.body());
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-handler analysis
+// ---------------------------------------------------------------------------
+
+/// Members that only exist on Instances (evidence that a value is an Instance).
+const INSTANCE_MEMBERS: &[&str] = &[
+    "Parent",
+    "Destroy",
+    "Clone",
+    "FindFirstChild",
+    "FindFirstChildOfClass",
+    "FindFirstChildWhichIsA",
+    "FindFirstAncestor",
+    "FindFirstAncestorOfClass",
+    "FindFirstAncestorWhichIsA",
+    "WaitForChild",
+    "GetChildren",
+    "GetDescendants",
+    "GetAttribute",
+    "GetAttributes",
+    "SetAttribute",
+    "ClassName",
+    "IsA",
+    "IsDescendantOf",
+    "IsAncestorOf",
+    "Anchored",
+    "CanCollide",
+    "ClearAllChildren",
+    "PivotTo",
+    "GetPivot",
+];
+
+/// Methods that modify (or duplicate) an Instance.
+const MUTATING_METHODS: &[&str] = &[
+    "Destroy",
+    "Remove",
+    "ClearAllChildren",
+    "Clone",
+    "SetAttribute",
+    "BreakJoints",
+    "TakeDamage",
+    "PivotTo",
+    "SetPrimaryPartCFrame",
+    "SetNetworkOwner",
+    "ApplyImpulse",
+    "MoveTo",
+];
+
+const OWNERSHIP_METHODS: &[&str] = &[
+    "IsDescendantOf",
+    "IsAncestorOf",
+    "FindFirstAncestor",
+    "FindFirstAncestorOfClass",
+    "FindFirstAncestorWhichIsA",
+    "GetPlayerFromCharacter",
+];
+
+const DATASTORE_WRITES: &[&str] = &["SetAsync", "UpdateAsync", "IncrementAsync", "RemoveAsync"];
+
+const MOVEMENT_PROPS: &[&str] = &[
+    "CFrame",
+    "Position",
+    "Orientation",
+    "Velocity",
+    "AssemblyLinearVelocity",
+    "AssemblyAngularVelocity",
+    "WalkSpeed",
+    "JumpPower",
+    "JumpHeight",
+    "Size",
+];
+
+const MOVEMENT_METHODS: &[&str] = &["PivotTo", "SetPrimaryPartCFrame", "TranslateBy"];
+
+/// Calls that make a handler "costly or state-changing" for RL005.
+const COSTLY_CALLS: &[&str] = &[
+    "SetAsync",
+    "UpdateAsync",
+    "IncrementAsync",
+    "RemoveAsync",
+    "GetAsync",
+    "PublishAsync",
+    "PostAsync",
+    "RequestAsync",
+    "Raycast",
+    "Blockcast",
+    "Spherecast",
+    "Shapecast",
+    "ComputeAsync",
+    "Clone",
+    "TakeDamage",
+    "LoadCharacter",
+    "GetPartBoundsInBox",
+    "GetPartBoundsInRadius",
+    "GetPartsInPart",
+];
+
+const RATE_WORDS: &[&str] = &[
+    "cooldown",
+    "debounce",
+    "ratelimit",
+    "rate_limit",
+    "throttle",
+    "lastfire",
+    "last_fire",
+    "lastfired",
+    "lastuse",
+    "last_use",
+    "lastused",
+    "lastrequest",
+    "lastcall",
+    "lastclick",
+    "lasttime",
+    "last_time",
+    "lasthit",
+    "lastattack",
+    "spam",
+    "limiter",
+    "bucket",
+    "canfire",
+    "canuse",
+    "isbusy",
+    "busy",
+    "processing",
+    "inprogress",
+];
+
+const TIME_CALLS: &[&str] = &[
+    "tick",
+    "os.clock",
+    "os.time",
+    "time",
+    "DateTime.now",
+    "workspace:GetServerTimeNow",
+    "Workspace:GetServerTimeNow",
+];
+
+#[derive(Default, Debug)]
+struct Facts {
+    typed: bool,
+    number_typed: bool,
+    finite: bool,
+    bounded: bool,
+    owned: bool,
+    instance_evidence: bool,
+    direct_use: Option<(Pos, &'static str)>,
+    numeric_use: Option<Pos>,
+    mutation: Option<(Pos, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SinkCond {
+    Always,
+    IfUnbounded,
+    IfUnboundedAndUnowned,
+}
+
+struct SinkHit {
+    param: String,
+    sink: String,
+    pos: Pos,
+    cond: SinkCond,
+    level: Option<Level>,
+}
+
+struct HandlerAnalysis<'c> {
+    cfg: &'c Config,
+    params: Vec<String>,
+    facts: BTreeMap<String, Facts>,
+    sinks: Vec<SinkHit>,
+    costly: Option<String>,
+    /// Name of the first parameter (the sending Player).
+    sender: Option<String>,
+    rate_evidence: bool,
+    /// Positions of `T[p]` reads, and of `T[p] = v` writes (writes are not lookups).
+    lookups: Vec<(String, Pos)>,
+    key_writes: HashSet<Pos>,
+}
+
+fn validator_by_name(last: &str) -> bool {
+    let l = last.to_ascii_lowercase();
+    if [
+        "valid", "check", "verify", "sanit", "assert", "ensure", "guard",
+    ]
+    .iter()
+    .any(|p| l.starts_with(p))
+    {
+        return true;
+    }
+    // `isValid`, `is_number`, `IsOwner`: "is" followed by an upper-case letter or `_`.
+    let b = last.as_bytes();
+    b.len() > 2
+        && (b[0] == b'i' || b[0] == b'I')
+        && b[1] == b's'
+        && (b[2].is_ascii_uppercase() || b[2] == b'_')
+        && !matches!(last, "IsA" | "IsDescendantOf" | "IsAncestorOf")
+}
+
+impl<'c> HandlerAnalysis<'c> {
+    fn new(cfg: &'c Config, sender: Option<String>, params: Vec<String>) -> Self {
+        let facts = params
+            .iter()
+            .map(|p| (p.clone(), Facts::default()))
+            .collect();
+        HandlerAnalysis {
+            cfg,
+            params,
+            facts,
+            sinks: Vec::new(),
+            costly: None,
+            sender,
+            rate_evidence: false,
+            lookups: Vec::new(),
+            key_writes: HashSet::new(),
+        }
+    }
+
+    fn param_of(&self, e: &Expression) -> Option<String> {
+        as_name(e)
+            .filter(|n| self.facts.contains_key(*n))
+            .map(str::to_string)
+    }
+
+    fn params_in(&self, node: &impl Node) -> Vec<String> {
+        let names = referenced_names(node);
+        self.params
+            .iter()
+            .filter(|p| names.contains(*p))
+            .cloned()
+            .collect()
+    }
+
+    fn f(&mut self, p: &str) -> &mut Facts {
+        self.facts.get_mut(p).expect("param")
+    }
+
+    fn use_direct(&mut self, p: &str, pos: Pos, kind: &'static str) {
+        let f = self.f(p);
+        if f.direct_use.is_none() {
+            f.direct_use = Some((pos, kind));
+        }
+    }
+
+    fn use_numeric(&mut self, p: &str, pos: Pos) {
+        let f = self.f(p);
+        if f.numeric_use.is_none() {
+            f.numeric_use = Some(pos);
+        }
+    }
+
+    fn validate_fully(&mut self, p: &str) {
+        let f = self.f(p);
+        f.typed = true;
+        f.finite = true;
+        f.bounded = true;
+        f.owned = true;
+    }
+
+    fn sink(&mut self, param: &str, sink: &str, pos: Pos, cond: SinkCond, level: Option<Level>) {
+        self.sinks.push(SinkHit {
+            param: param.to_string(),
+            sink: sink.to_string(),
+            pos,
+            cond,
+            level,
+        });
+    }
+
+    fn mark_costly(&mut self, what: &str) {
+        if self.costly.is_none() {
+            self.costly = Some(what.to_string());
+        }
+    }
+
+    /// Record uses rooted at a parameter: `p.x`, `p:m()`, `p[k]`.
+    fn rooted_use(&mut self, p: &str, first: Option<&Suffix>, pos: Pos) {
+        self.use_direct(p, pos, "indexed");
+        let member = match first {
+            Some(Suffix::Index(Index::Dot { name, .. })) => Some(name.token().to_string()),
+            Some(Suffix::Call(Call::MethodCall(mc))) => Some(mc.name().token().to_string()),
+            _ => None,
+        };
+        if let Some(m) = member {
+            if INSTANCE_MEMBERS.contains(&m.as_str()) {
+                self.f(p).instance_evidence = true;
+            }
+            if m == "IsA" {
+                self.f(p).typed = true;
+            }
+        }
+    }
+
+    fn assignment_target(
+        &mut self,
+        var: &Var,
+        rhs: Option<&Expression>,
+        compound_op: Option<&str>,
+    ) {
+        let pos = pos_of(var);
+        if let Var::Expression(ve) = var {
+            let suffixes: Vec<&Suffix> = ve.suffixes().collect();
+            // `p.X = ...`: mutation of a client value.
+            if let Prefix::Name(t) = ve.prefix()
+                && let Some(n) = ident(t)
+                && self.facts.contains_key(n)
+            {
+                let n = n.to_string();
+                let prop = compact(ve.as_ref());
+                let f = self.f(&n);
+                if f.mutation.is_none() {
+                    f.mutation = Some((pos, format!("assignment to `{prop}`")));
+                }
+            }
+            // `T[p] = v`: client-chosen key write.
+            if let Some(Suffix::Index(Index::Brackets { expression, .. })) = suffixes.last()
+                && let Some(p) = self.param_of(expression)
+            {
+                self.key_writes.insert(pos_of(expression.as_ref()));
+                self.use_direct(&p, pos, "used as a table key in a write");
+            }
+        }
+        let target = compact(var);
+        let prop = last_segment(&target).to_string();
+        let Some(rhs) = rhs else { return };
+        let rhs_params: Vec<String> = self
+            .params
+            .iter()
+            .filter(|p| flows_directly(rhs, p))
+            .cloned()
+            .collect();
+        if rhs_params.is_empty() {
+            return;
+        }
+        let rhs_op = match strip(rhs) {
+            Expression::BinaryOperator { binop, .. } => binop.token().token().to_string(),
+            _ => String::new(),
+        };
+        // Client-controlled gains (`+=`, `x.Value + p`) are always reported;
+        // costs (`-=`, `x.Value - p * price`) only without a bounds check.
+        let is_gain = compound_op == Some("+=") || (compound_op.is_none() && rhs_op == "+");
+        let is_change = compound_op.is_some() || rhs_op == "+" || rhs_op == "-";
+        for p in rhs_params {
+            match prop.as_str() {
+                "Health" | "MaxHealth" => {
+                    self.mark_costly(&format!("{prop} change"));
+                    self.sink(
+                        &p,
+                        &format!("`{target}`"),
+                        pos,
+                        SinkCond::Always,
+                        Some(Level::Error),
+                    );
+                }
+                "Value" => {
+                    let leaderstats = target.to_ascii_lowercase().contains("leaderstats");
+                    if is_gain && (compound_op.is_some() || leaderstats) {
+                        self.mark_costly("value change");
+                        self.sink(
+                            &p,
+                            &format!("`{target}` (increment)"),
+                            pos,
+                            SinkCond::Always,
+                            Some(Level::Error),
+                        );
+                    } else if is_change && (compound_op.is_some() || leaderstats) {
+                        self.mark_costly("value change");
+                        self.sink(
+                            &p,
+                            &format!("`{target}` (change)"),
+                            pos,
+                            SinkCond::IfUnbounded,
+                            None,
+                        );
+                    } else if leaderstats {
+                        self.sink(&p, &format!("`{target}`"), pos, SinkCond::IfUnbounded, None);
+                    }
+                }
+                _ if MOVEMENT_PROPS.contains(&prop.as_str()) => {
+                    self.sink(&p, &format!("`{target}`"), pos, SinkCond::IfUnbounded, None);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Visitor for HandlerAnalysis<'_> {
+    fn visit_function_call(&mut self, fc: &FunctionCall) {
+        let suffixes: Vec<&Suffix> = fc.suffixes().collect();
+        // Uses rooted at a parameter: `p:Method()`, `p.Child:Method()`.
+        if let Prefix::Name(t) = fc.prefix()
+            && let Some(n) = ident(t)
+            && self.facts.contains_key(n)
+            && !suffixes.is_empty()
+        {
+            let n = n.to_string();
+            self.rooted_use(&n, suffixes.first().copied(), pos_of(fc));
+            for s in &suffixes {
+                if let Suffix::Call(Call::MethodCall(mc)) = s {
+                    let m = mc.name().token().to_string();
+                    if MUTATING_METHODS.contains(&m.as_str()) {
+                        let f = self.f(&n);
+                        // Only Instances have these methods.
+                        f.instance_evidence = true;
+                        if f.mutation.is_none() {
+                            f.mutation = Some((pos_of(*s), format!("`:{m}()`")));
+                        }
+                    }
+                    if OWNERSHIP_METHODS.contains(&m.as_str()) {
+                        self.f(&n).owned = true;
+                    }
+                }
+            }
+        }
+        // Lookups `Items[p]` inside a call chain.
+        for s in &suffixes {
+            if let Suffix::Index(Index::Brackets { expression, .. }) = s
+                && let Some(p) = self.param_of(expression)
+            {
+                self.lookups.push((p, pos_of(expression.as_ref())));
+            }
+        }
+
+        for call in call_chain(fc) {
+            let last = last_segment(&call.callee).to_string();
+            let arg_params = self.params_in(call.args);
+            let direct_args: Vec<String> = arg_exprs(call.args)
+                .iter()
+                .filter_map(|e| self.param_of(e))
+                .collect();
+
+            // Damage applied to the sender's own character is not an abuse vector.
+            let hits_sender = last == "TakeDamage"
+                && self.sender.as_ref().is_some_and(|s| {
+                    call.receiver_names.contains(s) || referenced_names(call.args).contains(s)
+                });
+            if (COSTLY_CALLS.contains(&last.as_str()) && !hits_sender)
+                || call.callee == "Instance.new"
+            {
+                self.mark_costly(&format!("{}()", call.callee));
+            }
+            if TIME_CALLS.contains(&call.callee.as_str()) || self.cfg.is_rate_limiter(&call.callee)
+            {
+                self.rate_evidence = true;
+            }
+            if last == "GetServerTimeNow" {
+                self.rate_evidence = true;
+            }
+
+            // Validation-like calls.
+            let is_t_lib = call.callee.starts_with("t.") && call.method.is_none();
+            let is_validator = self.cfg.is_validator(&call.callee)
+                || (call.method.is_none() || !call.receiver_is_root)
+                    && validator_by_name(&last)
+                    && !is_t_lib;
+            for p in &arg_params {
+                match call.callee.as_str() {
+                    "typeof" | "type" | "tostring" | "assert" => self.f(p).typed = true,
+                    "tonumber" => {
+                        let f = self.f(p);
+                        f.typed = true;
+                        f.number_typed = true;
+                    }
+                    "math.isfinite" => self.f(p).finite = true,
+                    "math.clamp" | "math.min" | "math.max" => self.f(p).bounded = true,
+                    _ => {}
+                }
+                if is_t_lib || is_validator {
+                    self.validate_fully(p);
+                }
+                if OWNERSHIP_METHODS.contains(&last.as_str()) {
+                    self.f(p).owned = true;
+                }
+            }
+            if OWNERSHIP_METHODS.contains(&last.as_str()) {
+                for p in self.params.clone() {
+                    if call.receiver_names.contains(&p) {
+                        self.f(&p).owned = true;
+                    }
+                }
+            }
+            for p in &direct_args {
+                if call.callee.starts_with("math.") && call.callee != "math.isfinite" {
+                    self.use_direct(p, call.pos, "passed to a math function");
+                    self.use_numeric(p, call.pos);
+                }
+            }
+
+            // Sinks: only values that flow directly (not via lookups) count.
+            let method = call.method.as_deref().unwrap_or("");
+            let flow_params: Vec<String> = self
+                .params
+                .iter()
+                .filter(|p| arg_exprs(call.args).iter().any(|e| flows_directly(e, p)))
+                .cloned()
+                .collect();
+            for p in &flow_params {
+                if method == "TakeDamage" {
+                    self.sink(
+                        p,
+                        "`:TakeDamage()`",
+                        call.pos,
+                        SinkCond::Always,
+                        Some(Level::Error),
+                    );
+                } else if DATASTORE_WRITES.contains(&method) {
+                    self.sink(
+                        p,
+                        &format!("DataStore `:{method}()`"),
+                        call.pos,
+                        SinkCond::IfUnbounded,
+                        None,
+                    );
+                } else if call.method.is_some()
+                    && call
+                        .receiver_names
+                        .iter()
+                        .any(|n| n.contains("Marketplace"))
+                {
+                    self.sink(
+                        p,
+                        &format!("`MarketplaceService:{method}()`"),
+                        call.pos,
+                        SinkCond::IfUnbounded,
+                        Some(Level::Note),
+                    );
+                } else if MOVEMENT_METHODS.contains(&method) {
+                    self.sink(
+                        p,
+                        &format!("`:{method}()`"),
+                        call.pos,
+                        SinkCond::IfUnbounded,
+                        None,
+                    );
+                }
+            }
+            if method == "Destroy" && !call.receiver_is_root {
+                for p in self.params.clone() {
+                    if call.receiver_names.contains(&p) && call.root.as_deref() != Some(p.as_str())
+                    {
+                        self.sink(
+                            &p,
+                            "`:Destroy()` on an instance chosen by the client",
+                            call.pos,
+                            SinkCond::IfUnboundedAndUnowned,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn visit_expression(&mut self, e: &Expression) {
+        match e {
+            Expression::BinaryOperator { lhs, binop, rhs } => {
+                let op = binop.token().token().to_string();
+                let pos = pos_of(binop.token());
+                let sides = [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())];
+                match op.as_str() {
+                    "+" | "-" | "*" | "/" | "//" | "%" | "^" => {
+                        for (side, _) in sides {
+                            if let Some(p) = self.param_of(side) {
+                                self.use_direct(&p, pos, "used in arithmetic");
+                                self.use_numeric(&p, pos);
+                            }
+                        }
+                    }
+                    ".." => {
+                        for (side, _) in sides {
+                            if let Some(p) = self.param_of(side) {
+                                self.use_direct(&p, pos, "concatenated");
+                            }
+                        }
+                    }
+                    "<" | ">" | "<=" | ">=" => {
+                        for (side, other) in sides {
+                            for p in self.params_in(side) {
+                                self.f(&p).bounded = true;
+                                if compact(other).contains("math.huge") {
+                                    self.f(&p).finite = true;
+                                }
+                            }
+                            if let Some(p) = self.param_of(side) {
+                                self.use_direct(&p, pos, "compared");
+                                self.use_numeric(&p, pos);
+                            }
+                        }
+                    }
+                    "==" | "~=" => {
+                        if let (Some(a), Some(b)) = (self.param_of(lhs), self.param_of(rhs))
+                            && a == b
+                        {
+                            self.f(&a).finite = true;
+                            return;
+                        }
+                        for (side, other) in sides {
+                            let ps = self.params_in(side);
+                            if ps.is_empty() {
+                                continue;
+                            }
+                            let other_text = compact(other);
+                            let side_is_type_call = matches!(strip(side), Expression::FunctionCall(fc)
+                                if matches!(compact(fc.prefix()).as_str(), "typeof" | "type"));
+                            for p in ps {
+                                match literal(other) {
+                                    Some(Literal::Nil) => {}
+                                    Some(Literal::Str(s)) => {
+                                        let f = self.f(&p);
+                                        f.typed = true;
+                                        if side_is_type_call {
+                                            if s == "number" {
+                                                f.number_typed = true;
+                                            } else if s == "Instance" {
+                                                f.instance_evidence = true;
+                                            }
+                                        } else {
+                                            f.bounded = true;
+                                        }
+                                    }
+                                    Some(Literal::Other) => {
+                                        let f = self.f(&p);
+                                        f.typed = true;
+                                        f.bounded = true;
+                                    }
+                                    None => {
+                                        let f = self.f(&p);
+                                        if other_text.contains("math.huge") {
+                                            f.finite = true;
+                                        } else if side_is_type_call {
+                                            f.typed = true;
+                                        } else {
+                                            f.owned = true;
+                                            f.bounded = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Expression::UnaryOperator { unop, expression } => {
+                let op = unop.token().token().to_string();
+                if let Some(p) = self.param_of(expression) {
+                    let pos = pos_of(unop.token());
+                    if op == "-" {
+                        self.use_direct(&p, pos, "negated");
+                        self.use_numeric(&p, pos);
+                    } else if op == "#" {
+                        self.use_direct(&p, pos, "length-taken");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_var(&mut self, var: &Var) {
+        if let Var::Expression(ve) = var {
+            let suffixes: Vec<&Suffix> = ve.suffixes().collect();
+            if let Prefix::Name(t) = ve.prefix()
+                && let Some(n) = ident(t)
+                && self.facts.contains_key(n)
+                && !suffixes.is_empty()
+            {
+                let n = n.to_string();
+                self.rooted_use(&n, suffixes.first().copied(), pos_of(var));
+            }
+            for s in &suffixes {
+                if let Suffix::Index(Index::Brackets { expression, .. }) = s
+                    && let Some(p) = self.param_of(expression)
+                {
+                    self.lookups.push((p, pos_of(expression.as_ref())));
+                }
+            }
+        }
+    }
+
+    fn visit_assignment(&mut self, a: &Assignment) {
+        let exprs: Vec<&Expression> = a.expressions().iter().collect();
+        let vars: Vec<&Var> = a.variables().iter().collect();
+        for (i, var) in vars.iter().enumerate() {
+            // `seen[player] = true`: per-player state written by the handler is
+            // treated as a debounce (precision over recall).
+            if let Var::Expression(ve) = var
+                && let Some(Suffix::Index(Index::Brackets { expression, .. })) =
+                    ve.suffixes().last()
+                && as_name(expression).is_some_and(|n| self.sender.as_deref() == Some(n))
+            {
+                self.rate_evidence = true;
+            }
+            let rhs = exprs.get(i).copied().or_else(|| exprs.last().copied());
+            self.assignment_target(var, rhs, None);
+        }
+    }
+
+    fn visit_compound_assignment(&mut self, c: &full_moon::ast::CompoundAssignment) {
+        let op = c.compound_operator().token().token().to_string();
+        if let Some(p) = self.param_of(c.rhs()) {
+            let pos = pos_of(c.rhs());
+            if op == "..=" {
+                self.use_direct(&p, pos, "concatenated");
+            } else {
+                self.use_direct(&p, pos, "used in arithmetic");
+                self.use_numeric(&p, pos);
+            }
+        }
+        self.assignment_target(c.lhs(), Some(c.rhs()), Some(&op));
+    }
+
+    fn visit_numeric_for(&mut self, nf: &NumericFor) {
+        for e in [Some(nf.start()), Some(nf.end()), nf.step()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(p) = self.param_of(e) {
+                let pos = pos_of(e);
+                self.use_direct(&p, pos, "used as a loop bound");
+                self.use_numeric(&p, pos);
+            }
+        }
+    }
+
+    fn visit_generic_for(&mut self, gf: &GenericFor) {
+        for e in gf.expressions().iter() {
+            let target = match strip(e) {
+                Expression::FunctionCall(fc)
+                    if matches!(compact(fc.prefix()).as_str(), "pairs" | "ipairs") =>
+                {
+                    call_chain(fc)
+                        .first()
+                        .and_then(|c| arg_exprs(c.args).first().and_then(|a| self.param_of(a)))
+                }
+                other => self.param_of(other),
+            };
+            if let Some(p) = target {
+                self.use_direct(&p, pos_of(e), "iterated");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+/// Parse and lint one Luau source file. `path` is only used for reporting.
+pub fn lint_source(source: &str, path: &str, cfg: &Config) -> Result<FileReport, ParseFailure> {
+    let result = full_moon::parse_fallible(source, LuaVersion::luau());
+    if let Some(err) = result.errors().first() {
+        return Err(ParseFailure {
+            path: path.to_string(),
+            message: err
+                .to_string()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+        });
+    }
+    let ast = result.ast();
+    let mut disc = Discovery::default();
+    ast.nodes().visit(&mut disc);
+
+    let mut report = FileReport::default();
+    let mut findings = Vec::new();
+
+    for site in &disc.handlers {
+        let body = match &site.target {
+            HandlerTarget::Body(b) => Some(b.as_ref()),
+            HandlerTarget::Named(n) => disc.functions.get(n).and_then(|cands| {
+                cands
+                    .iter()
+                    .rev()
+                    .find(|(line, _)| *line <= site.pos.0)
+                    .or_else(|| cands.first())
+                    .map(|(_, b)| b)
+            }),
+            HandlerTarget::Unresolvable => None,
+        };
+        let Some(body) = body else {
+            report.unresolved_handlers += 1;
+            continue;
+        };
+        report.handlers += 1;
+        analyze_handler(site, body, cfg, path, &mut findings);
+    }
+
+    for (pos, path_text) in &disc.invoke_client {
+        let receiver = path_text.trim_end_matches("()");
+        findings.push(make_finding(
+            "RL006",
+            format!("`{receiver}:InvokeClient()` on the server: a client can yield this thread forever, disconnect or throw; use a RemoteEvent instead"),
+            path,
+            *pos,
+            None,
+            Some(receiver.to_string()),
+        ));
+    }
+
+    apply_config_and_suppressions(&mut findings, source, cfg);
+    findings.sort_by(|a, b| (a.line, a.column, &a.rule_id).cmp(&(b.line, b.column, &b.rule_id)));
+    findings.dedup();
+    report.findings = findings;
+    Ok(report)
+}
+
+fn make_finding(
+    rule_id: &str,
+    message: String,
+    path: &str,
+    pos: Pos,
+    param: Option<String>,
+    remote: Option<String>,
+) -> Finding {
+    let rule = find_rule(rule_id).expect("known rule");
+    Finding {
+        rule_id: rule.id.to_string(),
+        rule_name: rule.name.to_string(),
+        level: rule.default_level,
+        message,
+        path: path.to_string(),
+        line: pos.0,
+        column: pos.1,
+        param,
+        remote,
+    }
+}
+
+fn analyze_handler(
+    site: &HandlerSite,
+    body: &FunctionBody,
+    cfg: &Config,
+    path: &str,
+    out: &mut Vec<Finding>,
+) {
+    // First parameter is the sending Player (injected by the engine).
+    let sender = body.parameters().iter().next().and_then(|p| match p {
+        Parameter::Name(t) => ident(t).map(str::to_string),
+        _ => None,
+    });
+    let params: Vec<String> = body
+        .parameters()
+        .iter()
+        .skip(1)
+        .filter_map(|p| match p {
+            Parameter::Name(t) => ident(t).map(str::to_string),
+            _ => None,
+        })
+        .filter(|n| !n.starts_with('_'))
+        .collect();
+
+    let mut ha = HandlerAnalysis::new(cfg, sender, params);
+    body.visit(&mut ha);
+
+    // Rate-limit evidence from identifier names.
+    for name in referenced_names(body.block()) {
+        let l = name.to_ascii_lowercase();
+        if RATE_WORDS.iter().any(|w| l.contains(w)) {
+            ha.rate_evidence = true;
+        }
+    }
+    // Lookups `T[p]` (reads only) count as membership validation.
+    for (p, pos) in std::mem::take(&mut ha.lookups) {
+        if !ha.key_writes.contains(&pos) {
+            let f = ha.f(&p);
+            f.typed = true;
+            f.bounded = true;
+        }
+    }
+
+    let remote = Some(site.remote.clone());
+    let label = site.kind.label();
+    let mut rl003_params = HashSet::new();
+    let mut reported_sinks = HashSet::new();
+
+    for hit in &ha.sinks {
+        let f = &ha.facts[&hit.param];
+        let fire = match hit.cond {
+            SinkCond::Always => true,
+            SinkCond::IfUnbounded => !f.bounded,
+            SinkCond::IfUnboundedAndUnowned => !f.bounded && !f.owned,
+        };
+        if !fire || !reported_sinks.insert((hit.param.clone(), hit.sink.clone())) {
+            continue;
+        }
+        let mut fd = make_finding(
+            "RL004",
+            format!(
+                "client-controlled argument `{}` reaches {}{}",
+                hit.param,
+                hit.sink,
+                if hit.cond == SinkCond::Always {
+                    "; the server should decide this value"
+                } else {
+                    " without a bounds or membership check"
+                }
+            ),
+            path,
+            hit.pos,
+            Some(hit.param.clone()),
+            remote.clone(),
+        );
+        if let Some(l) = hit.level {
+            fd.level = l;
+        }
+        out.push(fd);
+    }
+
+    for (p, f) in &ha.facts {
+        if f.instance_evidence
+            && !f.owned
+            && let Some((pos, what)) = &f.mutation
+        {
+            rl003_params.insert(p.clone());
+            out.push(make_finding(
+                "RL003",
+                format!("client-supplied Instance `{p}` is modified ({what}) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison)"),
+                path,
+                *pos,
+                Some(p.clone()),
+                remote.clone(),
+            ));
+        }
+    }
+    for (p, f) in &ha.facts {
+        if let Some((pos, kind)) = f.direct_use
+            && !f.typed
+            && !f.owned
+            && !rl003_params.contains(p)
+        {
+            out.push(make_finding(
+                "RL001",
+                format!("argument `{p}` of the {label} handler for `{}` is {kind} without a type check (typeof/type/tonumber/assert/t/validator)", site.remote),
+                path,
+                pos,
+                Some(p.clone()),
+                remote.clone(),
+            ));
+        }
+        if f.number_typed
+            && !f.finite
+            && let Some(pos) = f.numeric_use
+        {
+            out.push(make_finding(
+                "RL002",
+                format!("number argument `{p}` is used without a NaN/infinity check (`{p} ~= {p}` or math.isfinite); NaN passes every range check"),
+                path,
+                pos,
+                Some(p.clone()),
+                remote.clone(),
+            ));
+        }
+    }
+    if let Some(what) = &ha.costly
+        && !ha.rate_evidence
+    {
+        out.push(make_finding(
+            "RL005",
+            format!("{label} handler for `{}` does costly or state-changing work ({what}) with no visible rate limit or debounce", site.remote),
+            path,
+            site.pos,
+            None,
+            remote,
+        ));
+    }
+}
+
+fn apply_config_and_suppressions(findings: &mut Vec<Finding>, source: &str, cfg: &Config) {
+    let sup = crate::suppress::Suppressions::parse(source);
+    findings.retain_mut(|f| {
+        match cfg.rule_setting(&f.rule_id) {
+            RuleSetting::Off => return false,
+            RuleSetting::Level(l) => {
+                // A config override replaces per-sink defaults too.
+                if cfg
+                    .rules
+                    .keys()
+                    .any(|k| find_rule(k).map(|r| r.id) == Some(f.rule_id.as_str()))
+                {
+                    f.level = l;
+                }
+            }
+        }
+        !sup.is_suppressed(&f.rule_id, f.line)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules_of(src: &str) -> Vec<(String, usize)> {
+        lint_source(src, "t.server.luau", &Config::default())
+            .unwrap()
+            .findings
+            .into_iter()
+            .map(|f| (f.rule_id, f.line))
+            .collect()
+    }
+
+    #[test]
+    fn finds_unvalidated_arithmetic() {
+        let src = "local r = game.ReplicatedStorage.Buy\nr.OnServerEvent:Connect(function(player, amount)\n\tlocal x = amount * 2\nend)\n";
+        assert_eq!(rules_of(src), vec![("RL001".into(), 3)]);
+    }
+
+    #[test]
+    fn typeof_check_silences_rl001_but_not_rl002() {
+        let src = "r.OnServerEvent:Connect(function(player, n)\n\tif typeof(n) ~= \"number\" then return end\n\tif n > 10 then return end\nend)\n";
+        assert_eq!(rules_of(src), vec![("RL002".into(), 3)]);
+    }
+
+    #[test]
+    fn nan_check_silences_rl002() {
+        let src = "r.OnServerEvent:Connect(function(player, n)\n\tif typeof(n) ~= \"number\" or n ~= n then return end\n\tif n > 10 then return end\nend)\n";
+        assert!(rules_of(src).is_empty());
+    }
+
+    #[test]
+    fn positions_are_one_based() {
+        let src = "r.OnServerEvent:Connect(function(p, a)\nprint(a.x)\nend)";
+        let f = lint_source(src, "x", &Config::default()).unwrap().findings;
+        assert_eq!((f[0].line, f[0].column), (2, 7));
+    }
+
+    #[test]
+    fn named_handlers_are_resolved() {
+        let src = "local function onBuy(player, item)\n\titem:Destroy()\nend\nremote.OnServerEvent:Connect(onBuy)\n";
+        assert_eq!(rules_of(src), vec![("RL003".into(), 2)]);
+    }
+
+    #[test]
+    fn invoke_handler_and_invoke_client() {
+        let src = "rf.OnServerInvoke = function(player, slot)\n\treturn slot.Name\nend\nrf:InvokeClient(p)\n";
+        assert_eq!(
+            rules_of(src),
+            vec![("RL001".into(), 2), ("RL006".into(), 4)]
+        );
+    }
+
+    #[test]
+    fn parse_error_is_reported() {
+        assert!(lint_source("local = ", "x", &Config::default()).is_err());
+    }
+
+    #[test]
+    fn validator_name_heuristic() {
+        assert!(validator_by_name("isValidNumber"));
+        assert!(validator_by_name("checkArgs"));
+        assert!(!validator_by_name("IsA"));
+        assert!(!validator_by_name("island"));
+        assert!(!validator_by_name("print"));
+    }
+}
