@@ -1,0 +1,13 @@
+{
+  "findings": [
+    {
+      "column": 8,
+      "level": "warning",
+      "line": 6,
+      "param": "c",
+      "rule": "RL001"
+    }
+  ],
+  "handlers": 1,
+  "unresolved_handlers": 0
+}

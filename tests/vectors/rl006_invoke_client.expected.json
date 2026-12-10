@@ -1,0 +1,20 @@
+{
+  "findings": [
+    {
+      "column": 19,
+      "level": "warning",
+      "line": 5,
+      "param": null,
+      "rule": "RL006"
+    },
+    {
+      "column": 50,
+      "level": "warning",
+      "line": 9,
+      "param": null,
+      "rule": "RL006"
+    }
+  ],
+  "handlers": 0,
+  "unresolved_handlers": 0
+}

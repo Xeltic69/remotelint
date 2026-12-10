@@ -1,0 +1,104 @@
+{
+  "findings": [
+    {
+      "column": 1,
+      "level": "note",
+      "line": 6,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 10,
+      "level": "error",
+      "line": 13,
+      "param": "damage",
+      "rule": "RL004"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 16,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
+      "level": "error",
+      "line": 18,
+      "param": "hp",
+      "rule": "RL004"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 21,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
+      "level": "error",
+      "line": 22,
+      "param": "coins",
+      "rule": "RL004"
+    },
+    {
+      "column": 36,
+      "level": "warning",
+      "line": 22,
+      "param": "coins",
+      "rule": "RL001"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 25,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 7,
+      "level": "warning",
+      "line": 26,
+      "param": "key",
+      "rule": "RL004"
+    },
+    {
+      "column": 7,
+      "level": "warning",
+      "line": 26,
+      "param": "data",
+      "rule": "RL004"
+    },
+    {
+      "column": 18,
+      "level": "warning",
+      "line": 30,
+      "param": "cf",
+      "rule": "RL004"
+    },
+    {
+      "column": 10,
+      "level": "warning",
+      "line": 35,
+      "param": "pos",
+      "rule": "RL001"
+    },
+    {
+      "column": 39,
+      "level": "warning",
+      "line": 42,
+      "param": "name",
+      "rule": "RL004"
+    },
+    {
+      "column": 20,
+      "level": "note",
+      "line": 46,
+      "param": "productId",
+      "rule": "RL004"
+    }
+  ],
+  "handlers": 10,
+  "unresolved_handlers": 0
+}

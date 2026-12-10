@@ -1,0 +1,4 @@
+validators = ["Guard.payload"]
+rate_limiters = ["Gate"]
+[rules]
+RL001 = "error"

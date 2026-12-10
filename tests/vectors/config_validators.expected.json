@@ -1,0 +1,13 @@
+{
+  "findings": [
+    {
+      "column": 8,
+      "level": "error",
+      "line": 17,
+      "param": "payload",
+      "rule": "RL001"
+    }
+  ],
+  "handlers": 3,
+  "unresolved_handlers": 0
+}
