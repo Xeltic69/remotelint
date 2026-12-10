@@ -1,0 +1,94 @@
+{
+  "files_scanned": 4,
+  "files_skipped_client": 3,
+  "findings": [
+    {
+      "column": 1,
+      "instance": "StarterPack.Sword.Handler",
+      "level": "note",
+      "line": 2,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 17,
+      "instance": "StarterPack.Sword.Handler",
+      "level": "warning",
+      "line": 3,
+      "param": "target",
+      "rule": "RL003"
+    },
+    {
+      "column": 17,
+      "instance": "StarterPack.Sword.Handler",
+      "level": "error",
+      "line": 3,
+      "param": "damage",
+      "rule": "RL004"
+    },
+    {
+      "column": 1,
+      "instance": "StarterPlayer.StarterCharacterScripts.Regen",
+      "level": "note",
+      "line": 1,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
+      "instance": "StarterPlayer.StarterCharacterScripts.Regen",
+      "level": "error",
+      "line": 2,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 38,
+      "instance": "StarterPlayer.StarterCharacterScripts.Regen",
+      "level": "warning",
+      "line": 2,
+      "param": "amount",
+      "rule": "RL001"
+    }
+  ],
+  "handlers": 2,
+  "parse_failures": [],
+  "scripts": [
+    {
+      "class": "LocalScript",
+      "instance": "StarterPack.ClientOnlyTool.Input",
+      "role": "client"
+    },
+    {
+      "class": "ModuleScript",
+      "instance": "StarterPack.ClientOnlyTool.Util",
+      "role": "client"
+    },
+    {
+      "class": "ModuleScript",
+      "instance": "StarterPack.Sword.Handler",
+      "role": "server"
+    },
+    {
+      "class": "Script",
+      "instance": "StarterPack.Sword.Server",
+      "role": "server"
+    },
+    {
+      "class": "Script",
+      "instance": "StarterPlayer.StarterCharacterScripts.Health",
+      "role": "server"
+    },
+    {
+      "class": "ModuleScript",
+      "instance": "StarterPlayer.StarterCharacterScripts.Regen",
+      "role": "server"
+    },
+    {
+      "class": "ModuleScript",
+      "instance": "StarterPlayer.StarterPlayerScripts.ClientModule",
+      "role": "client"
+    }
+  ],
+  "unresolved_handlers": 0
+}

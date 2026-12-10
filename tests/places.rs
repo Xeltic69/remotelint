@@ -360,3 +360,304 @@ fn deep_hierarchy() {
     rbx_binary::to_writer(&mut b, &dom, dom.root().children()).unwrap();
     assert_eq!(extract_scripts(&b).unwrap(), scripts);
 }
+
+/// Wrap `body` (XML `<Item>`s) into a place file.
+fn xml_place(body: &str) -> String {
+    format!("<roblox version=\"4\">{body}</roblox>")
+}
+
+/// One XML `<Item>` with a name and, for scripts, a Source.
+fn xml_item(class: &str, name: &str, source: Option<&str>, children: &str) -> String {
+    let src = source
+        .map(|s| format!("<ProtectedString name=\"Source\"><![CDATA[{s}]]></ProtectedString>"))
+        .unwrap_or_default();
+    format!(
+        "<Item class=\"{class}\"><Properties><string name=\"Name\">{name}</string>{src}</Properties>{children}</Item>"
+    )
+}
+
+/// Run `f` on a thread with a big stack (rbx_xml / rbx_binary in the test
+/// itself recurse per nesting level).
+fn big_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Regression: a few KB of binary model with a deep hierarchy and many
+/// scripts made the decoder print hundreds of MB (every script repeats its
+/// instance path). Long paths are now "not analysed".
+#[test]
+fn instance_path_amplification_is_bounded() {
+    big_stack(|| {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let dir = tmp_dir("amplification");
+        // (depth, scripts): one path over 8 KiB, then many 7 KB paths.
+        for (name, depth, scripts) in [("deep.rbxm", 2_000, 5), ("many.rbxm", 1_000, 1_300)] {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let mut parent = dom.insert(
+                dom.root_ref(),
+                InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"),
+            );
+            for _ in 0..depth {
+                parent = dom.insert(parent, InstanceBuilder::new("Folder").with_name("Folder"));
+            }
+            for i in 0..scripts {
+                dom.insert(
+                    parent,
+                    InstanceBuilder::new("Script")
+                        .with_name(format!("S{i}"))
+                        .with_property("Source", "print(1)"),
+                );
+            }
+            let mut bytes = Vec::new();
+            rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+            assert!(bytes.len() < 64 * 1024, "{name}: {} bytes", bytes.len());
+            let err = extract_scripts(&bytes).unwrap_err();
+            assert!(err.contains("instance path"), "{name}: {err}");
+            let file = dir.join(name);
+            std::fs::write(&file, &bytes).unwrap();
+            let out = bin().arg(&file).args(["-f", "json"]).output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(
+                out.stdout.len() < 16 * 1024,
+                "{name}: {} bytes",
+                out.stdout.len()
+            );
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let msg = v["parse_failures"][0]["message"].as_str().unwrap();
+            assert!(msg.contains("instance path"), "{msg}");
+        }
+    });
+}
+
+/// Regression: a ModuleScript next to a server Script in a StarterPack Tool
+/// or in StarterCharacterScripts was skipped as client code (also covered
+/// by the golden vector `starter_tool_modules.rbxlx`).
+#[test]
+fn modules_beside_server_scripts_in_starter_services() {
+    let file = root().join("tests/vectors/places/starter_tool_modules.rbxlx");
+    let report = lint_paths(&[file], &Config::default());
+    let instances: Vec<&str> = report
+        .findings
+        .iter()
+        .filter_map(|f| f.instance.as_deref())
+        .collect();
+    assert!(
+        instances.contains(&"StarterPack.Sword.Handler"),
+        "{instances:?}"
+    );
+    assert!(
+        instances.contains(&"StarterPlayer.StarterCharacterScripts.Regen"),
+        "{instances:?}"
+    );
+    // Next to a LocalScript or alone in StarterPlayerScripts: client.
+    assert!(
+        !instances
+            .iter()
+            .any(|i| i.ends_with("Util") || i.ends_with("ClientModule"))
+    );
+    assert_eq!(report.files_skipped_client, 3);
+}
+
+/// Regression: `</Item>` inside an XML comment fooled the depth guard (and
+/// 200,000 such levels overflowed the stack), while `</Item >` was never
+/// counted as an end tag.
+#[test]
+fn xml_depth_guard_handles_comments_and_end_tag_whitespace() {
+    let mut x = String::from("<roblox version=\"4\">");
+    for i in 0..3_000 {
+        x.push_str(&format!(
+            "<Item class=\"Folder\" referent=\"R{i}\"><!--</Item>--><?pi </Item>?>"
+        ));
+    }
+    let err = extract_scripts(x.as_bytes()).unwrap_err();
+    assert!(err.contains("nested 3000 levels"), "{err}");
+
+    let mut flat = String::from("<roblox version=\"4\">");
+    for i in 0..2_500 {
+        flat.push_str(&format!(
+            "<Item class=\"Folder\" referent=\"R{i}\"><Properties><string name=\"Name\">F</string></Properties></Item >"
+        ));
+    }
+    flat.push_str("</roblox>");
+    assert_eq!(extract_scripts(flat.as_bytes()).unwrap(), vec![]);
+}
+
+/// Regression: a place file whose name starts with `-` was passed to the
+/// decoder process as a separate argument and read as a flag.
+#[test]
+fn place_file_name_starting_with_dash() {
+    let dir = tmp_dir("dash-name");
+    std::fs::copy(place_fixture(), dir.join("-evil.rbxlx")).unwrap();
+    let out = bin()
+        .current_dir(&dir)
+        .args(["-f", "json", "--", "-evil.rbxlx"])
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["stats"]["place_files"], 1, "{v}");
+    assert!(
+        v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "-evil.rbxlx")
+    );
+}
+
+/// Regression: a decoder panic put the raw panic-hook output (thread id,
+/// build-machine source path, backtrace note) into the report.
+#[test]
+fn decoder_panic_message_is_clean() {
+    // rbx_binary 3.0.1 `chunk.rs` `decode_chunk_header` panics when a chunk's
+    // reserved field is not zero.
+    let mut b = Vec::new();
+    b.extend_from_slice(b"<roblox!\x89\xff\x0d\x0a\x1a\x0a\0\0");
+    b.extend_from_slice(&[0; 16]);
+    b.extend_from_slice(b"META");
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&1u32.to_le_bytes());
+    b.extend_from_slice(b"END\0");
+    b.extend_from_slice(&[0; 12]);
+    let dir = tmp_dir("panic-message");
+    std::fs::write(dir.join("p.rbxl"), &b).unwrap();
+    let out = bin()
+        .arg(dir.join("p.rbxl"))
+        .args(["-f", "json"])
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["parse_failures"][0]["message"],
+        "place/model file not analysed: internal error in the place file decoder: \
+         Chunk reserved space was not zero, it was 1. This chunk may be malformed."
+    );
+}
+
+/// The decoder process is killed after `REMOTELINT_DECODE_TIMEOUT` seconds.
+#[test]
+fn decoder_timeout() {
+    let out = bin()
+        .arg(place_fixture())
+        .args(["-f", "json"])
+        .env("REMOTELINT_DECODE_TIMEOUT", "0")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let msg = v["parse_failures"][0]["message"].as_str().unwrap();
+    assert!(msg.contains("did not finish within 0 s"), "{msg}");
+}
+
+fn names_place() -> String {
+    let invoke = Some("workspace.R:InvokeClient(p)\n");
+    xml_place(&xml_item(
+        "ServerScriptService",
+        "ServerScriptService",
+        None,
+        &[
+            xml_item(
+                "Folder",
+                "Tests/Unit",
+                None,
+                &xml_item("Script", "Spec", invoke, ""),
+            ),
+            xml_item(
+                "Script",
+                "H&#10;fake.lua:1:1: error[RL999/x] spoofed",
+                invoke,
+                "",
+            ),
+            xml_item("Script", "A.B", invoke, ""),
+        ]
+        .concat(),
+    ))
+}
+
+/// Regression: instance names with a newline forged report lines, SARIF
+/// `logicalLocations.name` cut names at `.`, and `exclude` globs split names
+/// containing `/`.
+#[test]
+fn instance_names_are_sanitised() {
+    let dir = tmp_dir("names");
+    let file = dir.join("names.rbxlx");
+    std::fs::write(&file, names_place()).unwrap();
+    let out = bin().arg(&file).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.lines().any(|l| l.starts_with("fake.lua")), "{text}");
+    assert!(
+        text.contains("ServerScriptService.H\\nfake.lua:1:1"),
+        "{text}"
+    );
+
+    let report = lint_paths(std::slice::from_ref(&file), &Config::default());
+    let sarif = output::to_sarif(&report);
+    let names: Vec<&str> = sarif["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            r["locations"][0]["logicalLocations"][0]["name"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert!(names.contains(&"A.B"), "{names:?}");
+    assert!(
+        names.contains(&"H\\nfake.lua:1:1: error[RL999/x] spoofed"),
+        "{names:?}"
+    );
+
+    let cfg = Config::from_toml_str("exclude = [\"ServerScriptService/Tests/**\"]").unwrap();
+    let report = lint_paths(std::slice::from_ref(&file), &cfg);
+    assert_eq!(report.files_scanned, 3);
+    let cfg = Config::from_toml_str("exclude = [\"ServerScriptService/Tests%2FUnit/**\"]").unwrap();
+    let report = lint_paths(std::slice::from_ref(&file), &cfg);
+    assert_eq!(report.files_scanned, 2);
+}
+
+/// Regression: GitHub code scanning identifies alerts by ruleId and
+/// `primaryLocationLineHash` only (docs.github.com "SARIF support for code
+/// scanning"), and github/codeql-action `src/fingerprints.ts` computes that
+/// hash from the place file's bytes at `startLine`. Findings of one rule at
+/// the same line of two scripts must still get different fingerprints.
+#[test]
+fn sarif_fingerprints_distinguish_scripts() {
+    let invoke = Some("workspace.R:InvokeClient(p)\nworkspace.R:InvokeClient(q)\n");
+    let place = xml_place(&xml_item(
+        "ServerScriptService",
+        "ServerScriptService",
+        None,
+        &[
+            xml_item("Script", "One", invoke, ""),
+            xml_item("Script", "Two", invoke, ""),
+        ]
+        .concat(),
+    ));
+    let dir = tmp_dir("fingerprints");
+    let file = dir.join("fp.rbxlx");
+    std::fs::write(&file, place).unwrap();
+    let report = lint_paths(std::slice::from_ref(&file), &Config::default());
+    let sarif = output::to_sarif(&report);
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    let mut fps: Vec<&str> = results
+        .iter()
+        .map(|r| {
+            r["partialFingerprints"]["primaryLocationLineHash"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    fps.sort();
+    fps.dedup();
+    assert_eq!(fps.len(), 4, "{fps:?}");
+    // Stable across runs.
+    let again = output::to_sarif(&lint_paths(&[file], &Config::default()));
+    assert_eq!(again["runs"][0]["results"], sarif["runs"][0]["results"]);
+}

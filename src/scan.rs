@@ -1,6 +1,6 @@
 //! Recursive file discovery for Rojo-style layouts and place/model files.
 
-use crate::analyze::{FileReport, Finding, ParseFailure, lint_source};
+use crate::analyze::{FileReport, Finding, ParseFailure, ScriptRef, lint_source};
 use crate::config::Config;
 use crate::place::{self, PlaceScript, Role, is_place_file};
 use crate::rojo::{Context, RojoProject, find_project, locate, plain_display};
@@ -250,7 +250,7 @@ fn lint_place(
     let excludes = build_excludes(cfg);
     for script in scripts {
         let instance = script.instance_path();
-        if excludes.is_match(script.names.join("/")) {
+        if excludes.is_match(script.exclude_path()) {
             continue;
         }
         match place::classify(&script, cfg) {
@@ -266,8 +266,20 @@ fn lint_place(
             Ok(r) => {
                 report.handlers += r.handlers;
                 report.unresolved_handlers += r.unresolved_handlers;
+                let lines: Vec<&str> = script.source.lines().collect();
+                let mut seen: std::collections::HashMap<(String, u64), usize> =
+                    std::collections::HashMap::new();
+                let name = script.script_name();
                 report.findings.extend(r.findings.into_iter().map(|mut f| {
+                    let text = lines.get(f.line.wrapping_sub(1)).copied().unwrap_or("");
+                    let hash = fingerprint_hash(&script.names, &f.rule_id, text);
+                    let n = seen.entry((f.rule_id.clone(), hash)).or_insert(0);
+                    *n += 1;
                     f.instance = Some(instance.clone());
+                    f.script = Some(ScriptRef {
+                        name: name.clone(),
+                        fingerprint: format!("{hash:016x}:{n}"),
+                    });
                     f
                 }));
             }
@@ -277,6 +289,32 @@ fn lint_place(
             }
         }
     }
+}
+
+/// FNV-1a (64 bit) over the script's instance names, the rule id and the
+/// finding's source line without whitespace. Like GitHub's own
+/// `primaryLocationLineHash` (github/codeql-action `src/fingerprints.ts`) it
+/// survives edits to other lines; unlike it, it is computed from the script
+/// instead of the bytes of the place file, so findings in different scripts
+/// get different fingerprints.
+fn fingerprint_hash(names: &[String], rule_id: &str, line: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        // Field separator, so that ("ab", "c") and ("a", "bc") differ.
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    for n in names {
+        eat(n.as_bytes());
+    }
+    eat(rule_id.as_bytes());
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    eat(compact.as_bytes());
+    h
 }
 
 /// Lint every Luau and place/model file under the given roots. Place and

@@ -14,28 +14,46 @@ All notable changes to this project are documented here. The format follows
 - Scripts are classified like the Roblox runtime: `LocalScript` and `Script`
   with RunContext `Client` or `Plugin` are client code; `Script` with
   RunContext `Server` or `Legacy` is server code in every location;
-  ModuleScripts follow their enclosing script, else the service
+  ModuleScripts follow their enclosing script, else a server Script that
+  shares an ancestor below the service with them (a StarterPack Tool, a
+  StarterCharacterScripts folder: scanned), else the service
   (ServerScriptService / ServerStorage server, Starter* / ReplicatedFirst
   client, others through the folder-name heuristics). See the README table.
 - Findings in place files carry the instance path: text
   `MyGame.rbxl:ServerScriptService.Shop.Handler:4:36: ...`, JSON `instance`
   field (findings and parse failures) and `stats.place_files` /
   `stats.place_files_skipped`, SARIF `logicalLocations` with the place file
-  as the artifact.
+  as the artifact and a remotelint-computed
+  `partialFingerprints.primaryLocationLineHash` (instance path, rule, script
+  line), so that GitHub code scanning does not merge findings of different
+  scripts at the same line. Control characters in instance names are escaped
+  (`
+`); in `exclude` globs a `/` inside a name is written `%2F`.
 - Directories: place/model files are scanned too, except in a folder that
   uses a Rojo project (usually build outputs of the same sources; counted
   and reported in the summary, scanned when named explicitly).
 - Corrupt, truncated, oversized (over 512 MiB) or too deeply nested files
+  (XML `<Item>` depth over 2,000, counted with a small tokenizer that skips
+  comments, CDATA and processing instructions) and files whose script
+  instance paths are too long (over 8 KiB for one script or 8 MiB in total)
   are reported as not analysed (exit code 1). The CLI decodes each place file
-  in a child process (`--internal-decode-place`, hidden), so a decoder crash
-  or impossible allocation cannot abort the scan.
+  in a child process (`--internal-decode-place=FILE`, hidden), so a decoder
+  crash or impossible allocation cannot abort the scan; the child is killed
+  after 300 s (`REMOTELINT_DECODE_TIMEOUT`) or 3 GiB of output, and decoder
+  panics are reported as one `internal error in the place file decoder: ...`
+  message without panic-hook output.
 - Library: `remotelint::place` (`extract_scripts`, `classify`),
   `lint_paths_with_decoder`, `scan::collect`; `Finding` and `ParseFailure`
   have a new `instance` field.
 
 ### Changed
-- `scan::collect_files` is replaced by `scan::collect`, which also returns
-  place files and the number skipped in Rojo folders.
+- **Breaking (library API):** `scan::collect_files` is replaced by
+  `scan::collect`, which also returns place files and the number skipped in
+  Rojo folders; `Report` has new public fields (`place_files`,
+  `place_files_skipped`) and `Finding` new public fields (`instance`,
+  `script`), so code that builds these structs with literals must be
+  updated. The CLI and the JSON/SARIF formats only gain fields; the next
+  release is therefore 0.5.0, not 0.4.2.
 
 ## [0.4.1] - 2026-12-10
 

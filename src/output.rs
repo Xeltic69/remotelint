@@ -123,27 +123,39 @@ pub fn to_sarif(report: &Report) -> Value {
                 }
             });
             let mut text = f.message.clone();
+            let mut result = json!({
+                "ruleId": f.rule_id,
+                "ruleIndex": rule_index(&f.rule_id).unwrap_or(0),
+                "level": f.level.as_str(),
+            });
             // A script inside a place/model file: the artifact is the place
             // file, the script is the logical location, and the region is the
             // line and column inside the script's Source.
             if let Some(instance) = &f.instance {
+                let name = f.script.as_ref().map(|s| s.name.as_str());
                 location["logicalLocations"] = json!([{
                     "fullyQualifiedName": instance,
-                    "name": instance.rsplit('.').next().unwrap_or(instance),
+                    "name": name.unwrap_or_else(|| instance.rsplit('.').next().unwrap_or(instance)),
                     "kind": "module",
                 }]);
                 text = format!(
                     "{text} (script {instance}, line {} column {})",
                     f.line, f.column
                 );
+                // GitHub code scanning identifies alerts by ruleId and
+                // `primaryLocationLineHash` only, and github/codeql-action
+                // computes that hash from the artifact's bytes at startLine
+                // (src/fingerprints.ts), which would merge findings in
+                // different scripts at the same line. Provide our own; the
+                // upload keeps an existing value.
+                if let Some(s) = &f.script {
+                    result["partialFingerprints"] =
+                        json!({ "primaryLocationLineHash": s.fingerprint });
+                }
             }
-            json!({
-                "ruleId": f.rule_id,
-                "ruleIndex": rule_index(&f.rule_id).unwrap_or(0),
-                "level": f.level.as_str(),
-                "message": { "text": text },
-                "locations": [location],
-            })
+            result["message"] = json!({ "text": text });
+            result["locations"] = json!([location]);
+            result
         })
         .collect();
     let notifications: Vec<Value> = report

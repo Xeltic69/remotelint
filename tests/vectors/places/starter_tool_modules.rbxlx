@@ -1,0 +1,97 @@
+<roblox version="4">
+  <!-- A Legacy Script in a StarterPack Tool runs on the server once the Tool
+       is equipped (it is then in the character in Workspace), and so do the
+       ModuleScripts it requires next to it. -->
+  <Item class="StarterPack" referent="RBX0001">
+    <Properties>
+      <string name="Name">StarterPack</string>
+    </Properties>
+    <Item class="Tool" referent="RBX0002">
+      <Properties>
+        <string name="Name">Sword</string>
+      </Properties>
+      <Item class="Script" referent="RBX0003">
+        <Properties>
+          <string name="Name">Server</string>
+          <ProtectedString name="Source"><![CDATA[require(script.Parent.Handler)
+]]></ProtectedString>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="RBX0004">
+        <Properties>
+          <string name="Name">Handler</string>
+          <ProtectedString name="Source"><![CDATA[local remote = script.Parent.Hit
+remote.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+return {}
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+    <Item class="Tool" referent="RBX0005">
+      <Properties>
+        <string name="Name">ClientOnlyTool</string>
+      </Properties>
+      <Item class="LocalScript" referent="RBX0006">
+        <Properties>
+          <string name="Name">Input</string>
+          <ProtectedString name="Source"><![CDATA[require(script.Parent.Util)
+]]></ProtectedString>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="RBX0007">
+        <Properties>
+          <string name="Name">Util</string>
+          <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+return {}
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="StarterPlayer" referent="RBX0008">
+    <Properties>
+      <string name="Name">StarterPlayer</string>
+    </Properties>
+    <Item class="StarterCharacterScripts" referent="RBX0009">
+      <Properties>
+        <string name="Name">StarterCharacterScripts</string>
+      </Properties>
+      <Item class="Script" referent="RBX0010">
+        <Properties>
+          <string name="Name">Health</string>
+          <ProtectedString name="Source"><![CDATA[require(script.Parent.Regen)
+]]></ProtectedString>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="RBX0011">
+        <Properties>
+          <string name="Name">Regen</string>
+          <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Heal.OnServerEvent:Connect(function(player, amount)
+	player.Character.Humanoid.Health += amount
+end)
+return {}
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+    <Item class="StarterPlayerScripts" referent="RBX0012">
+      <Properties>
+        <string name="Name">StarterPlayerScripts</string>
+      </Properties>
+      <Item class="ModuleScript" referent="RBX0013">
+        <Properties>
+          <string name="Name">ClientModule</string>
+          <ProtectedString name="Source"><![CDATA[game.ReplicatedStorage.Damage.OnServerEvent:Connect(function(player, target, damage)
+	target.Humanoid:TakeDamage(damage)
+end)
+return {}
+]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+</roblox>

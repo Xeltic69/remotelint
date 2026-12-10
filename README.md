@@ -267,6 +267,7 @@ Legacy = 0, Server = 1, Client = 2, Plugin = 3):
 | `Script`, RunContext `Server` | server, from any location including ReplicatedStorage | scanned |
 | `Script`, RunContext `Legacy` (default) | server, only in server containers (Workspace incl. characters and Tools in them, ServerScriptService); not in ServerStorage or ReplicatedStorage | scanned in every location |
 | `ModuleScript` inside a `Script` / `LocalScript` | wherever that script runs | like that script |
+| `ModuleScript` that shares an ancestor below the service (a Tool, a Model, a folder) with a server-run `Script` | where it is required, e.g. by that Script once a StarterPack Tool is equipped or a StarterCharacterScripts copy is in the character | scanned, in any service |
 | `ModuleScript` under ServerScriptService or ServerStorage | server (never replicated) | scanned |
 | `ModuleScript` under StarterPlayer, StarterGui, StarterPack, ReplicatedFirst | client | skipped (client) |
 | `ModuleScript` elsewhere (ReplicatedStorage, Workspace, ...) | where it is required | scanned unless an ancestor is named like a client folder (`Client`, `StarterGui`, ... or `client_dirs`) |
@@ -280,12 +281,21 @@ mapping above. Disabled scripts (`Enabled = false`) are scanned as well, since
 they can be enabled at runtime. `--include-client` scans every script.
 Scripts under a vendor folder (`Packages`, `_Index`, ... as above) are always
 skipped. `exclude` globs are matched against the instance path with `/`
-(`ServerScriptService/Vendor/**`); a glob that matches the place file itself
-excludes the whole file.
+(`ServerScriptService/Vendor/**`); a `/` inside an instance name is written
+`%2F` there, so a Folder named `Tests/Unit` is matched by
+`ServerScriptService/Tests%2FUnit/**`, not by `ServerScriptService/Tests/**`.
+A glob that matches the place file's path excludes the whole file from
+directory scans; like any file, a place file named on the command line is
+always scanned.
+
+The "beside a server Script" row is deliberately broad: a Legacy Script in
+StarterPlayerScripts never runs, but its sibling ModuleScripts are scanned
+anyway, matching the "Legacy Scripts are scanned in every location" rule.
 
 Findings name the place file, the instance path (like
-`Instance:GetFullName()` without `game`) and the line and column inside the
-script's source:
+`Instance:GetFullName()` without `game`; control characters in names such as
+newlines are escaped, `\n`, so a crafted name cannot forge report lines) and
+the line and column inside the script's source:
 
 ```text
 MyGame.rbxl:ServerScriptService.Shop.Handler:4:36: warning[RL002/number-not-finite] number argument `amount` is used without a NaN/infinity check ...
@@ -298,7 +308,17 @@ MyGame.rbxl:ServerScriptService.Shop.Handler:4:36: warning[RL002/number-not-fini
   and the script is a `logicalLocations` entry (`fullyQualifiedName` =
   instance path, `kind: "module"`). The `region` gives the line and column
   inside that script's source, not inside the place file; the message also
-  names the script so that GitHub code scanning shows it.
+  names the script so that GitHub code scanning shows it. GitHub identifies
+  alerts by `ruleId` and `partialFingerprints.primaryLocationLineHash` only
+  ([SARIF support for code scanning](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support)),
+  and `github/codeql-action` would compute that hash from the place file's
+  bytes at the script line
+  ([src/fingerprints.ts](https://github.com/github/codeql-action/blob/main/src/fingerprints.ts)),
+  merging findings in different scripts. remotelint therefore sets
+  `primaryLocationLineHash` itself for these results (a hash of the instance
+  path, the rule and the script line without whitespace, plus an occurrence
+  count); the upload keeps it and may log "found existing inconsistent
+  fingerprint value".
 
 Directories: place and model files found while scanning a directory are
 decoded too, unless the directory uses a Rojo project. In a Rojo project a
@@ -309,11 +329,16 @@ file on the command line to scan it in any case.
 
 A file that cannot be decoded (corrupt, truncated, not a place file, larger
 than 512 MiB, more than 2 GiB of decompressed chunks, `<Item>`s nested more
-than 2,000 deep) is reported as not analysed and makes the exit code 1, like
-a Luau parse error. The CLI decodes each place file in a child process
-(`remotelint --internal-decode-place`), so a crafted file that makes the
-decoder request an impossible allocation (rbx_binary sizes some buffers from
-counts in the file) only ends that child. Library callers of `lint_paths`
+than 2,000 deep in an XML file, a script whose instance path is longer than
+8 KiB, instance paths of all scripts longer than 8 MiB together) is reported
+as not analysed and makes the exit code 1, like a Luau parse error. The path
+limits keep a small file with a deep hierarchy from producing a huge report
+(every finding repeats the instance path). The CLI decodes each place file
+in a child process (`remotelint --internal-decode-place=FILE`), so a crafted
+file that makes the decoder request an impossible allocation (rbx_binary
+sizes some buffers from counts in the file) only ends that child; the child
+is killed after 300 s (environment variable `REMOTELINT_DECODE_TIMEOUT`, in
+seconds) or when it prints more than 3 GiB. Library callers of `lint_paths`
 decode in-process; use `lint_paths_with_decoder` to isolate decoding.
 
 ## Library usage

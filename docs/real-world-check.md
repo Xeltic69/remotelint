@@ -206,10 +206,14 @@ Observations:
 * FeedAGiant's four animation models (`assets/anims/*.rbxmx`) contain no
   scripts and were not counted in the table.
 * Directory scans of the five Rojo repositories skip their place/model files
-  (14 files) and are unchanged. In `dobachi/roblox-rpg` this hides the six
-  handlers above: they exist only in `place.rbxlx` (the Luau sources in the
-  repository contain no `OnServerEvent`/`OnServerInvoke`), so naming the place
-  file is needed there. The other repositories' place files repeat handlers
+  (14 files) and are unchanged. In `dobachi/roblox-rpg` the six handlers
+  above are not in the cloned Luau sources: `default.project.json` maps
+  `ServerStorage.ScenarioTests` (the flagged `Harness`) and other folders to
+  `framework/...`, which is the git submodule
+  [dobachi/rpg-framework](https://github.com/dobachi/rpg-framework)
+  (`.gitmodules`) and was not cloned (shallow clone without
+  `--recurse-submodules`). A directory scan of a checkout with the submodule
+  would analyse them; without it, naming the place file finds them. The other repositories' place files repeat handlers
   that the directory scan already analyses.
 * The Rojo plugin model (`Rojo_plugin_v7.4.4.rbxm`) is a Studio plugin, but
   its Legacy Scripts are scanned as server code (documented limitation; no
@@ -217,3 +221,14 @@ Observations:
 * One finding in 15 files is a small sample; precision and recall of the
   place-file path are those of the Luau analysis, which is unchanged.
 
+## Place-file hardening rescan (unreleased, 2026-12-10)
+
+After the fixes from an independent review of the place-file reader (path
+length limits, ModuleScripts beside server Scripts in Starter services, XML
+depth tokenizer, name escaping, SARIF fingerprints, decoder timeout), the 17
+local corpora, the six place-file repositories above (same commits,
+re-cloned) and each of their 38 place/model files on its own were scanned
+with the previous build and the new one (default options, JSON compared):
+findings, parse failures, stats and exit codes are identical. No corpus
+script hits the new limits, and no ModuleScript changes its client/server
+role.

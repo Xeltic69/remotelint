@@ -16,7 +16,9 @@
 //!   ReplicatedStorage is usually cloned into Workspace at runtime), which
 //!   matches the "`*.server.lua(u)` is never skipped" rule for Rojo layouts.
 //! * `ModuleScript`: runs where it is required. Inside a `Script` or
-//!   `LocalScript` it belongs to that script; otherwise by service:
+//!   `LocalScript` it belongs to that script; next to a server `Script`
+//!   (sharing an ancestor below the top-level instance, e.g. a StarterPack
+//!   Tool) it is server code; otherwise by service:
 //!   ServerScriptService / ServerStorage are server, StarterPlayer /
 //!   StarterGui / StarterPack / ReplicatedFirst are client, everything else
 //!   (ReplicatedStorage, Workspace, ...) is shared and goes through the same
@@ -46,6 +48,16 @@ pub const MAX_DECODED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Deeper `<Item>` nesting in an XML file is reported as not analysed
 /// (rbx_xml reads nested instances recursively).
 pub const MAX_XML_DEPTH: usize = 2_000;
+
+/// A script whose instance path (names plus one separator per level) is
+/// longer than this makes the file "not analysed". Every finding repeats the
+/// path, so without a bound a small file with a deep hierarchy could make the
+/// report arbitrarily large.
+pub const MAX_INSTANCE_PATH_BYTES: usize = 8 * 1024;
+
+/// Upper bound for the instance paths of all scripts of one file together
+/// (many scripts under one deep hierarchy).
+pub const MAX_TOTAL_PATH_BYTES: usize = 8 * 1024 * 1024;
 
 const BINARY_MAGIC: &[u8] = b"<roblox!";
 
@@ -88,14 +100,58 @@ pub struct PlaceScript {
     pub run_context: Option<u32>,
     /// Nearest `Script` / `LocalScript` ancestor.
     pub owner: Option<Owner>,
+    /// ModuleScript only: an ancestor below the top-level instance (a Tool,
+    /// a Model, a folder in StarterCharacterScripts, ...) also contains a
+    /// `Script` that runs on the server, which can `require` this module.
+    #[serde(default)]
+    pub beside_server_script: bool,
     pub source: String,
+}
+
+/// An instance name for display: control characters (newlines, escape
+/// sequences, ...) are escaped so that a crafted name cannot forge report
+/// lines.
+pub fn display_name(name: &str) -> String {
+    if !name.chars().any(char::is_control) {
+        return name.to_string();
+    }
+    name.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 impl PlaceScript {
     /// `ServerScriptService.Shop.Handler`, like `Instance:GetFullName()`
-    /// without the leading `game`.
+    /// without the leading `game` (control characters escaped, see
+    /// [`display_name`]).
     pub fn instance_path(&self) -> String {
-        self.names.join(".")
+        self.names
+            .iter()
+            .map(|n| display_name(n))
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    /// The script's own name (control characters escaped).
+    pub fn script_name(&self) -> String {
+        display_name(self.names.last().map(String::as_str).unwrap_or(""))
+    }
+
+    /// The path matched by `exclude` globs: names joined with `/`, with a
+    /// `/` inside a name written as `%2F` so that it stays one component
+    /// (`ServerScriptService/Tests%2FUnit/Spec`).
+    pub fn exclude_path(&self) -> String {
+        self.names
+            .iter()
+            .map(|n| n.replace('/', "%2F"))
+            .collect::<Vec<_>>()
+            .join("/")
     }
 }
 
@@ -135,6 +191,12 @@ pub fn classify(script: &PlaceScript, cfg: &Config) -> Role {
     if let Some(o) = &script.owner {
         return script_role(&o.class_name, o.run_context);
     }
+    // A Tool in StarterPack or a folder in StarterCharacterScripts can hold
+    // a server Script next to the ModuleScripts it requires; those modules
+    // run on the server, whatever service they are stored in.
+    if script.beside_server_script {
+        return Role::Server;
+    }
     if CLIENT_SERVICES.contains(&script.top_class.as_str()) {
         return Role::Client;
     }
@@ -172,29 +234,75 @@ fn is_script_class(class: &str) -> bool {
     matches!(class, "Script" | "LocalScript" | "ModuleScript")
 }
 
+/// The ancestors of a script below the top-level instance.
+fn middle<'a, 'b>(chain: &'b [&'a Instance]) -> &'b [&'a Instance] {
+    if chain.len() > 2 {
+        &chain[1..chain.len() - 1]
+    } else {
+        &[]
+    }
+}
+
+/// A `Script` whose RunContext lets it run on the server (Legacy, Server).
+fn is_server_script(inst: &Instance) -> bool {
+    inst.class.as_str() == "Script" && script_role("Script", run_context_of(inst)) == Role::Server
+}
+
 /// All scripts of a decoded DOM, sorted by instance path (sibling order is
-/// not meaningful in Roblox, and sorting keeps reports stable).
-pub fn scripts_of(dom: &WeakDom) -> Vec<PlaceScript> {
+/// not meaningful in Roblox, and sorting keeps reports stable). Fails when
+/// an instance path is longer than [`MAX_INSTANCE_PATH_BYTES`] or all paths
+/// together exceed [`MAX_TOTAL_PATH_BYTES`].
+pub fn scripts_of(dom: &WeakDom) -> Result<Vec<PlaceScript>, String> {
     let root = dom.root_ref();
-    let mut out = Vec::new();
+    let mut chains: Vec<Vec<&Instance>> = Vec::new();
+    let mut total = 0usize;
     for inst in dom.descendants() {
-        let class = inst.class.as_str();
-        if !is_script_class(class) {
+        if !is_script_class(inst.class.as_str()) {
             continue;
         }
-        // Walk up to the root (iteratively; hierarchies can be deep).
+        // Walk up to the root (iteratively; hierarchies can be deep), and
+        // stop as soon as the path gets too long.
         let mut chain: Vec<&Instance> = vec![inst];
+        let mut bytes = inst.name.len() + 1;
         let mut cur = inst.parent();
-        while cur != root {
-            match dom.get_by_ref(cur) {
-                Some(p) => {
-                    chain.push(p);
-                    cur = p.parent();
-                }
-                None => break,
+        loop {
+            if bytes > MAX_INSTANCE_PATH_BYTES {
+                return Err(format!(
+                    "the instance path of a script is longer than {} KiB (hierarchy too deep or names too long)",
+                    MAX_INSTANCE_PATH_BYTES / 1024
+                ));
             }
+            if cur == root {
+                break;
+            }
+            let Some(p) = dom.get_by_ref(cur) else { break };
+            bytes += p.name.len() + 1;
+            chain.push(p);
+            cur = p.parent();
+        }
+        total += bytes;
+        if total > MAX_TOTAL_PATH_BYTES {
+            return Err(format!(
+                "the instance paths of all scripts together are longer than {} MiB",
+                MAX_TOTAL_PATH_BYTES / (1024 * 1024)
+            ));
         }
         chain.reverse();
+        chains.push(chain);
+    }
+    // Containers below the top-level instance that hold a server Script.
+    let mut server_containers = std::collections::HashSet::new();
+    for chain in &chains {
+        if is_server_script(chain[chain.len() - 1]) {
+            for a in middle(chain) {
+                server_containers.insert(a.referent());
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(chains.len());
+    for chain in chains {
+        let inst = chain[chain.len() - 1];
+        let class = inst.class.as_str();
         let owner = chain[..chain.len() - 1]
             .iter()
             .rev()
@@ -203,6 +311,11 @@ pub fn scripts_of(dom: &WeakDom) -> Vec<PlaceScript> {
                 class_name: a.class.to_string(),
                 run_context: run_context_of(a),
             });
+        let beside_server_script = class == "ModuleScript"
+            && owner.is_none()
+            && middle(&chain)
+                .iter()
+                .any(|a| server_containers.contains(&a.referent()));
         out.push(PlaceScript {
             names: chain.iter().map(|i| i.name.clone()).collect(),
             top_class: chain[0].class.to_string(),
@@ -213,11 +326,12 @@ pub fn scripts_of(dom: &WeakDom) -> Vec<PlaceScript> {
                 None
             },
             owner,
+            beside_server_script,
             source: source_of(inst),
         });
     }
     out.sort_by(|a, b| a.names.cmp(&b.names));
-    out
+    Ok(out)
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
@@ -273,7 +387,47 @@ fn precheck_binary(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Maximum `<Item>` nesting depth of an XML file, ignoring CDATA sections.
+/// Index just past the first `pat` at or after `from`.
+fn find_after(bytes: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
+    bytes
+        .get(from..)?
+        .windows(pat.len())
+        .position(|w| w == pat)
+        .map(|p| from + p + pat.len())
+}
+
+/// Index just past the `>` that ends the tag starting before `from`
+/// (`>` inside quoted attribute values does not end it).
+fn tag_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut quote = None;
+    for (k, &c) in bytes.iter().enumerate().skip(from) {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(c),
+            (None, b'>') => return Some(k + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// True if the tag name at the start of `rest` is `Item`, with or without a
+/// namespace prefix (rbx_xml compares `local_name`).
+fn is_item_tag(rest: &[u8]) -> bool {
+    let len = rest
+        .iter()
+        .position(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))
+        .unwrap_or(rest.len());
+    let name = &rest[..len];
+    let local = name.rsplit(|&c| c == b':').next().unwrap_or(name);
+    local == b"Item"
+}
+
+/// Maximum `<Item>` nesting depth of an XML file. A small tokenizer: comments,
+/// CDATA sections, processing instructions and declarations are skipped,
+/// self-closing `<Item/>` does not nest, and end tags may contain whitespace
+/// (`</Item >`).
 fn xml_item_depth(bytes: &[u8]) -> usize {
     let (mut depth, mut max, mut i) = (0usize, 0usize, 0usize);
     while i < bytes.len() {
@@ -282,22 +436,33 @@ fn xml_item_depth(bytes: &[u8]) -> usize {
             continue;
         }
         let rest = &bytes[i..];
-        if rest.starts_with(b"<![CDATA[") {
-            match rest.windows(3).position(|w| w == b"]]>") {
-                Some(end) => i += end + 3,
-                None => break,
+        let next = if rest.starts_with(b"<!--") {
+            find_after(bytes, i + 4, b"-->")
+        } else if rest.starts_with(b"<![CDATA[") {
+            find_after(bytes, i + 9, b"]]>")
+        } else if rest.starts_with(b"<?") {
+            find_after(bytes, i + 2, b"?>")
+        } else if rest.starts_with(b"<!") {
+            tag_end(bytes, i + 2)
+        } else if rest.starts_with(b"</") {
+            if is_item_tag(&rest[2..]) {
+                depth = depth.saturating_sub(1);
             }
-        } else if rest.starts_with(b"<Item")
-            && rest.get(5).is_some_and(|c| !c.is_ascii_alphanumeric())
-        {
-            depth += 1;
-            max = max.max(depth);
-            i += 5;
-        } else if rest.starts_with(b"</Item>") {
-            depth = depth.saturating_sub(1);
-            i += 7;
+            tag_end(bytes, i + 2)
         } else {
-            i += 1;
+            let end = tag_end(bytes, i + 1);
+            if let Some(e) = end
+                && is_item_tag(&rest[1..])
+                && bytes[e - 2] != b'/'
+            {
+                depth += 1;
+                max = max.max(depth);
+            }
+            end
+        };
+        match next {
+            Some(n) => i = n,
+            None => break,
         }
     }
     max
@@ -343,7 +508,7 @@ pub fn extract_scripts(bytes: &[u8]) -> Result<Vec<PlaceScript>, String> {
         std::thread::Builder::new()
             .name(crate::analyze::ANALYSIS_THREAD_NAME.to_string())
             .stack_size(64 * 1024 * 1024)
-            .spawn_scoped(scope, || decode_dom(bytes).map(|dom| scripts_of(&dom)))
+            .spawn_scoped(scope, || decode_dom(bytes).and_then(|dom| scripts_of(&dom)))
             .map(|h| h.join())
     });
     match joined {
@@ -352,7 +517,7 @@ pub fn extract_scripts(bytes: &[u8]) -> Result<Vec<PlaceScript>, String> {
             "internal error in the place file decoder: {}",
             crate::analyze::panic_text(payload.as_ref())
         )),
-        Err(_) => decode_dom(bytes).map(|dom| scripts_of(&dom)),
+        Err(_) => decode_dom(bytes).and_then(|dom| scripts_of(&dom)),
     }
 }
 
@@ -367,6 +532,7 @@ mod tests {
             class_name: class.into(),
             run_context: rc,
             owner: None,
+            beside_server_script: false,
             source: String::new(),
         }
     }
@@ -426,6 +592,28 @@ mod tests {
         let x = b"<roblox><Item class=\"A\"><![CDATA[<Item <Item <Item]]><Item class=\"B\"></Item></Item></roblox>";
         assert_eq!(xml_item_depth(x), 2);
         assert_eq!(xml_item_depth(b"<Items><Item>"), 1);
+    }
+
+    #[test]
+    fn xml_depth_tokenizer() {
+        // Comments, processing instructions and declarations are skipped.
+        let x = b"<!DOCTYPE r><Item><!--</Item>--><?p </Item>?><Item a=\"x>y\"></Item ></Item>";
+        assert_eq!(xml_item_depth(x), 2);
+        // Self-closing items do not nest; a namespace prefix still counts.
+        assert_eq!(xml_item_depth(b"<Item/><Item /><Item c='/'/>"), 0);
+        assert_eq!(xml_item_depth(b"<r:Item><r:Item></r:Item ></r:Item>"), 2);
+        assert_eq!(xml_item_depth(b"<Item><!-- unterminated <Item>"), 1);
+    }
+
+    #[test]
+    fn display_names_escape_control_characters() {
+        assert_eq!(display_name("A.B"), "A.B");
+        assert_eq!(display_name("a\nb\u{1b}"), "a\\nb\\u{1b}");
+        let mut x = s(&["S", "Tests/Unit", "a\nb"], "S", "Script", None);
+        assert_eq!(x.instance_path(), "S.Tests/Unit.a\\nb");
+        assert_eq!(x.exclude_path(), "S/Tests%2FUnit/a\nb");
+        x.names.pop();
+        assert_eq!(x.script_name(), "Tests/Unit");
     }
 
     #[test]

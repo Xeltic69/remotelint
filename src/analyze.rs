@@ -38,6 +38,20 @@ pub struct Finding {
     /// `path` is a place or model file; `line`/`column` are in its Source.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
+    /// Script facts for SARIF output when `path` is a place or model file
+    /// (not part of the JSON format).
+    #[serde(skip)]
+    pub script: Option<ScriptRef>,
+}
+
+/// A script inside a place or model file, for SARIF output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptRef {
+    /// The script's own instance name (control characters escaped).
+    pub name: String,
+    /// Stable identity of the finding inside the place file (see
+    /// `scan::fingerprint`), emitted as SARIF `primaryLocationLineHash`.
+    pub fingerprint: String,
 }
 
 /// Result of linting one file.
@@ -1596,6 +1610,7 @@ fn make_finding(
         param,
         remote,
         instance: None,
+        script: None,
     }
 }
 
