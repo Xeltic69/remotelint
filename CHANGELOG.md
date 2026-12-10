@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-10
+
+### Fixed
+- A wrapper argument that is a plain name or member access (`guard(onBuy, cooldown)`,
+  `guard(onBuy, config.cooldown)`, `RateLimit.wrap(function ... end, cooldown)`) was
+  treated as a schema and silenced all findings for the handler. Only table
+  constructors, calls and names containing `schema`/`validat` count now.
+- `function(...)` handlers: the first vararg (`local player, x = ...`) is the
+  sender and is no longer reported as a client argument.
+- `...` of a closure nested in a handler is no longer attributed to the handler.
+- `local a, b = ..., 5` and `local five, c = 5, ...` bind varargs by position
+  instead of marking every name as a client argument.
+
+### Added
+- Regression vectors in `handlers_wrapped` and `handlers_varargs` and asserting
+  tests in `tests/robust.rs`.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added

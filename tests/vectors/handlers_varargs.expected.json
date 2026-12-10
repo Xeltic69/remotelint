@@ -13,8 +13,29 @@
       "line": 4,
       "param": "amount",
       "rule": "RL001"
+    },
+    {
+      "column": 9,
+      "level": "warning",
+      "line": 19,
+      "param": "item",
+      "rule": "RL001"
+    },
+    {
+      "column": 9,
+      "level": "warning",
+      "line": 34,
+      "param": "a",
+      "rule": "RL001"
+    },
+    {
+      "column": 9,
+      "level": "warning",
+      "line": 41,
+      "param": "c",
+      "rule": "RL001"
     }
   ],
-  "handlers": 2,
+  "handlers": 6,
   "unresolved_handlers": 0
 }

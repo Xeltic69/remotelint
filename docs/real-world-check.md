@@ -102,3 +102,5 @@ Wrapped-handler and varargs support. Ten repositories give identical findings;
 | wave STAS3N:50 RL004 | TP | `heal` from varargs negated into `TakeDamage` (owner-gated handler) |
 | wave STAS3N:50 RL001 | TP | `heal` negated without a type check (annotation is not a runtime check) |
 | wave STAS3N:53 RL001 | TP | `thing` indexed without a type check |
+
+Rescanned again with v0.2.1 (2026-12-10): findings on all 11 repositories are unchanged from v0.2.0.

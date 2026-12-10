@@ -276,10 +276,25 @@ enum HandlerTarget {
     Wrapped {
         candidates: Vec<HandlerTarget>,
         /// The wrapper receives another argument that looks like a schema
-        /// (table constructor, call or member access, e.g. `t.tuple(...)`).
+        /// (table constructor, call such as `t.tuple(...)`, or a name that
+        /// contains "schema" or "validat"). Plain names like `cooldown` do not count.
         has_schema: bool,
     },
     Unresolvable,
+}
+
+/// Does a wrapper argument look like a validation schema? Bare names and
+/// member accesses only count when they say so (`schema`, `validator`).
+fn schema_like(e: &Expression, calls_count: bool) -> bool {
+    match strip(e) {
+        Expression::TableConstructor(_) => true,
+        Expression::FunctionCall(_) => calls_count,
+        Expression::Var(v) => {
+            let l = compact(v).to_ascii_lowercase();
+            l.contains("schema") || l.contains("validat")
+        }
+        _ => false,
+    }
 }
 
 struct HandlerSite {
@@ -324,15 +339,10 @@ impl Discovery {
             .iter()
             .position(|a| matches!(strip(a), Expression::Function(_)));
         let (candidates, has_schema) = if let Some(i) = literal {
-            let schema = args.iter().enumerate().any(|(j, a)| {
-                j != i
-                    && matches!(
-                        strip(a),
-                        Expression::TableConstructor(_)
-                            | Expression::FunctionCall(_)
-                            | Expression::Var(_)
-                    )
-            });
+            let schema = args
+                .iter()
+                .enumerate()
+                .any(|(j, a)| j != i && schema_like(a, true));
             (vec![Discovery::target_from_expr(args[i])], schema)
         } else {
             let nonliteral: Vec<&&Expression> = args
@@ -351,7 +361,10 @@ impl Discovery {
                 .filter(|a| !matches!(strip(a), Expression::TableConstructor(_)))
                 .map(|a| Discovery::target_from_expr(a))
                 .collect();
-            let schema = nonliteral.len() > 1;
+            // A call only counts as a schema next to a name that can be the
+            // handler: `guard(onBuy, t.tuple(...))`.
+            let others = nonliteral.len() > 1;
+            let schema = nonliteral.iter().any(|a| schema_like(a, others));
             (names, schema)
         };
         if candidates.is_empty()
@@ -1315,21 +1328,40 @@ fn resolve_target<'d>(
     }
 }
 
-/// Names bound from the vararg expression: `local a, b = ...`.
+/// Names bound from the vararg expression: `local a, b = ...`, each with its
+/// index into `...`. Nested function bodies have their own `...` and are skipped.
 #[derive(Default)]
-struct VarargLocals(Vec<String>);
+struct VarargLocals {
+    found: Vec<(String, usize)>,
+    depth: usize,
+}
 
 impl Visitor for VarargLocals {
+    fn visit_function_body(&mut self, _: &FunctionBody) {
+        self.depth += 1;
+    }
+
+    fn visit_function_body_end(&mut self, _: &FunctionBody) {
+        self.depth -= 1;
+    }
+
     fn visit_local_assignment(&mut self, la: &LocalAssignment) {
-        let from_varargs = la.expressions().iter().next().is_some_and(
-            |e| matches!(strip(e), Expression::Symbol(t) if t.token().to_string() == "..."),
-        );
-        if from_varargs {
-            self.0.extend(
-                la.names()
-                    .iter()
-                    .filter_map(|n| ident(n).map(str::to_string)),
-            );
+        if self.depth > 0 {
+            return;
+        }
+        let names: Vec<Option<&str>> = la.names().iter().map(ident).collect();
+        let n_exprs = la.expressions().len();
+        for (i, e) in la.expressions().iter().enumerate() {
+            if !matches!(strip(e), Expression::Symbol(t) if t.token().to_string() == "...") {
+                continue;
+            }
+            // A trailing `...` expands to all remaining names.
+            let last = if i + 1 == n_exprs { names.len() } else { i + 1 };
+            for (k, name) in names.iter().enumerate().take(last).skip(i) {
+                if let Some(n) = name {
+                    self.found.push((n.to_string(), k - i));
+                }
+            }
         }
     }
 }
@@ -1359,10 +1391,15 @@ fn analyze_handler(
         .collect();
     // `function(player, ...)` with `local a, b = ...` names the arguments.
     let mut params = params;
+    let mut sender = sender;
     let mut varargs = VarargLocals::default();
     body.block().visit(&mut varargs);
-    for n in varargs.0 {
-        if !n.starts_with('_') && !params.contains(&n) && sender.as_deref() != Some(n.as_str()) {
+    // Without a named first parameter, `...[0]` is the sending Player.
+    let no_named_sender = sender.is_none();
+    for (n, idx) in varargs.found {
+        if no_named_sender && idx == 0 {
+            sender = Some(n);
+        } else if !n.starts_with('_') && !params.contains(&n) && sender.as_deref() != Some(&n) {
             params.push(n);
         }
     }

@@ -11,7 +11,7 @@ DataStore, purchase and position sinks, costly handlers without a rate limit,
 and server-side `InvokeClient`. It is a Rust library and CLI with text, JSON
 and SARIF 2.1.0 output, so findings show up in GitHub code scanning.
 
-Status: **alpha** (v0.2.0). Heuristic, syntactic analysis; see
+Status: **alpha** (v0.2.1). Heuristic, syntactic analysis; see
 [Limitations](#limitations) and the [real-world check](#tested-against).
 
 ## Why this exists / what exists already
@@ -37,7 +37,7 @@ remotelint fills the gap with a small CI-friendly static check. It complements
 From GitHub (not published to crates.io):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.2.0
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.2.1
 ```
 
 As a library:
@@ -98,11 +98,15 @@ client-controlled.
   `:Connect(RateLimit.wrap(function ... end))`, `:Connect(guard(onBuy, 1))`,
   nested wrappers. The wrapper may rate-limit, so RL005 is not reported for a
   wrapped handler. If the wrapper also receives a schema-like argument (table
-  constructor, call or name, e.g. `Net.validated(t.tuple(t.string), function ... end)`),
-  the arguments are taken as validated by the wrapper. A wrapper call with
+  constructor, call, or a name containing `schema`/`validat`, e.g.
+  `Net.validated(t.tuple(t.string), function ... end)`), the arguments are taken
+  as validated by the wrapper. Plain names, numbers and member accesses such as
+  `guard(onBuy, cooldown)` are not schemas. A wrapper call with
   no function literal or name inside stays "unresolved".
 * Arguments received through varargs are tracked when they are named in the
-  handler body: `function(player, ...) local item, amount = ... end`.
+  handler body: `function(player, ...) local item, amount = ... end`. With
+  `function(...)` only, the first vararg is the sending Player. Closures
+  nested in the handler have their own `...` and are not attributed to it.
 
 ## Suppression and configuration
 
@@ -209,8 +213,9 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
   forwarded are therefore not reported (fewer false positives, more misses).
 * Varargs are only tracked through `local a, b = ...`; `select(...)`,
   `{...}` and `table.unpack` are not. Wrappers are not modelled: any wrapper
-  is assumed to rate-limit, and a schema-like argument is assumed to validate
-  everything. Remote libraries with their own declaration syntax (Knit, Net,
+  is assumed to rate-limit, and a schema-like argument (table, call or
+  schema-named value) is assumed to validate everything; a call next to a name
+  counts, so `wrap(guard(fn, 1), cooldown)` is read as having a schema. Remote libraries with their own declaration syntax (Knit, Net,
   BridgeNet2, Red, Blink, ...) are not understood yet.
 * Validator detection uses names (`isValid*`, `check*`, `t.*`, config list);
   a function named `checkSomething` that does not validate silences findings.

@@ -20,8 +20,64 @@
       "line": 28,
       "param": "slot",
       "rule": "RL001"
+    },
+    {
+      "column": 2,
+      "level": "warning",
+      "line": 38,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 2,
+      "level": "warning",
+      "line": 38,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 2,
+      "level": "warning",
+      "line": 38,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 36,
+      "level": "warning",
+      "line": 38,
+      "param": "amount",
+      "rule": "RL001"
+    },
+    {
+      "column": 36,
+      "level": "warning",
+      "line": 38,
+      "param": "amount",
+      "rule": "RL001"
+    },
+    {
+      "column": 36,
+      "level": "warning",
+      "line": 38,
+      "param": "amount",
+      "rule": "RL001"
+    },
+    {
+      "column": 2,
+      "level": "warning",
+      "line": 44,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 36,
+      "level": "warning",
+      "line": 44,
+      "param": "amount",
+      "rule": "RL001"
     }
   ],
-  "handlers": 5,
+  "handlers": 10,
   "unresolved_handlers": 1
 }

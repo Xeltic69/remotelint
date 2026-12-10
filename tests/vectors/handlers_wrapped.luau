@@ -30,3 +30,19 @@ end)
 
 -- no function or name inside: still unresolved
 Remotes.F.OnServerEvent:Connect(makeHandler(1, 2))
+
+-- a non-schema extra argument (number, name, member) does not validate:
+-- every variant below reports RL001 and RL004 on `amount`
+local COOLDOWN = 1
+local function onBuy(player, item, amount)
+	player.leaderstats.Coins.Value -= amount
+end
+Remotes.G.OnServerEvent:Connect(guard(onBuy, 1))
+Remotes.H.OnServerEvent:Connect(guard(onBuy, COOLDOWN))
+Remotes.I.OnServerEvent:Connect(guard(onBuy, config.cooldown))
+Remotes.J.OnServerEvent:Connect(RateLimit.wrap(function(player, item, amount)
+	player.leaderstats.Coins.Value -= amount
+end, COOLDOWN))
+
+-- a name that says "schema" still counts as one: no findings
+Remotes.K.OnServerEvent:Connect(guard(onBuy, buySchema))
