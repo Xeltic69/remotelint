@@ -1,5 +1,11 @@
 # remotelint
 
+[![CI](https://github.com/Xeltic69/remotelint/actions/workflows/ci.yml/badge.svg)](https://github.com/Xeltic69/remotelint/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Xeltic69/remotelint?sort=semver)](https://github.com/Xeltic69/remotelint/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Language](https://img.shields.io/github/languages/top/Xeltic69/remotelint)
+[![Last commit](https://img.shields.io/github/last-commit/Xeltic69/remotelint)](https://github.com/Xeltic69/remotelint/commits/main)
+
 **Static exploit linter for Roblox RemoteEvent / RemoteFunction server handlers.**
 
 remotelint parses the Luau code of a Roblox (Rojo) project, finds every
