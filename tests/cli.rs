@@ -358,3 +358,31 @@ fn files_that_cannot_be_analysed_fail_the_run_unless_allowed() {
     assert!(text.contains("3 parse error(s)"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn library_messages_name_the_library_and_chained_object() {
+    let text = |v: &str| {
+        let out = bin().arg(fixture(v)).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let packet = text("tests/vectors/lib_packet.luau");
+    assert!(
+        packet.contains("Packet OnServerEvent handler for `useItem`"),
+        "{packet}"
+    );
+    // A plain RemoteEvent next to a Packet object keeps the plain label.
+    assert!(
+        packet.contains("of the OnServerEvent handler for `Remotes.Sell`"),
+        "{packet}"
+    );
+    let bridge = text("tests/vectors/lib_bridgenet2_ratelimit.luau");
+    assert!(
+        bridge.contains("BridgeNet2 handler for `BridgeNet2.ServerBridge(\"Gift\")`"),
+        "{bridge}"
+    );
+    let warp = text("tests/vectors/lib_warp.luau");
+    assert!(
+        warp.contains("Warp handler for `Warp.Server(\"Chained\")`"),
+        "{warp}"
+    );
+}

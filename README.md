@@ -162,9 +162,9 @@ client-controlled.
   | [Blink](https://github.com/1Axen/blink) | `Net.X.On(function(Player, ...))` | 1st | yes |
   | [Zap](https://github.com/red-blox/zap) | `Net.X.SetCallback(fn)`, `Net.X.On(fn)` | 1st | yes |
   | [Packet](https://devforum.roblox.com/t/packet-networking-library/3573907) | `packet.OnServerEvent:Connect(fn)`, `.OnServerInvoke` | 1st | yes |
-  | [Red](https://github.com/red-blox/Red) 2.0 | `Event:Server():On(fn)` | 1st | Validate fn |
-  | [BridgeNet2](https://github.com/ffrostfall/BridgeNet2) | `ServerBridge(n):Connect(fn)`, `.OnServerInvoke` | 1st | no |
-  | [Warp](https://github.com/imezx/Warp) | `Warp.Server("X"):Connect(fn)`, `Warp.Server().Connect("X", fn)` | 1st | no |
+  | [Red](https://github.com/red-blox/Red) 2.0 | `Event:Server():On(fn)`, `local E = require(ev):Server(); E:On(fn)` | 1st | Validate fn |
+  | [BridgeNet2](https://github.com/ffrostfall/BridgeNet2) | `local b = BridgeNet2.ServerBridge(n)`; `b:Connect(fn)`, `b.OnServerInvoke = fn` (also chained) | 1st | no |
+  | [Warp](https://github.com/imezx/Warp) | `Warp.Server("X"):Connect(fn)`, `Warp.Server().Connect("X", fn)` (also through a local) | 1st | no |
   | [Net](https://github.com/Sleitnick/RbxUtil) (RbxUtil) | `Net:Connect("X", fn)`, `Net:Handle("X", fn)` | 1st | no |
   | [Comm](https://github.com/Sleitnick/RbxUtil) (RbxUtil) | `comm:BindFunction("X", fn)`, `comm:CreateSignal("X"):Connect(fn)` | 1st | no |
 
@@ -492,7 +492,11 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
   middleware, Warp schemas and IDL/schema ranges are not read, so float
   fields of typed libraries are not checked for NaN (RL002) and `unknown`/`Any`
   fields are taken as typed. Packet handlers are recognised by a
-  `Packet(...)` object or a required module whose name contains `packet`.
+  `Packet(...)` object, a table of only Packet objects, or a required module
+  whose name contains `packet`. Red `X:Server():On(fn)` counts when `X` is a
+  `Red.Event(...)` or any required module (what the module returns is not
+  read). BridgeNet2 `:RateLimit` covers `:Connect`/`:Once`, not
+  `OnServerInvoke`.
 * Validator detection uses names (`isValid*`, `check*`, `t.*`, config list);
   a function named `checkSomething` that does not validate silences findings.
 * `t` library calls are trusted as complete validation (including NaN).

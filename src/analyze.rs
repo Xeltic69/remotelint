@@ -437,8 +437,13 @@ enum Binding {
     /// Comm `serverComm:CreateSignal(name)`.
     CommSignal,
     /// Packet (Suphi) object `Packet(name, ...)`, the Packet module, or a
-    /// module or table holding Packet objects.
+    /// module, or a table whose fields are all Packet objects.
     Packet,
+    /// Red 2.0 event `Red.Event(name, Validate)`.
+    RedEvent,
+    /// Red 2.0 server event object: `:Server()` of a Red event, a required
+    /// event module or a field of one (`require(...):Server()`).
+    RedServer,
 }
 
 /// Last segment of a lower-cased `require` path:
@@ -453,8 +458,19 @@ fn require_tail(path: &str) -> &str {
 #[derive(Default)]
 struct Bindings {
     map: HashMap<String, Binding>,
-    /// Bridges with a `:RateLimit(...)` call.
+    /// Bridges whose last rate-limit call is `:RateLimit(...)` (not
+    /// `:DisableRateLimit()`).
     rate_limited: HashSet<String>,
+}
+
+/// A segment of a lower-cased `require` path that names a server-side module
+/// (`server`, `servernet`, `net_server`), as opposed to a server service
+/// (`serverscriptservice`, `serverstorage`) or a word that merely contains
+/// `server` (`observers`).
+fn server_segment(seg: &str) -> bool {
+    seg.contains("server")
+        && !seg.contains("observer")
+        && !matches!(seg, "serverscriptservice" | "serverstorage")
 }
 
 impl Bindings {
@@ -478,49 +494,89 @@ impl Bindings {
                 .is_some_and(|t| t.contains("packet"))
     }
 
+    /// Required module, Red event, or a field of a required module: what
+    /// `:Server()` turns into a Red server event object.
+    fn red_event(&self, path: &str) -> bool {
+        let root = path.split(['.', '[']).next().unwrap_or(path);
+        matches!(
+            self.get(path),
+            Some(Binding::RedEvent | Binding::Require(_))
+        ) || (root != path && matches!(self.get(root), Some(Binding::Require(_))))
+    }
+
     fn binding_of(&self, e: &Expression) -> Option<Binding> {
         match strip(e) {
             Expression::Var(v) => self.map.get(&compact(v)).cloned(),
-            Expression::FunctionCall(fc) => {
-                let chain = call_chain(fc);
-                let [call] = chain.as_slice() else {
-                    return None;
-                };
-                let callee = call.callee.as_str();
-                let args = arg_exprs(call.args);
-                if callee == "require" {
-                    return args
-                        .first()
-                        .map(|a| Binding::Require(compact(*a).to_ascii_lowercase()));
+            Expression::FunctionCall(fc) => match call_chain(fc).as_slice() {
+                [call] => self.call_binding(&call.callee, &arg_exprs(call.args)),
+                // Red: `require(event):Server()`, `Red.Event(...):Server()`.
+                [first, second] if second.callee == format!("{}():Server", first.callee) => {
+                    matches!(
+                        self.call_binding(&first.callee, &arg_exprs(first.args)),
+                        Some(Binding::Require(_) | Binding::RedEvent)
+                    )
+                    .then_some(Binding::RedServer)
                 }
-                if let Some((recv, m)) = callee.rsplit_once(':') {
-                    return (m == "CreateSignal" && self.get(recv) == Some(&Binding::ServerComm))
-                        .then_some(Binding::CommSignal);
-                }
-                let root = callee.split(['.', '[']).next().unwrap_or(callee);
-                let last = callee.rsplit('.').next().unwrap_or(callee);
-                if callee != last && last == "ServerBridge" {
-                    Some(Binding::Bridge { server: true })
-                } else if callee != last && last == "ReferenceBridge" {
-                    Some(Binding::Bridge { server: false })
-                } else if callee.ends_with("ServerComm.new") {
-                    Some(Binding::ServerComm)
-                } else if callee != last
-                    && last == "Server"
-                    && root.to_ascii_lowercase().contains("warp")
-                {
-                    Some(if args.is_empty() {
-                        Binding::WarpServer
-                    } else {
-                        Binding::WarpRemote
-                    })
-                } else if callee == root && self.require_tail(root).is_some_and(|t| t == "packet") {
-                    Some(Binding::Packet)
-                } else {
-                    None
-                }
-            }
+                _ => None,
+            },
             _ => None,
+        }
+    }
+
+    /// What the result of the call `callee(args)` holds (`callee` is a path
+    /// such as `BridgeNet2.ServerBridge` or `comm:CreateSignal`).
+    fn call_binding(&self, callee: &str, args: &[&Expression]) -> Option<Binding> {
+        if callee == "require" {
+            return args
+                .first()
+                .map(|a| Binding::Require(compact(*a).to_ascii_lowercase()));
+        }
+        if let Some((recv, m)) = callee.rsplit_once(':') {
+            return match m {
+                "CreateSignal" if self.get(recv) == Some(&Binding::ServerComm) => {
+                    Some(Binding::CommSignal)
+                }
+                "Server" if self.red_event(recv) => Some(Binding::RedServer),
+                _ => None,
+            };
+        }
+        let root = callee.split(['.', '[']).next().unwrap_or(callee);
+        let last = callee.rsplit('.').next().unwrap_or(callee);
+        if callee != last && last == "ServerBridge" {
+            Some(Binding::Bridge { server: true })
+        } else if callee != last && last == "ReferenceBridge" {
+            Some(Binding::Bridge { server: false })
+        } else if callee.ends_with("ServerComm.new") {
+            Some(Binding::ServerComm)
+        } else if callee != last && last == "Server" && root.to_ascii_lowercase().contains("warp") {
+            Some(if args.is_empty() {
+                Binding::WarpServer
+            } else {
+                Binding::WarpRemote
+            })
+        } else if callee == format!("{root}.Event")
+            && (root == "Red" || self.require_tail(root) == Some("red"))
+        {
+            Some(Binding::RedEvent)
+        } else if callee == root && self.require_tail(root).is_some_and(|t| t == "packet") {
+            Some(Binding::Packet)
+        } else {
+            None
+        }
+    }
+
+    /// Bind (or unbind) the result of a chained call such as
+    /// `Warp.Server("X")` while its chain is visited, so that
+    /// `Warp.Server("X"):Connect(fn)` is seen like a local bound to it. The
+    /// key ends in `()` and never collides with a local or field name.
+    fn set_chained(&mut self, key: String, b: Option<Binding>) {
+        match b {
+            Some(b) => {
+                self.map.insert(key, b);
+            }
+            None => {
+                self.map.remove(&key);
+            }
         }
     }
 
@@ -531,16 +587,24 @@ impl Bindings {
         }
         // `local Packets = { Buy = Packet("Buy", ...) }`, `{ Buy = BridgeNet2.ServerBridge("Buy") }`.
         if let Expression::TableConstructor(tc) = strip(e) {
-            let mut any_packet = false;
+            // The table itself counts as Packet only when every field is a
+            // Packet object; a plain remote next to one keeps RL001.
+            let mut all_packet = true;
+            let mut any = false;
             for f in tc.fields() {
-                if let Field::NameKey { key, value, .. } = f
-                    && let (Some(k), Some(b)) = (ident(key), self.binding_of(value))
-                {
-                    any_packet |= b == Binding::Packet;
-                    self.map.insert(format!("{name}.{k}"), b);
+                match f {
+                    Field::NameKey { key, value, .. } => {
+                        let b = ident(key).zip(self.binding_of(value));
+                        all_packet &= b.as_ref().is_some_and(|(_, b)| *b == Binding::Packet);
+                        if let Some((k, b)) = b {
+                            self.map.insert(format!("{name}.{k}"), b);
+                        }
+                    }
+                    _ => all_packet = false,
                 }
+                any = true;
             }
-            if any_packet {
+            if any && all_packet {
                 self.map.insert(name, Binding::Packet);
             }
         }
@@ -568,10 +632,20 @@ impl Visitor for Bindings {
 
     fn visit_function_call(&mut self, fc: &FunctionCall) {
         for call in call_chain(fc) {
-            if let Some((recv, "RateLimit")) = call.callee.rsplit_once(':')
+            // BridgeNet2 `RateLimit` / `DisableRateLimit` set `RateLimitActive`
+            // (ServerBridge.luau v1.0.0); the last call in the file wins.
+            if let Some((recv, m)) = call.callee.rsplit_once(':')
                 && matches!(self.get(recv), Some(Binding::Bridge { .. }))
             {
-                self.rate_limited.insert(recv.to_string());
+                match m {
+                    "RateLimit" => {
+                        self.rate_limited.insert(recv.to_string());
+                    }
+                    "DisableRateLimit" => {
+                        self.rate_limited.remove(recv);
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -598,6 +672,9 @@ struct Discovery {
     functions: HashMap<String, Vec<(usize, FunctionBody)>>,
     invoke_client: Vec<(Pos, String)>,
     bindings: Bindings,
+    /// Display names of chained library objects, keyed like
+    /// `Bindings::set_chained`: `Warp.Server()` → `Warp.Server("Buy")`.
+    chained_names: HashMap<String, String>,
 }
 
 impl Discovery {
@@ -675,6 +752,27 @@ impl Discovery {
         self.bindings.is_packet(remote) || self.bindings.is_packet(root)
     }
 
+    /// Record the binding and display name of the chained call `callee(args)`
+    /// whose result is the path `key` (ending in `()`).
+    fn chain_call(&mut self, callee: &str, args: &[&Expression], key: String) {
+        let b = self.bindings.call_binding(callee, args);
+        match b.as_ref().and(args.first().and_then(|a| string_literal(a))) {
+            Some(n) => self
+                .chained_names
+                .insert(key.clone(), format!("{callee}(\"{n}\")")),
+            None => self.chained_names.remove(&key),
+        };
+        self.bindings.set_chained(key, b);
+    }
+
+    /// Path of a library object for messages.
+    fn shown(&self, path: &str) -> String {
+        self.chained_names
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| path.to_string())
+    }
+
     fn add_function(&mut self, name: String, line: usize, body: &FunctionBody) {
         self.functions
             .entry(name)
@@ -695,46 +793,29 @@ impl Discovery {
             Some(n) => format!("{recv}.{n}"),
             None => recv.to_string(),
         };
+        let shown = self.shown(recv);
         let mut site = match (self.bindings.get(recv), m) {
             // BridgeNet2 v1: `bridge:Connect(function(player, content))`.
             (Some(Binding::Bridge { server }), "Connect" | "Once") => {
-                let mut s = HandlerSite::new(
-                    recv.to_string(),
-                    HandlerKind::Library("BridgeNet2"),
-                    pos,
-                    target_at(0),
-                );
+                let mut s =
+                    HandlerSite::new(shown, HandlerKind::Library("BridgeNet2"), pos, target_at(0));
                 s.server_context_only = !server;
                 s.rate_limited = self.bindings.rate_limited.contains(recv);
                 s
             }
-            // Warp 1.0: `Warp.Server("Remote"):Connect(function(player, ...))`.
-            (Some(Binding::WarpRemote), "Connect" | "Once") => HandlerSite::new(
-                recv.to_string(),
-                HandlerKind::Library("Warp"),
-                pos,
-                target_at(0),
-            ),
-            // Comm: `serverComm:CreateSignal(name):Connect(function(player, ...))`.
+            // Warp 1.0: `Warp.Server("Remote"):Connect(function(player, ...))`,
+            // also chained (the chained constructor is bound by `set_chained`).
+            (Some(Binding::WarpRemote), "Connect" | "Once") => {
+                HandlerSite::new(shown, HandlerKind::Library("Warp"), pos, target_at(0))
+            }
+            // Comm: `signal:Connect(function(player, ...))` and, chained,
+            // `serverComm:CreateSignal(name):Connect(fn)`.
             (Some(Binding::CommSignal), "Connect") => HandlerSite::new(
-                recv.to_string(),
+                shown,
                 HandlerKind::Library("Comm signal"),
                 pos,
                 target_at(0),
             ),
-            // Comm, chained: `serverComm:CreateSignal(name):Connect(fn)`.
-            (_, "Connect")
-                if recv
-                    .strip_suffix(":CreateSignal()")
-                    .is_some_and(|c| self.bindings.get(c) == Some(&Binding::ServerComm)) =>
-            {
-                HandlerSite::new(
-                    recv.to_string(),
-                    HandlerKind::Library("Comm signal"),
-                    pos,
-                    target_at(0),
-                )
-            }
             // Comm: `serverComm:BindFunction(name, function(player, ...))`.
             (Some(Binding::ServerComm), "BindFunction") => HandlerSite::new(
                 named(0),
@@ -761,9 +842,11 @@ impl Discovery {
                 s.server_context_only = m != "Handle";
                 s
             }
-            // Red 2.0: `Event:Server():On(function(player, ...))`; the event's
-            // Validate function runs on the arguments first.
-            (_, "On") if recv.ends_with(":Server()") => {
+            // Red 2.0: `Event:Server():On(function(player, ...))` or
+            // `local E = require(event):Server()` then `E:On(fn)`; the event's
+            // Validate function runs on the arguments first. The receiver of
+            // `:Server()` must be a Red event or a required (event) module.
+            (Some(Binding::RedServer), "On") => {
                 let mut s = HandlerSite::new(
                     recv.trim_end_matches(":Server()").to_string(),
                     HandlerKind::Library("Red"),
@@ -821,10 +904,14 @@ impl Discovery {
                 let Some(tail) = self.bindings.require_tail(root) else {
                     return;
                 };
+                // A generated server module (`Server`, `ServerNet`); a module
+                // that only lives under ServerScriptService does not count.
                 let server_module = match self.bindings.get(root) {
-                    Some(Binding::Require(p)) => p.contains("server"),
+                    Some(Binding::Require(p)) => p
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(server_segment),
                     _ => false,
-                } || tail.contains("server");
+                } || server_segment(tail);
                 let mut s = HandlerSite::new(
                     obj.to_string(),
                     HandlerKind::Library("Blink/Zap"),
@@ -871,7 +958,10 @@ impl Visitor for Discovery {
                             pos_of(fc),
                             target,
                         );
-                        site.typed = self.packet_remote(remote);
+                        if self.packet_remote(remote) {
+                            site.typed = true;
+                            site.kind = HandlerKind::Library("Packet OnServerEvent");
+                        }
                         self.handlers.push(site);
                     } else if matches!(m.as_str(), "Connect" | "Once")
                         && !path.contains(':')
@@ -895,15 +985,18 @@ impl Visitor for Discovery {
                     if m == "InvokeClient" {
                         self.invoke_client.push((pos_of(s), path.clone()));
                     }
+                    let callee = format!("{path}:{m}");
                     path.push(':');
                     path.push_str(&m);
                     path.push_str("()");
+                    self.chain_call(&callee, &arg_exprs(mc.args()), path.clone());
                 }
                 Suffix::Call(Call::AnonymousCall(args)) => {
                     let args = arg_exprs(args);
                     let callee = path.clone();
                     self.library_call(&callee, &args, pos_of(fc));
                     path.push_str("()");
+                    self.chain_call(&callee, &args, path.clone());
                 }
                 _ => {}
             }
@@ -922,12 +1015,18 @@ impl Visitor for Discovery {
                     pos_of(var),
                     Discovery::target_from_expr(rhs),
                 );
-                site.typed = self.packet_remote(remote);
+                if self.packet_remote(remote) {
+                    site.typed = true;
+                    site.kind = HandlerKind::Library("Packet OnServerInvoke");
+                }
                 if let Some(Binding::Bridge { server }) = self.bindings.get(remote) {
                     // BridgeNet2: `bridge.OnServerInvoke = function(player, content)`.
+                    // `RateLimitActive` is only checked in the `:Connect` wrapper,
+                    // not in the invoke dispatch (ServerBridge.luau v1.0.0,
+                    // `ServerProcess.connect` in the constructor), so
+                    // `:RateLimit` does not apply here.
                     site.kind = HandlerKind::Library("BridgeNet2 OnServerInvoke");
                     site.server_context_only = !server;
-                    site.rate_limited = self.bindings.rate_limited.contains(remote);
                 }
                 self.handlers.push(site);
             } else if let Expression::Function(f) = strip(rhs) {

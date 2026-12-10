@@ -82,10 +82,14 @@ created in another module are not followed.
   [src/Generator/init.luau](https://github.com/1Axen/blink/blob/86b04ef/src/Generator/init.luau),
   `ListenerArguments` puts `Player` first on the server).
 * Recognised as `<module>.<Event>.On(fn)` where `<module>` is a local bound to
-  `require(...)` in the same file. If the require path contains `server`
-  the call always counts; otherwise only when the first parameter is named
-  like a player (client modules call `On(function(data))`). Not in files with
-  client evidence.
+  `require(...)` in the same file. If a segment of the require path names a
+  server module (contains `server`, as in `Server`, `ServerNet` or
+  `net_server`; not `ServerScriptService`, `ServerStorage` or a word such as
+  `Observers`) the call always counts; otherwise only when the first
+  parameter is named like a player (client modules call
+  `On(function(data))`). A module that only lives under ServerScriptService
+  (`require(ServerScriptService.Events)`) therefore needs the player-like
+  name. Not in files with client evidence.
 * Typed. Generated checks
   ([src/Generator/Prefabs.luau](https://github.com/1Axen/blink/blob/86b04ef/src/Generator/Prefabs.luau)):
   ranges only when declared; a float range is written
@@ -118,21 +122,31 @@ created in another module are not followed.
   in a table field), then `bridge:Connect(function(player, content))`,
   `bridge:Once(...)` and `bridge.OnServerInvoke = function(player, content)`
   ([src/Server/ServerBridge.luau](https://github.com/ffrostfall/BridgeNet2/blob/v1.0.0/src/Server/ServerBridge.luau)).
-  Same file only. `ReferenceBridge` exists on both sides and counts only in
-  files without client evidence.
+  The constructor can also be chained:
+  `BridgeNet2.ServerBridge("Buy"):Connect(fn)`. Same file only.
+  `ReferenceBridge` exists on both sides and counts only in files without
+  client evidence.
 * Not typed: `content` is any value (RL001 applies).
-* `bridge:RateLimit(n)` in the same file counts as a rate limit (RL005).
-  Inbound middleware is not modelled.
+* `bridge:RateLimit(n)` in the same file counts as a rate limit (RL005) for
+  `:Connect` and `:Once` handlers only: `RateLimitActive` is checked in the
+  `:Connect` wrapper (`:Once` goes through `:Connect`), but the
+  `OnServerInvoke` dispatch (`ServerProcess.connect` in the constructor)
+  never checks it, so `bridge.OnServerInvoke` stays subject to RL005.
+  `bridge:DisableRateLimit()` turns the limit off again; the last of the two
+  calls in the file wins (source order, not control flow). Inbound
+  middleware is not modelled.
 
 ### Warp
 
 * 1.0: `local Remote = Warp.Server("Remote")`, then
   `Remote:Connect(function(player, ...))` / `Remote:Once(...)`
-  ([docs/api/1.0/server.md](https://github.com/imezx/Warp/blob/fb28e9a/docs/api/1.0/server.md)).
+  ([docs/api/1.0/server.md](https://github.com/imezx/Warp/blob/fb28e9a/docs/api/1.0/server.md)),
+  or chained: `Warp.Server("Remote"):Connect(fn)`.
 * 1.1: `local Server = Warp.Server()`, then
   `Server.Connect("Remote", function(player, ...))` / `Server.Once(...)`
   (`Server.Connect` in
-  [src/Server/init.luau](https://github.com/imezx/Warp/blob/fb28e9a/src/Server/init.luau)).
+  [src/Server/init.luau](https://github.com/imezx/Warp/blob/fb28e9a/src/Server/init.luau)),
+  or chained: `Warp.Server().Connect("Remote", fn)`.
 * The constructor must be called on a name containing `Warp`, in the same
   file. Not typed. Warp 1.1 `Server.useSchema` and the 1.0 `rateLimit` option
   are not modelled (possible RL001/RL005 false positives with a schema or
@@ -168,11 +182,14 @@ created in another module are not followed.
   `useItem.OnServerEvent:Connect(function(player, ...))` and
   `packet.OnServerInvoke = function(player, ...)`. These are the remote
   shapes remotelint already knew; a handler counts as Packet-typed when the
-  root of the remote path is a Packet object, the Packet module, a table of
-  Packet objects, or a local bound to `require(...)` of a path ending in a
-  name that contains `packet` (for example `Packets.UseItem.OnServerEvent`).
-  A folder of plain RemoteEvents required under such a name is also taken
-  as typed (possible missed RL001).
+  remote path, or its root, is a Packet object, the Packet module, a table
+  constructor whose fields are **all** Packet objects, or a local bound to
+  `require(...)` of a path ending in a name that contains `packet` (for
+  example `Packets.UseItem.OnServerEvent`). In a table that mixes Packet
+  objects with plain RemoteEvents only the Packet fields are typed. A
+  folder of plain RemoteEvents required under a `packet` name is still
+  taken as typed (possible missed RL001). Messages for Packet-typed
+  handlers say `Packet OnServerEvent` / `Packet OnServerInvoke`.
 * Typed. The original is distributed on the DevForum and the Creator Store;
   the source was read from a public copy with credited quality-of-life
   changes,
@@ -185,11 +202,23 @@ created in another module are not followed.
 
 ### Red 2.0 (archived)
 
-* `Event:Server():On(function(Player, ...))` on an event declared with
-  `Red.Event(name, Validate)`; the server runs `pcall(self.Validate, ...)`
-  before the listeners
+* `Event:Server():On(function(Player, ...))` and the documented form
+  `local MyEvent = require(Events.MyEvent):Server()` then
+  `MyEvent:On(function(Player, ...))`
+  ([docs/guide/events/server.md](https://github.com/red-blox/Red/blob/9ceac4c/docs/guide/events/server.md));
+  the server runs `pcall(self.Validate, ...)` before the listeners
   ([lib/Event/Server.luau](https://github.com/red-blox/Red/blob/9ceac4c/lib/Event/Server.luau)).
-  Treated as typed. `Red.Function(...):SetCallback` and Red 1.x
+  Treated as typed.
+* The object `:Server()` is called on must be an event declared with
+  `Red.Event(name, Validate)` in the same file (`Red` or a module required
+  as `...Red`), a required module, or a field of one (`Events.Buy`). Red
+  declares one event per shared module
+  ([docs/guide/events/declaring.md](https://github.com/red-blox/Red/blob/9ceac4c/docs/guide/events/declaring.md)),
+  and what that module returns is not read, so any required module with a
+  `:Server():On(fn)` shape is taken as a Red event (possible missed RL001
+  for a non-Red module with the same method names). Other receivers (an
+  unbound name, `Signal.new()`, an instance path) are not Red handlers.
+* `Red.Function(...):SetCallback`, `Red.SharedEvent` and Red 1.x
   (`Red.Server(...)`) are not modelled.
 
 ## Client evidence

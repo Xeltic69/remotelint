@@ -18,3 +18,15 @@ end)
 Packets.GetInventory.OnServerInvoke = function(player, page)
 	return page * 10
 end
+
+-- A plain RemoteEvent next to a Packet object in one table is not typed.
+local Remotes = {
+	Use = Packet("Use", Packet.NumberU8),
+	Sell = game:GetService("ReplicatedStorage").Remotes.Sell,
+}
+Remotes.Use.OnServerEvent:Connect(function(player, slot)
+	print(slot + 1)
+end)
+Remotes.Sell.OnServerEvent:Connect(function(player, amount)
+	player.leaderstats.Coins.Value += amount
+end)

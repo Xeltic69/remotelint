@@ -13,12 +13,14 @@ All notable changes to this project are documented here. The format follows
   the **second** parameter), generated Blink/Zap server modules
   (`Net.X.On(fn)`, `Net.X.SetCallback(fn)` and their camelCase/snake_case
   forms), Packet (Suphi) `OnServerEvent`/`OnServerInvoke`, Red 2.0
-  `Event:Server():On(fn)`, BridgeNet2 `ServerBridge`/`ReferenceBridge`
-  `:Connect`/`:Once`/`.OnServerInvoke`, Warp 1.0 `Warp.Server("X"):Connect` and
-  1.1 `Warp.Server().Connect("X", fn)`, RbxUtil Net `Net:Connect`/
+  `Event:Server():On(fn)` and `local E = require(event):Server(); E:On(fn)`
+  (the event must be a `Red.Event(...)` or a required module), BridgeNet2
+  `ServerBridge`/`ReferenceBridge` `:Connect`/`:Once`/`.OnServerInvoke`
+  (through a local or chained), Warp 1.0 `Warp.Server("X"):Connect` and
+  1.1 `Warp.Server().Connect("X", fn)` (chained or through a local), RbxUtil Net `Net:Connect`/
   `ConnectUnreliable`/`Handle` and RbxUtil Comm `BindFunction` and
   `CreateSignal(...):Connect`. Messages name the library
-  (`... of the BridgeNet2 handler for ...`).
+  (`... of the BridgeNet2 handler for ...`, `Packet OnServerEvent handler`).
 - Schema-typed libraries (ByteNet, Blink, Zap, Packet; Red through its
   Validate function): RL001 is not reported for their arguments; RL002 is
   not reported either because the schema is not read (float fields can
@@ -27,9 +29,14 @@ All notable changes to this project are documented here. The format follows
   `listen`, Blink/Zap `On`, `ReferenceBridge`) only count in files without
   client evidence (`LocalPlayer`, `FireServer`, `InvokeServer`,
   `OnClientEvent`, `OnClientInvoke`); generic shapes (`x.listen(fn)` without
-  a `ByteNet` name, `.On(fn)` on a module whose require path does not
-  contain `server`) need a player-like parameter name. BridgeNet2
-  `bridge:RateLimit(n)` counts as a rate limit for RL005.
+  a `ByteNet` name, `.On(fn)` on a module whose require path has no
+  segment naming a server module such as `Server` or `ServerNet`; living
+  under ServerScriptService or `Observers` does not count) need a
+  player-like parameter name. BridgeNet2 `bridge:RateLimit(n)` counts as a
+  rate limit for RL005 on `:Connect`/`:Once` handlers (not
+  `OnServerInvoke`, which BridgeNet2 does not limit), unless a later
+  `bridge:DisableRateLimit()` turns it off. A table counts as Packet only
+  when all its fields are Packet objects.
 - Golden vectors `tests/vectors/lib_*.luau` per library, with negative
   cases (look-alike objects, client code).
 - Roblox place and model files are scanned directly, for Studio-only

@@ -1,0 +1,83 @@
+{
+  "findings": [
+    {
+      "column": 1,
+      "level": "note",
+      "line": 11,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
+      "level": "error",
+      "line": 12,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 36,
+      "level": "warning",
+      "line": 12,
+      "param": "amount",
+      "rule": "RL001"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 19,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
+      "level": "error",
+      "line": 20,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 36,
+      "level": "warning",
+      "line": 20,
+      "param": "amount",
+      "rule": "RL001"
+    },
+    {
+      "column": 2,
+      "level": "error",
+      "line": 27,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 36,
+      "level": "warning",
+      "line": 27,
+      "param": "amount",
+      "rule": "RL001"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 31,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
+      "level": "error",
+      "line": 32,
+      "param": "content",
+      "rule": "RL004"
+    },
+    {
+      "column": 36,
+      "level": "warning",
+      "line": 32,
+      "param": "content",
+      "rule": "RL001"
+    }
+  ],
+  "handlers": 4,
+  "unresolved_handlers": 0
+}

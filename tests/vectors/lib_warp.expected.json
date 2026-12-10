@@ -34,8 +34,50 @@
       "line": 17,
       "param": "message",
       "rule": "RL001"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 21,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
+      "level": "error",
+      "line": 22,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 36,
+      "level": "warning",
+      "line": 22,
+      "param": "amount",
+      "rule": "RL001"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 25,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
+      "level": "error",
+      "line": 26,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 36,
+      "level": "warning",
+      "line": 26,
+      "param": "amount",
+      "rule": "RL001"
     }
   ],
-  "handlers": 3,
+  "handlers": 5,
   "unresolved_handlers": 0
 }

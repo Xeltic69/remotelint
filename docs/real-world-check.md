@@ -272,3 +272,14 @@ GitHub code search for each library's server call, shallow-cloned on
   forwards a client-chosen amount to `Module.AddDraken` (currency), which
   remotelint does not follow (validation and sinks in called functions are
   invisible by design).
+
+**After the library review fixes** (BridgeNet2 `OnServerInvoke` no longer
+counts as rate-limited, `DisableRateLimit`, chained BridgeNet2/Warp
+constructors, Blink/Zap server-module test by path segment, Red receiver
+binding, Packet tables, 2026-12-11): the 17 local corpora and the four
+repositories above (same commits, re-cloned) were scanned with the previous
+build and the new one (default options, JSON compared): identical findings
+and handler counts (Voxl 15, Football-Remake 2, under-siege-rpg 25,
+drakons-legacy 12 handlers; 2 findings in total). None of them uses
+`:RateLimit`, a chained BridgeNet2/Warp constructor, Red, or a mixed Packet
+table, and Voxl's server module path (`ServerNet`) still counts.

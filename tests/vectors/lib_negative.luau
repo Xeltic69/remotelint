@@ -24,3 +24,10 @@ local Server = require(script.Parent.HttpServer)
 Server.Connect("/buy", function(player, amount)
 	player.leaderstats.Coins.Value += amount
 end)
+
+-- `:Server():On(fn)` on an object that is neither a Red event nor a
+-- required module: not a Red handler.
+local Thing = Signal.new()
+Thing:Server():On(function(player, amount)
+	player.leaderstats.Coins.Value += amount
+end)
