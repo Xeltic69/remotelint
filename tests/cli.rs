@@ -98,3 +98,57 @@ fn summary_counts_files_with_findings() {
         "unexpected summary: {s}"
     );
 }
+
+fn json_of(args: &[&str]) -> serde_json::Value {
+    let out = bin().args(args).output().unwrap();
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn rojo_project_classifies_folders() {
+    let root = fixture("tests/data/rojo-place");
+    // With default.project.json: src/player (StarterPlayerScripts) is skipped,
+    // src/client (mounted in ServerScriptService) is scanned.
+    let v = json_of(&["-f", "json", &root]);
+    assert_eq!(v["stats"]["files_scanned"], 2);
+    assert_eq!(v["stats"]["files_skipped_client"], 1);
+    assert_eq!(v["rojo_projects"].as_array().unwrap().len(), 1);
+    let paths: Vec<&str> = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&"src/client/Remotes.lua"), "{paths:?}");
+
+    // Scanning a sub-folder still finds the project in a parent directory.
+    let v = json_of(&["-f", "json", &format!("{root}/src")]);
+    assert_eq!(v["stats"]["files_scanned"], 2);
+
+    // Name heuristics only: src/client is skipped, src/player is scanned.
+    let v = json_of(&["-f", "json", "--no-project", &root]);
+    assert_eq!(v["stats"]["files_scanned"], 2);
+    assert_eq!(v["stats"]["files_skipped_client"], 1);
+    assert!(v["findings"].as_array().unwrap().is_empty());
+    assert!(v["rojo_projects"].as_array().unwrap().is_empty());
+
+    // Explicit project file.
+    let v = json_of(&[
+        "-f",
+        "json",
+        "--project",
+        &format!("{root}/default.project.json"),
+        &format!("{root}/src"),
+    ]);
+    assert_eq!(v["stats"]["files_skipped_client"], 1);
+    assert_eq!(v["findings"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn missing_project_file_is_a_usage_error() {
+    let out = bin()
+        .args(["--project", "does-not-exist.project.json", "."])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}

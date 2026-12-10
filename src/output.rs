@@ -36,6 +36,13 @@ pub fn to_text(report: &Report) -> String {
         report.files_skipped_client,
         report.parse_failures.len()
     ));
+    if !report.rojo_projects.is_empty() {
+        s.push_str(&format!(
+            "client/server folders from Rojo project: {}
+",
+            report.rojo_projects.join(", ")
+        ));
+    }
     s
 }
 
@@ -51,6 +58,8 @@ pub fn to_json(report: &Report) -> Value {
             "handlers": report.handlers,
             "unresolved_handlers": report.unresolved_handlers,
         },
+        "rojo_projects": report.rojo_projects,
+        "warnings": report.warnings,
         "parse_failures": report.parse_failures,
     })
 }

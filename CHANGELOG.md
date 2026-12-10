@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-10
+
+### Added
+- Rojo project support: `default.project.json` in the scanned folder or its
+  parents (up to the repository root), or `--project <file>` /
+  `rojo_project = "..."`, decides which folders are client code. `$path`s mounted
+  under `StarterPlayer`, `StarterGui`, `StarterPack` or `ReplicatedFirst` are
+  skipped; `ServerScriptService` and `ServerStorage` mounts are always scanned
+  even when a folder is named `client`. `*.server.lua(u)` files are never
+  skipped (a Legacy Script runs in server containers such as Workspace, where
+  characters and equipped Tools live).
+  `--no-project` / `ignore_rojo_project = true` restore the name heuristics.
+  JSON output gains `rojo_projects` and `warnings`; the text summary names the
+  project file. `$path` objects (`{ "optional": "..." }`) are supported.
+- Knit services: `function Service.Client:Method(player, ...)`,
+  `function Service.Client.Method(self, player, ...)`,
+  `Service.Client.Method = function(self, player, ...)` and RemoteSignal
+  listeners `self.Client.Signal:Connect(fn)` are analysed as server handlers.
+- `local n = tonumber(arg)` (also `tonumber(arg) or default`) aliases are
+  tracked: `n` gets RL002 (NaN/infinity) and RL004 checks.
+- `local a, b = select(2, ...)` binds varargs by position.
+- Golden vectors `handlers_knit` and `handlers_aliases`; Rojo fixture
+  `tests/data/rojo-place` with CLI tests.
+
+### Changed
+- `Report` (library) has new fields `rojo_projects` and `warnings`;
+  `scan::collect_files` takes an optional `RojoProject`.
+
 ## [0.2.1] - 2026-12-10
 
 ### Fixed

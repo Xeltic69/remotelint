@@ -26,6 +26,12 @@ pub struct Config {
     pub client_dirs: Vec<String>,
     /// Scan client-only folders and `*.client.lua(u)` files too.
     pub include_client: bool,
+    /// Rojo project file used to classify client/server folders. Default:
+    /// `default.project.json` in the scanned root or its ancestors (up to the
+    /// repository root).
+    pub rojo_project: Option<String>,
+    /// Do not read any Rojo project file; use folder-name heuristics only.
+    pub ignore_rojo_project: bool,
     /// Per-rule level override: `"off"`, `"note"`, `"warning"` or `"error"`.
     /// Keys are rule IDs or names.
     pub rules: BTreeMap<String, String>,

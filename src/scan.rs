@@ -2,6 +2,7 @@
 
 use crate::analyze::{FileReport, Finding, ParseFailure, lint_source};
 use crate::config::Config;
+use crate::rojo::{Context, RojoProject, find_project};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -40,6 +41,10 @@ pub struct Report {
     pub handlers: usize,
     pub unresolved_handlers: usize,
     pub parse_failures: Vec<ParseFailure>,
+    /// Rojo project files used for client/server classification.
+    pub rojo_projects: Vec<String>,
+    /// Problems with a Rojo project file (the scan falls back to heuristics).
+    pub warnings: Vec<String>,
 }
 
 fn is_luau(path: &Path) -> bool {
@@ -71,6 +76,57 @@ pub fn is_client_path(rel: &Path, extra_dirs: &[String]) -> bool {
     })
 }
 
+fn file_name_lower(rel: &Path) -> String {
+    rel.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// Client/server decision for one file. A Rojo project mapping wins over the
+/// folder-name heuristics; `*.client.lua(u)` is always client and
+/// `*.server.lua(u)` is never skipped (a Script can run where it is mounted
+/// when its RunContext is Server).
+fn is_client_file(rel: &Path, ctx: Option<Context>, extra_dirs: &[String]) -> bool {
+    let name = file_name_lower(rel);
+    let server_name = name.ends_with(".server.lua") || name.ends_with(".server.luau");
+    match ctx {
+        Some(Context::Client) => !server_name,
+        Some(Context::Server) => name.ends_with(".client.lua") || name.ends_with(".client.luau"),
+        _ => is_client_path(rel, extra_dirs),
+    }
+}
+
+/// Project file path for reports: relative to the current directory when
+/// possible, `/`-separated, without the Windows verbatim prefix.
+fn display_project(file: &Path) -> String {
+    let rel = std::env::current_dir()
+        .ok()
+        .and_then(|d| std::fs::canonicalize(d).ok())
+        .and_then(|d| {
+            std::fs::canonicalize(file)
+                .ok()?
+                .strip_prefix(&d)
+                .ok()
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| file.to_path_buf());
+    let s = rel.to_string_lossy().replace('\\', "/");
+    s.strip_prefix("//?/").map(str::to_string).unwrap_or(s)
+}
+
+/// The Rojo project to use for `root`, honouring the config.
+pub fn project_for(root: &Path, cfg: &Config) -> Result<Option<RojoProject>, String> {
+    if cfg.ignore_rojo_project {
+        return Ok(None);
+    }
+    let file = match &cfg.rojo_project {
+        Some(f) => Some(PathBuf::from(f)),
+        None => find_project(root),
+    };
+    file.map(|f| RojoProject::load(&f)).transpose()
+}
+
 fn is_vendor_dir(name: &str) -> bool {
     VENDOR_DIRS.contains(&name.to_ascii_lowercase().as_str())
 }
@@ -100,10 +156,16 @@ fn display_path(root: &Path, path: &Path) -> String {
 
 /// Collect the Luau files to lint under `root` (a file or a directory).
 /// Returns `(files, skipped_client_count)`.
-pub fn collect_files(root: &Path, cfg: &Config) -> (Vec<PathBuf>, usize) {
+/// A Rojo project maps folders to client or server services (see [`crate::rojo`]).
+pub fn collect_files(
+    root: &Path,
+    cfg: &Config,
+    project: Option<&RojoProject>,
+) -> (Vec<PathBuf>, usize) {
     if root.is_file() {
         return (vec![root.to_path_buf()], 0);
     }
+    let canon_root = project.and_then(|_| std::fs::canonicalize(root).ok());
     let excludes = build_excludes(cfg);
     let mut files = Vec::new();
     let mut skipped = 0;
@@ -123,7 +185,11 @@ pub fn collect_files(root: &Path, cfg: &Config) -> (Vec<PathBuf>, usize) {
         if excludes.is_match(rel) {
             continue;
         }
-        if !cfg.include_client && is_client_path(rel, &cfg.client_dirs) {
+        let ctx = match (project, &canon_root) {
+            (Some(p), Some(c)) => p.context_of(&c.join(rel)),
+            _ => None,
+        };
+        if !cfg.include_client && is_client_file(rel, ctx, &cfg.client_dirs) {
             skipped += 1;
             continue;
         }
@@ -141,7 +207,20 @@ pub fn lint_paths(roots: &[PathBuf], cfg: &Config) -> Report {
         } else {
             root.clone()
         };
-        let (files, skipped) = collect_files(root, cfg);
+        let project = match project_for(root, cfg) {
+            Ok(p) => p,
+            Err(e) => {
+                report.warnings.push(e);
+                None
+            }
+        };
+        if let Some(p) = &project {
+            let shown = display_project(&p.file);
+            if !report.rojo_projects.contains(&shown) {
+                report.rojo_projects.push(shown);
+            }
+        }
+        let (files, skipped) = collect_files(root, cfg, project.as_ref());
         report.files_skipped_client += skipped;
         for file in files {
             let shown = display_path(&base, &file);
@@ -201,5 +280,27 @@ mod tests {
             Path::new("src/ui/x.lua"),
             &["UI".to_string()]
         ));
+    }
+
+    #[test]
+    fn rojo_context_overrides_heuristics() {
+        let none: Vec<String> = vec![];
+        let gui = Path::new("src/gui/Menu.lua");
+        assert!(!is_client_file(gui, None, &none));
+        assert!(is_client_file(gui, Some(Context::Client), &none));
+        assert!(!is_client_file(
+            Path::new("src/gui/Hud.server.lua"),
+            Some(Context::Client),
+            &none
+        ));
+        let srv = Path::new("src/client/Remotes.lua");
+        assert!(is_client_file(srv, None, &none));
+        assert!(!is_client_file(srv, Some(Context::Server), &none));
+        assert!(is_client_file(
+            Path::new("src/server/x.client.lua"),
+            Some(Context::Server),
+            &none
+        ));
+        assert!(is_client_file(srv, Some(Context::Shared), &none));
     }
 }

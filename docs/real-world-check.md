@@ -104,3 +104,42 @@ Wrapped-handler and varargs support. Ten repositories give identical findings;
 | wave STAS3N:53 RL001 | TP | `thing` indexed without a type check |
 
 Rescanned again with v0.2.1 (2026-12-10): findings on all 11 repositories are unchanged from v0.2.0.
+
+## Rescan with v0.3.0 (2026-12-10)
+
+New: Rojo project classification, Knit service handlers, `tonumber` aliases and
+`select(n, ...)` varargs.
+
+**The 11 original repositories.** Findings are unchanged (35 reviewed findings, plus the
+three from v0.2.0). Four repositories have a `default.project.json` that is now used:
+
+* `u-train/banana-arc`: the project mounts `src` as a Tool in `StarterPack`.
+  39 Roact library modules under `src/Libraries` are now classified as client
+  code and skipped (scanned files 40 to 1); `src/server/init.server.lua` is
+  still scanned because `*.server.lua` files are never skipped. Same findings.
+* `beters02/Evostrike`: two `*.server.lua` Scripts under `src/client/character`
+  (mounted in `StarterCharacterScripts`; server Scripts that end up in the
+  character model in Workspace can run on the server) are now scanned; one has an `OnServerEvent`
+  handler that only forwards its arguments (no finding, by design).
+* `FajarFnyaFerrary/district`, `tommyscholly/wave`: no change.
+
+**Knit repositories (new, not used for tuning).** Six public repositories that use
+[Knit](https://sleitnick.github.io/Knit/docs/services), shallow-cloned on
+2026-12-10:
+
+| Repository | Commit | Knit handlers v0.2.1 | v0.3.0 | Findings v0.3.0 |
+|---|---|---|---|---|
+| Sealflux/Roblox-Systems-Portfolio | 0094f8f | 0 | 12 | 1 |
+| tue8/InventoryMakerKnit | 7bd663a | 0 | 7 | 0 |
+| AlexeyPentegov/roblox-demo-pickaxe-roll | c5978d8 | 0 | 2 | 0 |
+| ausidev/roblox-backend-datamanager | 6d88312 | 0 | 0 (only `:Fire`) | 0 |
+| mrhooklaw/Knit-Base | bab63a9 | 0 | 0 | 0 |
+| gostrafx/Roblox-starter | cd7cb75 | 0 | 0 | 0 |
+
+| Finding | Verdict | Note |
+|---|---|---|
+| Sealflux FillService:89 RL001 | TP | `newHeight` from `FillService.Client:UpdateWaterLevel` goes into `math.min`/`math.max` and the stored water level without a type or NaN check |
+
+21 Knit handlers that were invisible before are now analysed and give the one
+finding above. The other 20 handlers were not reviewed by hand for misses;
+recall was not measured.

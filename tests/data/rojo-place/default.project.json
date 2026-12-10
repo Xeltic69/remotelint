@@ -1,0 +1,11 @@
+{
+  "name": "rojo-place",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": { "Shared": { "$path": "src/shared" } },
+    "ServerScriptService": { "Handlers": { "$path": "src/client" } },
+    "StarterPlayer": {
+      "StarterPlayerScripts": { "Player": { "$path": "src/player" } }
+    }
+  }
+}

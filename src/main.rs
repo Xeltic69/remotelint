@@ -53,6 +53,15 @@ struct Cli {
     #[arg(long)]
     include_client: bool,
 
+    /// Rojo project file used to classify client/server folders
+    /// (default: default.project.json in the scanned folder or its parents).
+    #[arg(long, value_name = "FILE")]
+    project: Option<PathBuf>,
+
+    /// Ignore Rojo project files; classify folders by name only.
+    #[arg(long, conflicts_with = "project")]
+    no_project: bool,
+
     /// Lowest level that makes the exit code 1.
     #[arg(long, value_enum, default_value_t = FailOn::Note)]
     fail_on: FailOn,
@@ -86,6 +95,16 @@ fn run(cli: Cli) -> Result<bool, String> {
     if cli.include_client {
         cfg.include_client = true;
     }
+    if let Some(p) = &cli.project {
+        if !p.is_file() {
+            return Err(format!("Rojo project not found: {}", p.display()));
+        }
+        cfg.rojo_project = Some(p.to_string_lossy().into_owned());
+        cfg.ignore_rojo_project = false;
+    }
+    if cli.no_project {
+        cfg.ignore_rojo_project = true;
+    }
     for p in &cli.paths {
         if !p.exists() {
             return Err(format!("path not found: {}", p.display()));
@@ -101,6 +120,9 @@ fn run(cli: Cli) -> Result<bool, String> {
         Some(path) => std::fs::write(path, text)
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
         None => print!("{text}"),
+    }
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
     }
     for p in &report.parse_failures {
         if !matches!(cli.format, Format::Text) || cli.output.is_some() {

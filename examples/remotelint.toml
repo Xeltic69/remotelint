@@ -17,6 +17,14 @@ client_dirs = ["UI"]
 # Scan client folders too (default false).
 include_client = false
 
+# Rojo project used to classify folders as client or server. By default
+# default.project.json is looked up in the scanned folder and its parents (up to
+# the repository root). Paths mounted under StarterPlayer, StarterGui,
+# StarterPack or ReplicatedFirst are skipped; ServerScriptService and
+# ServerStorage are always scanned.
+# rojo_project = "place.project.json"
+# ignore_rojo_project = false
+
 # Per-rule level: off / note / warning / error (IDs or names).
 [rules]
 RL005 = "off"

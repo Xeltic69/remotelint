@@ -11,7 +11,7 @@ DataStore, purchase and position sinks, costly handlers without a rate limit,
 and server-side `InvokeClient`. It is a Rust library and CLI with text, JSON
 and SARIF 2.1.0 output, so findings show up in GitHub code scanning.
 
-Status: **alpha** (v0.2.1). Heuristic, syntactic analysis; see
+Status: **alpha** (v0.3.0). Heuristic, syntactic analysis; see
 [Limitations](#limitations) and the [real-world check](#tested-against).
 
 ## Why this exists / what exists already
@@ -37,7 +37,7 @@ remotelint fills the gap with a small CI-friendly static check. It complements
 From GitHub (not published to crates.io):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.2.1
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.3.0
 ```
 
 As a library:
@@ -64,6 +64,7 @@ src/server/Shop.server.luau:8:1: note[RL005/missing-rate-limit] OnServerEvent ha
 src/server/Shop.server.luau:13:42: warning[RL002/number-not-finite] number argument `amount` is used without a NaN/infinity check (`amount ~= amount` or math.isfinite); NaN passes every range check
 src/server/Shop.server.luau:42:2: warning[RL003/instance-without-ownership] client-supplied Instance `tool` is modified (assignment to `tool.Parent`) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison)
 3 finding(s) in 1 file(s) (2 scanned); 3 handler(s) analysed, 0 unresolved; 1 client file(s) skipped; 0 parse error(s)
+client/server folders from Rojo project: default.project.json
 ```
 
 Exit codes: `0` no findings at or above `--fail-on` (default `note`, i.e. any
@@ -90,6 +91,12 @@ IDs are stable and never reused. Rule names are accepted wherever IDs are.
 * `X.OnServerInvoke = function(player, ...) end`
 * handlers passed by name: `local function onBuy(...)`, `local onBuy = function`,
   `function Handlers.buy(...)`, then `:Connect(onBuy)` / `= Handlers.buy`
+* [Knit](https://sleitnick.github.io/Knit/docs/services) services: client
+  methods `function ShopService.Client:Buy(player, ...)` (Knit binds them to a
+  RemoteFunction), the `.`-form with an explicit `self`
+  (`function ShopService.Client.Buy(self, player, ...)`,
+  `ShopService.Client.Buy = function(self, player, ...)`), and RemoteSignal
+  listeners `self.Client.Bought:Connect(function(player, ...) end)`
 
 The first parameter is the sending Player; all later named parameters are
 client-controlled.
@@ -104,9 +111,14 @@ client-controlled.
   `guard(onBuy, cooldown)` are not schemas. A wrapper call with
   no function literal or name inside stays "unresolved".
 * Arguments received through varargs are tracked when they are named in the
-  handler body: `function(player, ...) local item, amount = ... end`. With
+  handler body: `function(player, ...) local item, amount = ... end`, also
+  `local item, amount = select(2, ...)`. With
   `function(...)` only, the first vararg is the sending Player. Closures
   nested in the handler have their own `...` and are not attributed to it.
+* `local n = tonumber(amount)` (or `tonumber(amount) or 0`) makes `n` a
+  client-derived number: tonumber checks the type but `tonumber("nan")` is
+  NaN, so `n` needs its own NaN check (RL002) and bounds before sinks (RL004).
+  A NaN or bounds check on `amount` carries over to `n`.
 
 ## Suppression and configuration
 
@@ -133,7 +145,31 @@ include_client = false
 RL005 = "off"                                  # off / note / warning / error
 ```
 
-Skipped by default: folders named `client`, `clients`, `StarterPlayer`,
+### Client and server folders
+
+With a Rojo project file, the folder mapping comes from the project
+([Rojo project format](https://rojo.space/docs/v7/project-format/)):
+`default.project.json` in the scanned folder or one of its parents (up to the
+repository root), or the file given with `--project <file>` /
+`rojo_project = "..."`. Each `$path` (string or `{ "optional": "..." }`) is
+classified by the service it is mounted under:
+
+| Mounted under | Treatment |
+|---|---|
+| `StarterPlayer` (`StarterPlayerScripts`, `StarterCharacterScripts`), `StarterGui`, `StarterPack`, `ReplicatedFirst` | client: skipped, except `*.server.lua(u)` |
+| `ServerScriptService`, `ServerStorage` | server: scanned even inside a folder named `client`, except `*.client.lua(u)` |
+| anything else (`ReplicatedStorage`, `Workspace`, ...) or not mounted | folder-name heuristics below |
+
+`*.server.lua(u)` files are never skipped: a Script with the Legacy run
+context runs in server containers such as Workspace, where characters and
+equipped Tools live, and a Script with RunContext Server can run in more places
+([script locations](https://create.roblox.com/docs/scripting/locations)), so
+remotelint errs on the side of scanning them. Only place
+projects (root `$className` `DataModel`) are classified; nested
+`*.project.json` `$path`s are not followed. `--no-project` (or
+`ignore_rojo_project = true`) uses the name heuristics only.
+
+Without a project file, or for unmapped paths, skipped by default: folders named `client`, `clients`, `StarterPlayer`,
 `StarterPlayerScripts`, `StarterCharacterScripts`, `StarterGui`,
 `StarterPack`, `ReplicatedFirst` (case-insensitive), files ending in
 `.client.lua(u)`, and vendor folders (`Packages`, `DevPackages`,
@@ -201,26 +237,39 @@ without a type check), all correct (Luau type annotations are not runtime checks
 The repositories contain no wrapped handlers, so that feature is covered by
 golden vectors only.
 
+v0.3.0 rescan: findings on the 11 repositories are unchanged; their Rojo
+projects now move 39 client library files of `banana-arc` out of the scan and
+add two server Scripts in `StarterCharacterScripts` (Evostrike). On six extra
+public Knit repositories, 21 previously invisible Knit handlers are analysed
+and give one finding (true positive: unchecked `newHeight` in a Knit client
+method).
+
 Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
 [`tests/vectors/`](tests/vectors) (plain data files, reusable by ports).
 
 ## Limitations
 
 * Syntactic and flow-insensitive within a handler: a check anywhere in the
-  handler counts, regardless of order or branch. Aliases are not tracked
-  (`local n = tonumber(a)` then `n` used: `n` is not analysed).
+  handler counts, regardless of order or branch. Only `tonumber` aliases are
+  tracked (`local n = tonumber(a)`); plain copies (`local n = a`) and fields
+  (`local id = data.id`) are not analysed.
 * Validation done in another function is invisible; arguments that are only
   forwarded are therefore not reported (fewer false positives, more misses).
-* Varargs are only tracked through `local a, b = ...`; `select(...)`,
-  `{...}` and `table.unpack` are not. Wrappers are not modelled: any wrapper
+* Varargs are only tracked through `local a, b = ...` and
+  `local a, b = select(n, ...)` (literal `n`); `{...}` and `table.unpack` are not. Wrappers are not modelled: any wrapper
   is assumed to rate-limit, and a schema-like argument (table, call or
   schema-named value) is assumed to validate everything; a call next to a name
-  counts, so `wrap(guard(fn, 1), cooldown)` is read as having a schema. Remote libraries with their own declaration syntax (Knit, Net,
-  BridgeNet2, Red, Blink, ...) are not understood yet.
+  counts, so `wrap(guard(fn, 1), cooldown)` is read as having a schema.
+* Knit: client methods and `Client.<Signal>:Connect` listeners are analysed;
+  Knit middleware (`Middleware = { Inbound = ... }`) is not modelled, so
+  validation done there is invisible. Other remote libraries with their own
+  declaration syntax (Net, BridgeNet2, Red, Blink, ...) are not understood yet.
 * Validator detection uses names (`isValid*`, `check*`, `t.*`, config list);
   a function named `checkSomething` that does not validate silences findings.
 * `t` library calls are trusted as complete validation (including NaN).
-* Client/server split is path-based, not read from `default.project.json`.
+* The client/server split comes from the Rojo project where one exists, else
+  from folder names. Script `RunContext` set in `.meta.json` files or Studio is
+  not read.
 * Files that full_moon cannot parse are reported and skipped.
 
 ## Assumptions

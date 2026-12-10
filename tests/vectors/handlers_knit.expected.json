@@ -1,0 +1,55 @@
+{
+  "findings": [
+    {
+      "column": 1,
+      "level": "note",
+      "line": 16,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
+      "level": "error",
+      "line": 20,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 36,
+      "level": "warning",
+      "line": 20,
+      "param": "amount",
+      "rule": "RL002"
+    },
+    {
+      "column": 2,
+      "level": "warning",
+      "line": 33,
+      "param": "target",
+      "rule": "RL001"
+    },
+    {
+      "column": 2,
+      "level": "note",
+      "line": 43,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 3,
+      "level": "error",
+      "line": 50,
+      "param": "damage",
+      "rule": "RL004"
+    },
+    {
+      "column": 2,
+      "level": "warning",
+      "line": 60,
+      "param": "recipient",
+      "rule": "RL001"
+    }
+  ],
+  "handlers": 5,
+  "unresolved_handlers": 0
+}

@@ -16,6 +16,7 @@
 pub mod analyze;
 pub mod config;
 pub mod output;
+pub mod rojo;
 pub mod rules;
 pub mod scan;
 pub mod suppress;

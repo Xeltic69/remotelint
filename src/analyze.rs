@@ -257,6 +257,10 @@ fn arg_exprs(args: &FunctionArgs) -> Vec<&Expression> {
 enum HandlerKind {
     Event,
     Invoke,
+    /// Knit service client method: `function Service.Client:Method(player, ...)`.
+    KnitMethod,
+    /// Knit RemoteSignal listened to on the server: `self.Client.Signal:Connect(fn)`.
+    KnitSignal,
 }
 
 impl HandlerKind {
@@ -264,6 +268,8 @@ impl HandlerKind {
         match self {
             HandlerKind::Event => "OnServerEvent",
             HandlerKind::Invoke => "OnServerInvoke",
+            HandlerKind::KnitMethod => "Knit client method",
+            HandlerKind::KnitSignal => "Knit client signal",
         }
     }
 }
@@ -302,6 +308,20 @@ struct HandlerSite {
     kind: HandlerKind,
     pos: Pos,
     target: HandlerTarget,
+    /// Leading parameters before the sending Player (`self` of a Knit client
+    /// method written with `.`).
+    skip_params: usize,
+}
+
+/// `Service.Client` prefix of a Knit client member path (`a.Client.b` → true).
+fn knit_client_member(path: &str) -> Option<(&str, &str)> {
+    let (head, member) = path.rsplit_once(['.', ':'])?;
+    let ok = head.ends_with(".Client")
+        && !member.is_empty()
+        && member
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    ok.then_some((head, member))
 }
 
 #[derive(Default)]
@@ -414,6 +434,22 @@ impl Visitor for Discovery {
                             kind: HandlerKind::Event,
                             pos: pos_of(fc),
                             target,
+                            skip_params: 0,
+                        });
+                    } else if matches!(m.as_str(), "Connect" | "Once")
+                        && !path.contains(':')
+                        && knit_client_member(&path).is_some()
+                    {
+                        let target = arg_exprs(mc.args())
+                            .first()
+                            .map(|e| Discovery::target_from_expr(e))
+                            .unwrap_or(HandlerTarget::Unresolvable);
+                        self.handlers.push(HandlerSite {
+                            remote: path.clone(),
+                            kind: HandlerKind::KnitSignal,
+                            pos: pos_of(fc),
+                            target,
+                            skip_params: 0,
                         });
                     }
                     if m == "InvokeClient" {
@@ -440,8 +476,19 @@ impl Visitor for Discovery {
                     kind: HandlerKind::Invoke,
                     pos: pos_of(var),
                     target: Discovery::target_from_expr(rhs),
+                    skip_params: 0,
                 });
             } else if let Expression::Function(f) = strip(rhs) {
+                if knit_client_member(&target).is_some() {
+                    // `Service.Client.Method = function(self, player, ...)`.
+                    self.handlers.push(HandlerSite {
+                        remote: target.clone(),
+                        kind: HandlerKind::KnitMethod,
+                        pos: pos_of(var),
+                        target: HandlerTarget::Body(Box::new(f.body().clone())),
+                        skip_params: 1,
+                    });
+                }
                 self.add_function(target, pos_of(var).0, f.body());
             }
         }
@@ -456,7 +503,19 @@ impl Visitor for Discovery {
     fn visit_function_declaration(&mut self, fd: &FunctionDeclaration) {
         // Method declarations (`function M:f`) have an implicit `self` and are
         // keyed with `:` so they never match a `.`-style reference.
-        self.add_function(compact(fd.name()), pos_of(fd).0, fd.body());
+        let name = compact(fd.name());
+        if knit_client_member(&name).is_some() {
+            // `function S.Client:M(player, ...)` has an implicit `self`;
+            // `function S.Client.M(self, player, ...)` names it.
+            self.handlers.push(HandlerSite {
+                remote: name.clone(),
+                kind: HandlerKind::KnitMethod,
+                pos: pos_of(fd),
+                target: HandlerTarget::Body(Box::new(fd.body().clone())),
+                skip_params: usize::from(fd.name().method_name().is_none()),
+            });
+        }
+        self.add_function(name, pos_of(fd).0, fd.body());
     }
 
     fn visit_local_assignment(&mut self, la: &LocalAssignment) {
@@ -1328,12 +1387,59 @@ fn resolve_target<'d>(
     }
 }
 
-/// Names bound from the vararg expression: `local a, b = ...`, each with its
-/// index into `...`. Nested function bodies have their own `...` and are skipped.
+/// Names bound from the vararg expression: `local a, b = ...` or
+/// `local a, b = select(2, ...)`, each with its index into `...`, and
+/// `local n = tonumber(x)` aliases. Nested function bodies have their own `...`
+/// and are skipped.
 #[derive(Default)]
 struct VarargLocals {
     found: Vec<(String, usize)>,
+    /// `(alias, source)` for `local alias = tonumber(source)` (optionally
+    /// followed by `or default`).
+    tonumber_aliases: Vec<(String, String)>,
     depth: usize,
+}
+
+/// Arguments of a single plain call `name(args)`.
+fn plain_call_args<'a>(e: &'a Expression, name: &str) -> Option<Vec<&'a Expression>> {
+    let Expression::FunctionCall(fc) = strip(e) else {
+        return None;
+    };
+    let calls = call_chain(fc);
+    let [only] = calls.as_slice() else {
+        return None;
+    };
+    (only.callee == name && only.method.is_none()).then(|| arg_exprs(only.args))
+}
+
+fn is_varargs(e: &Expression) -> bool {
+    matches!(strip(e), Expression::Symbol(t) if t.token().to_string() == "...")
+}
+
+/// Start index into `...` of `select(N, ...)` with a positive integer literal N.
+fn select_varargs(e: &Expression) -> Option<usize> {
+    let args = plain_call_args(e, "select")?;
+    let [n, rest] = args.as_slice() else {
+        return None;
+    };
+    if !is_varargs(rest) {
+        return None;
+    }
+    let Expression::Number(t) = strip(n) else {
+        return None;
+    };
+    t.token().to_string().parse::<usize>().ok()?.checked_sub(1)
+}
+
+/// `source` of `tonumber(source)`, `tonumber(source, base)` or
+/// `tonumber(source) or default`.
+fn tonumber_source(e: &Expression) -> Option<String> {
+    let e = match strip(e) {
+        Expression::BinaryOperator { lhs, binop, .. } if compact(binop) == "or" => lhs.as_ref(),
+        other => other,
+    };
+    let args = plain_call_args(e, "tonumber")?;
+    as_name(args.first()?).map(str::to_string)
 }
 
 impl Visitor for VarargLocals {
@@ -1352,14 +1458,22 @@ impl Visitor for VarargLocals {
         let names: Vec<Option<&str>> = la.names().iter().map(ident).collect();
         let n_exprs = la.expressions().len();
         for (i, e) in la.expressions().iter().enumerate() {
-            if !matches!(strip(e), Expression::Symbol(t) if t.token().to_string() == "...") {
+            if let (Some(Some(alias)), Some(src)) = (names.get(i), tonumber_source(e)) {
+                self.tonumber_aliases.push((alias.to_string(), src));
                 continue;
             }
-            // A trailing `...` expands to all remaining names.
+            let start = if is_varargs(e) {
+                0
+            } else if let Some(n) = select_varargs(e) {
+                n
+            } else {
+                continue;
+            };
+            // A trailing `...` / `select(n, ...)` expands to all remaining names.
             let last = if i + 1 == n_exprs { names.len() } else { i + 1 };
             for (k, name) in names.iter().enumerate().take(last).skip(i) {
                 if let Some(n) = name {
-                    self.found.push((n.to_string(), k - i));
+                    self.found.push((n.to_string(), start + k - i));
                 }
             }
         }
@@ -1375,14 +1489,18 @@ fn analyze_handler(
     out: &mut Vec<Finding>,
 ) {
     // First parameter is the sending Player (injected by the engine).
-    let sender = body.parameters().iter().next().and_then(|p| match p {
-        Parameter::Name(t) => ident(t).map(str::to_string),
-        _ => None,
-    });
+    let sender = body
+        .parameters()
+        .iter()
+        .nth(site.skip_params)
+        .and_then(|p| match p {
+            Parameter::Name(t) => ident(t).map(str::to_string),
+            _ => None,
+        });
     let params: Vec<String> = body
         .parameters()
         .iter()
-        .skip(1)
+        .skip(site.skip_params + 1)
         .filter_map(|p| match p {
             Parameter::Name(t) => ident(t).map(str::to_string),
             _ => None,
@@ -1404,8 +1522,41 @@ fn analyze_handler(
         }
     }
 
+    // `local n = tonumber(amount)`: `n` is a client-derived number. tonumber
+    // checks the type but not NaN/infinity (`tonumber("nan")` is NaN).
+    let mut aliases: Vec<(String, String)> = Vec::new();
+    for (alias, src) in varargs.tonumber_aliases {
+        if params.contains(&src)
+            && !alias.starts_with('_')
+            && !params.contains(&alias)
+            && sender.as_deref() != Some(alias.as_str())
+        {
+            params.push(alias.clone());
+            aliases.push((alias, src));
+        }
+    }
+
     let mut ha = HandlerAnalysis::new(cfg, sender, params);
+    for (alias, _) in &aliases {
+        let f = ha.f(alias);
+        f.typed = true;
+        f.number_typed = true;
+    }
     body.visit(&mut ha);
+    // A finite or bounded source makes the alias finite or bounded too.
+    for (alias, src) in &aliases {
+        let (finite, bounded) = (ha.facts[src].finite, ha.facts[src].bounded);
+        let f = ha.f(alias);
+        f.finite |= finite;
+        f.bounded |= bounded;
+    }
+    let origin = |p: &str| -> String {
+        aliases
+            .iter()
+            .find(|(a, _)| a == p)
+            .map(|(_, src)| format!(" (`tonumber({src})`)"))
+            .unwrap_or_default()
+    };
     if wrap.wrapped {
         // A wrapper (rate limiter, schema validator) may guard the handler.
         ha.rate_evidence = true;
@@ -1451,8 +1602,9 @@ fn analyze_handler(
         let mut fd = make_finding(
             "RL004",
             format!(
-                "client-controlled argument `{}` reaches {}{}",
+                "client-controlled argument `{}`{} reaches {}{}",
                 hit.param,
+                origin(&hit.param),
                 hit.sink,
                 if hit.cond == SinkCond::Always {
                     "; the server should decide this value"
@@ -1508,7 +1660,7 @@ fn analyze_handler(
         {
             out.push(make_finding(
                 "RL002",
-                format!("number argument `{p}` is used without a NaN/infinity check (`{p} ~= {p}` or math.isfinite); NaN passes every range check"),
+                format!("number argument `{p}`{} is used without a NaN/infinity check (`{p} ~= {p}` or math.isfinite); NaN passes every range check", origin(p)),
                 path,
                 pos,
                 Some(p.clone()),
