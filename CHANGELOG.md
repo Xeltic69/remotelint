@@ -4,6 +4,39 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-10
+
+### Changed
+- Files that cannot be parsed or read now make the exit code 1 (they were
+  reported but the run passed, so a syntax error or parser gap silently hid
+  every handler in that file from CI). `--allow-parse-errors` restores the old
+  behaviour; `--fail-on never` still always exits 0.
+
+### Fixed
+- A file that crashed the parser (full_moon 3.1 hits `unreachable!` when a
+  `::` type assertion is followed by a tokenizer error, e.g. `r=r::e\`) aborted
+  the whole scan with "internal panic" (exit 2). Such a file is now reported as
+  not analysed and the scan continues. Any panic while analysing one file is
+  handled the same way, and `lint_source` never panics.
+- A long operator chain overflowed the stack and killed the process without a
+  message (300,000 `+` in one expression on the CLI, about 2,000 for a library
+  caller on a 2 MiB thread). `lint_source` now parses on its own 64 MiB thread
+  and reports expressions with more than 10,000 operators as not analysed.
+- Long comparison chains (`a == a == a ...`) took super-linear time: 2,000
+  operators took 22 s, 4,000 more than 100 s. Comparison operands nested more
+  than 32 operators deep are no longer walked for checks; 10,000 now take
+  under 1 s.
+- A UTF-8 byte order mark at the start of a file (common from Windows editors)
+  made the file a parse error; it is now ignored.
+- Writing the report to a closed pipe (`remotelint | head`) no longer panics.
+
+### Added
+- Seeded, dependency-free fuzz test (`tests/fuzz.rs`): generated handler
+  sources over the known handler shapes, checks and sinks, plus mutated
+  variants. 500,000 inputs (two seeds) ran without a panic after the fixes.
+- CLI test with a hostile folder (binary file, BOM, broken syntax, parser
+  crash) and robustness tests for deep nesting on a small stack.
+
 ## [0.3.2] - 2026-12-10
 
 ### Fixed

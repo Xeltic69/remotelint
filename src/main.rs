@@ -28,7 +28,8 @@ enum FailOn {
 /// unowned Instances, client values reaching sensitive sinks, missing rate
 /// limits and server-side InvokeClient calls.
 ///
-/// Exit codes: 0 = no findings at or above --fail-on, 1 = findings,
+/// Exit codes: 0 = no findings at or above --fail-on, 1 = findings or files
+/// that could not be analysed (parse/read errors; see --allow-parse-errors),
 /// 2 = usage, config or I/O error.
 #[derive(Parser, Debug)]
 #[command(name = "remotelint", version, about, long_about)]
@@ -63,9 +64,15 @@ struct Cli {
     #[arg(long, conflicts_with = "project")]
     no_project: bool,
 
-    /// Lowest level that makes the exit code 1.
+    /// Lowest level that makes the exit code 1. `never` also ignores files
+    /// that could not be analysed.
     #[arg(long, value_enum, default_value_t = FailOn::Note)]
     fail_on: FailOn,
+
+    /// Do not let files that could not be parsed or read make the exit code
+    /// 1 (they are still reported).
+    #[arg(long)]
+    allow_parse_errors: bool,
 
     /// Print the rule catalogue and exit.
     #[arg(long)]
@@ -133,7 +140,7 @@ fn run(cli: Cli) -> Result<bool, String> {
     match &cli.output {
         Some(path) => std::fs::write(path, text)
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
-        None => print!("{text}"),
+        None => write_stdout(&text)?,
     }
     for w in &report.warnings {
         eprintln!("warning: {w}");
@@ -149,11 +156,31 @@ fn run(cli: Cli) -> Result<bool, String> {
         FailOn::Error => Some(Level::Error),
         FailOn::Never => None,
     };
-    Ok(threshold.is_some_and(|t| report.findings.iter().any(|f| f.level >= t)))
+    let failed_files = !report.parse_failures.is_empty() && !cli.allow_parse_errors;
+    Ok(threshold.is_some_and(|t| failed_files || report.findings.iter().any(|f| f.level >= t)))
+}
+
+/// Write the report to stdout. A reader that closes the pipe early
+/// (`remotelint | head`) is not an error.
+fn write_stdout(text: &str) -> Result<(), String> {
+    use std::io::{ErrorKind, Write};
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("cannot write to stdout: {e}")),
+        _ => Ok(()),
+    }
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // A panic while analysing one file is reported as a failure for that file
+    // (see `lint_source`); keep its raw panic message off stderr.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() != Some(remotelint::analyze::ANALYSIS_THREAD_NAME) {
+            default_hook(info);
+        }
+    }));
     // full_moon parses recursively; give deeply nested files a large stack.
     let handle = std::thread::Builder::new()
         .stack_size(256 * 1024 * 1024)

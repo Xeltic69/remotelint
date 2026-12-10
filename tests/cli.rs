@@ -296,3 +296,65 @@ fn project_warnings_show_plain_paths() {
     assert_eq!(v["stats"]["files_scanned"], 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A folder with one clean file, one unparsable file, one file that crashed
+/// the parser, one with a UTF-8 byte order mark and one binary file.
+fn hostile_place() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("remotelint-cli-hostile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".git"), "").unwrap();
+    std::fs::write(dir.join("Clean.server.lua"), "print(1)\n").unwrap();
+    std::fs::write(dir.join("Broken.server.lua"), "local function (\n").unwrap();
+    std::fs::write(
+        dir.join("Crash.server.lua"),
+        [b'r', b'=', b'r', b':', b':', b'e', 92],
+    )
+    .unwrap();
+    let mut bom = vec![0xEF, 0xBB, 0xBF];
+    bom.extend_from_slice(b"R.A.OnServerEvent:Connect(function(p, a) return a.Price end)\n");
+    std::fs::write(dir.join("Bom.server.lua"), bom).unwrap();
+    std::fs::write(dir.join("Blob.server.lua"), [0xFF, 0xFE, 0, 1, 2, 0x80]).unwrap();
+    dir
+}
+
+#[test]
+fn files_that_cannot_be_analysed_fail_the_run_unless_allowed() {
+    let dir = hostile_place();
+    let d = dir.to_string_lossy().into_owned();
+    let out = bin().args(["-f", "json", &d]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["stats"]["files_scanned"], 5);
+    let failures: Vec<&str> = v["parse_failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        failures,
+        ["Blob.server.lua", "Broken.server.lua", "Crash.server.lua"]
+    );
+    // The BOM file is analysed; the other files do not stop the scan.
+    let findings = v["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["path"], "Bom.server.lua");
+    // No raw panic output from the parser crash.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+
+    // Only the finding is left when parse errors are allowed.
+    let out = bin()
+        .args(["--allow-parse-errors", "--fail-on", "error", &d])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let out = bin().args(["--allow-parse-errors", &d]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let out = bin().args(["--fail-on", "never", &d]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("3 parse error(s)"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

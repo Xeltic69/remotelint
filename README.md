@@ -11,7 +11,7 @@ DataStore, purchase and position sinks, costly handlers without a rate limit,
 and server-side `InvokeClient`. It is a Rust library and CLI with text, JSON
 and SARIF 2.1.0 output, so findings show up in GitHub code scanning.
 
-Status: **alpha** (v0.3.2). Heuristic, syntactic analysis; see
+Status: **alpha** (v0.4.0). Heuristic, syntactic analysis; see
 [Limitations](#limitations) and the [real-world check](#tested-against).
 
 ## Why this exists / what exists already
@@ -37,7 +37,7 @@ remotelint fills the gap with a small CI-friendly static check. It complements
 From GitHub (not published to crates.io):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.3.2
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.4.0
 ```
 
 As a library:
@@ -68,8 +68,22 @@ client/server folders from Rojo project: default.project.json
 ```
 
 Exit codes: `0` no findings at or above `--fail-on` (default `note`, i.e. any
-finding), `1` findings, `2` usage/config/I-O error. `--fail-on never` always
-exits 0 on success.
+finding), `1` findings or files that could not be analysed, `2` usage/config/I-O
+error. `--fail-on never` always exits 0 on success.
+
+A file that cannot be parsed or read is reported (text output, JSON
+`parse_failures`, SARIF `toolExecutionNotifications`) and makes the exit code
+`1`: a handler in a file that was not analysed is a blind spot, not a pass.
+`--allow-parse-errors` reports such files without failing the run; exclude
+known-broken files with `exclude` in `remotelint.toml`.
+
+Hostile or malformed input never crashes the scan. A UTF-8 byte order mark is
+ignored. A file whose parse triggers an internal error (for example the
+full_moon 3.1 crash on a `::` type assertion followed by a stray `\`), or that
+has more than 10,000 operators in one expression, is reported as not analysed
+and the scan goes on with the next file. A seeded fuzz test
+(`tests/fuzz.rs`, `REMOTELINT_FUZZ_ITERS=200000 cargo test --release --test fuzz`)
+generates valid and mutated handler sources and checks that no input panics.
 
 ## Rules
 
@@ -304,7 +318,11 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
   ModuleScripts that a server Script in the same Tool requires (a Tool mounted
   under `StarterPack`): handlers wired in such a module are not seen. Scan
   them with `--include-client` or `--no-project`.
-* Files that full_moon cannot parse are reported and skipped.
+* Files that full_moon cannot parse are reported and skipped (exit code 1
+  unless `--allow-parse-errors`). One expression with more than 10,000
+  operators is not analysed (stack safety). Comparison operands nested more
+  than 32 operators deep are not inspected for checks (keeps long chains such
+  as `a == b == c ...` linear).
 
 ## Assumptions
 

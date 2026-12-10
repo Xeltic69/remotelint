@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install remotelint
-        run: cargo install --git https://github.com/Xeltic69/remotelint --tag v0.3.2 --locked
+        run: cargo install --git https://github.com/Xeltic69/remotelint --tag v0.4.0 --locked
       - name: Run remotelint
         # --fail-on never: let code scanning decide; drop it to fail the job on findings.
         run: remotelint src --format sarif --output remotelint.sarif --fail-on never

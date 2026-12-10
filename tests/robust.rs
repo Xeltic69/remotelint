@@ -127,3 +127,81 @@ fn varargs_are_matched_to_names_by_position() {
     assert!(has(&f, "RL001", "c"), "{f:?}");
     assert!(!f.iter().any(|(_, p)| p == "five"), "{f:?}");
 }
+
+/// Long operator chains parse into deep expression trees. Up to the limit
+/// they are analysed even when the caller runs on a small (2 MiB) stack;
+/// beyond it the file is a failure with a clear message, never a crash.
+#[test]
+fn long_operator_chains_are_analysed_or_rejected_without_overflow() {
+    use remotelint::analyze::MAX_EXPRESSION_OPERATORS as MAX;
+    let handler = |expr: String| {
+        format!(
+            "R.A.OnServerEvent:Connect(function(player, target, a) local y = {expr} target.Humanoid:TakeDamage(a) end)"
+        )
+    };
+    let ok = [
+        handler(format!("a{}", " + a".repeat(MAX))),
+        handler(format!("a{}", " and a == a or a".repeat(MAX / 50))),
+    ];
+    let too_deep = [
+        handler(format!("a{}", " + a".repeat(MAX + 1))),
+        handler(format!("a{}", " - 1 + f(a)".repeat(MAX))),
+        format!("print(a{})", " + a".repeat(MAX * 3)),
+    ];
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            for src in ok {
+                let r = lint_source(&src, "t.luau", &Config::default()).expect("analysed");
+                assert_eq!(r.handlers, 1);
+                assert!(r.findings.iter().any(|f| f.rule_id == "RL004"));
+            }
+            for src in too_deep {
+                let e = lint_source(&src, "t.luau", &Config::default()).unwrap_err();
+                assert!(e.message.contains("nested too deeply"), "{}", e.message);
+            }
+        })
+        .unwrap();
+    handle.join().unwrap();
+}
+
+/// Unary, right-associative and bracket chains hit the parser's recursion
+/// limit; that is a parse failure, not a crash.
+#[test]
+fn deep_unary_concat_and_bracket_chains_fail_cleanly() {
+    for src in [
+        format!("local y = {}a", "not ".repeat(20_000)),
+        format!("local y = {}a", "- ".repeat(20_000)),
+        format!("local y = a{}", " .. a".repeat(20_000)),
+        format!("local y = {}1{}", "(".repeat(20_000), ")".repeat(20_000)),
+        format!("local y = {}{}", "{".repeat(20_000), "}".repeat(20_000)),
+        format!("local y = {}1", "if a then 1 else ".repeat(20_000)),
+        format!("{}end", "do ".repeat(20_000)),
+        format!("local f = {}nil", "function() return ".repeat(20_000)),
+    ] {
+        let _ = lint_source(&src, "t.luau", &Config::default());
+    }
+}
+
+/// Inputs that crashed the parser (full_moon 3.1 hits `unreachable!` when a
+/// type assertion is followed by a tokenizer error) are a failure for that
+/// file, not a crash.
+#[test]
+fn parser_panics_become_failures() {
+    for src in ["r=r::e\\", "local x = y :: T\\", "f(a :: b\\)"] {
+        let e = lint_source(src, "t.luau", &Config::default()).unwrap_err();
+        assert!(
+            e.message.contains("parse") || e.message.contains("internal error"),
+            "{src}: {}",
+            e.message
+        );
+    }
+}
+
+#[test]
+fn byte_order_mark_is_ignored() {
+    let src = "\u{feff}R.A.OnServerEvent:Connect(function(p, a) return a.Price end)";
+    let r = lint_source(src, "t.luau", &Config::default()).expect("parsed");
+    let f = &r.findings[0];
+    assert_eq!((f.rule_id.as_str(), f.line, f.column), ("RL001", 1, 49));
+}

@@ -143,3 +143,13 @@ three from v0.2.0). Four repositories have a `default.project.json` that is now 
 21 Knit handlers that were invisible before are now analysed and give the one
 finding above. The other 20 handlers were not reviewed by hand for misses;
 recall was not measured.
+
+## v0.4.0 rescan (robustness release)
+
+The JSON reports of v0.4.0 and v0.3.2 are identical on all 13 checked repos
+(the 11 original ones plus the 6 Knit repos, scanned as above). Only the exit
+code changes for l0exy1h/Operation-Scorpion: its 5 legacy files that full_moon
+cannot parse now make the run exit 1 (use `--allow-parse-errors` or `exclude`
+them). Warm wall time is about 10-25 % higher (one helper thread per file, and
+a second lexing pass for files over 20 kB): zombie-strike 0.5 s -> 0.6 s,
+Operation-Scorpion 3.3 s -> 3.7 s on the development machine.

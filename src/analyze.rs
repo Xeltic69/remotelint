@@ -112,6 +112,29 @@ fn referenced_names(node: &impl Node) -> HashSet<String> {
     out
 }
 
+/// True if `e` nests more than `limit` operators (binary or unary) on some
+/// path. Stops at the limit, so the cost is bounded by the subtree size.
+fn operator_depth_exceeds(e: &Expression, limit: usize) -> bool {
+    match e {
+        Expression::BinaryOperator { lhs, rhs, .. } => {
+            limit == 0
+                || operator_depth_exceeds(lhs, limit - 1)
+                || operator_depth_exceeds(rhs, limit - 1)
+        }
+        Expression::UnaryOperator { expression, .. } => {
+            limit == 0 || operator_depth_exceeds(expression, limit - 1)
+        }
+        Expression::Parentheses { expression, .. }
+        | Expression::TypeAssertion { expression, .. } => operator_depth_exceeds(expression, limit),
+        _ => false,
+    }
+}
+
+/// Operands of a comparison nested deeper than this are not inspected for
+/// checks. Walking their tokens at every level of a long chain such as
+/// `a == a == a ...` is super-linear; real checks have small operands.
+const COMPARISON_OPERAND_DEPTH: usize = 32;
+
 enum Literal {
     Str(String),
     Other,
@@ -1134,6 +1157,9 @@ impl Visitor for HandlerAnalysis<'_> {
                 let op = binop.token().token().to_string();
                 let pos = pos_of(binop.token());
                 let sides = [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())];
+                let deep_operands = matches!(op.as_str(), "<" | ">" | "<=" | ">=" | "==" | "~=")
+                    && (operator_depth_exceeds(lhs, COMPARISON_OPERAND_DEPTH)
+                        || operator_depth_exceeds(rhs, COMPARISON_OPERAND_DEPTH));
                 match op.as_str() {
                     "+" | "-" | "*" | "/" | "//" | "%" | "^" => {
                         for (side, _) in sides {
@@ -1153,7 +1179,12 @@ impl Visitor for HandlerAnalysis<'_> {
                     "<" | ">" | "<=" | ">=" => {
                         for (side, other) in sides {
                             let direct = self.param_of(side);
-                            for p in self.params_in(side) {
+                            let checked = if deep_operands {
+                                Vec::new()
+                            } else {
+                                self.params_in(side)
+                            };
+                            for p in checked {
                                 self.f(&p).bounded = true;
                                 if direct.as_deref() == Some(p.as_str()) {
                                     self.f(&p).value_bounded = true;
@@ -1173,6 +1204,9 @@ impl Visitor for HandlerAnalysis<'_> {
                             && a == b
                         {
                             self.f(&a).finite = true;
+                            return;
+                        }
+                        if deep_operands {
                             return;
                         }
                         for (side, other) in sides {
@@ -1333,8 +1367,148 @@ impl Visitor for HandlerAnalysis<'_> {
 // Public entry points
 // ---------------------------------------------------------------------------
 
-/// Parse and lint one Luau source file. `path` is only used for reporting.
+/// Longest run of operators in one expression that is analysed. Operator
+/// chains parse into trees as deep as the chain is long, and every recursive
+/// step (parser, visitors, drop) needs stack. Hand-written code stays far below
+/// this; longer chains are reported as a failure instead of overflowing.
+pub const MAX_EXPRESSION_OPERATORS: usize = 10_000;
+
+/// Stack of the thread that parses and analyses one file. Enough for
+/// [`MAX_EXPRESSION_OPERATORS`] in debug builds.
+const ANALYSIS_STACK_SIZE: usize = 64 * 1024 * 1024;
+
+/// Name of the per-file analysis thread (the CLI uses it to keep panic
+/// messages of that thread off stderr; they are reported per file instead).
+pub const ANALYSIS_THREAD_NAME: &str = "remotelint-analysis";
+
+const ISSUES_URL: &str = "https://github.com/Xeltic69/remotelint/issues";
+
+/// Estimate of the deepest operator chain in `source`: the longest run of
+/// operator tokens not interrupted by a token that ends or separates an
+/// expression (`=`, `,`, `;`, a keyword, or a name directly after a token that
+/// can end an expression, which starts a new statement). Comments and strings
+/// are skipped. `None` if the source cannot be tokenized (the parser reports
+/// that).
+fn longest_operator_chain(source: &str) -> Option<usize> {
+    use full_moon::tokenizer::{Lexer, LexerResult, Symbol};
+    let tokens = match Lexer::new(source, LuaVersion::luau()).collect() {
+        LexerResult::Ok(t) | LexerResult::Recovered(t, _) => t,
+        LexerResult::Fatal(_) => return None,
+    };
+    let (mut longest, mut run) = (0usize, 0usize);
+    // Whether the previous significant token can end an expression.
+    let mut prev_closes = false;
+    for token in &tokens {
+        match token.token_type() {
+            TokenType::Whitespace { .. }
+            | TokenType::SingleLineComment { .. }
+            | TokenType::MultiLineComment { .. }
+            | TokenType::Shebang { .. }
+            | TokenType::Eof => continue,
+            TokenType::Identifier { .. } => {
+                if prev_closes {
+                    run = 0;
+                }
+                prev_closes = true;
+            }
+            TokenType::Symbol { symbol } => {
+                prev_closes = false;
+                match symbol {
+                    Symbol::Plus
+                    | Symbol::Minus
+                    | Symbol::Star
+                    | Symbol::Slash
+                    | Symbol::DoubleSlash
+                    | Symbol::Percent
+                    | Symbol::Caret
+                    | Symbol::TwoDots
+                    | Symbol::TwoEqual
+                    | Symbol::TildeEqual
+                    | Symbol::LessThan
+                    | Symbol::LessThanEqual
+                    | Symbol::GreaterThan
+                    | Symbol::GreaterThanEqual
+                    | Symbol::And
+                    | Symbol::Or
+                    | Symbol::Not
+                    | Symbol::Hash => {
+                        run += 1;
+                        longest = longest.max(run);
+                    }
+                    Symbol::RightParen
+                    | Symbol::RightBracket
+                    | Symbol::RightBrace
+                    | Symbol::Nil
+                    | Symbol::True
+                    | Symbol::False
+                    | Symbol::Ellipsis => prev_closes = true,
+                    Symbol::LeftParen
+                    | Symbol::LeftBracket
+                    | Symbol::LeftBrace
+                    | Symbol::Dot
+                    | Symbol::Colon
+                    | Symbol::TwoColons => {}
+                    // `=`, `,`, `;`, compound assignments and keywords.
+                    _ => run = 0,
+                }
+            }
+            // Numbers, strings and interpolated string parts end an operand.
+            _ => prev_closes = true,
+        }
+    }
+    Some(longest)
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
+/// Lint one Luau source file. `path` is only used in findings.
+///
+/// Never panics on any input: a source that cannot be parsed, is nested
+/// deeper than [`MAX_EXPRESSION_OPERATORS`], or trips an internal error (in
+/// remotelint or the parser) is returned as a [`ParseFailure`]. Parsing and
+/// analysis run on a helper thread with a large stack, so the caller's stack
+/// size does not matter. A leading UTF-8 byte order mark is ignored.
 pub fn lint_source(source: &str, path: &str, cfg: &Config) -> Result<FileReport, ParseFailure> {
+    let fail = |message: String| ParseFailure {
+        path: path.to_string(),
+        message,
+    };
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    // Every operator needs at least one more byte for its operand, so a
+    // shorter file cannot exceed the limit and skips the extra lexing pass.
+    if source.len() > 2 * MAX_EXPRESSION_OPERATORS
+        && let Some(n) = longest_operator_chain(source)
+        && n > MAX_EXPRESSION_OPERATORS
+    {
+        return Err(fail(format!(
+            "expression nested too deeply: {n} operators in one expression (limit {MAX_EXPRESSION_OPERATORS}); the file was not analysed"
+        )));
+    }
+    let joined = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name(ANALYSIS_THREAD_NAME.to_string())
+            .stack_size(ANALYSIS_STACK_SIZE)
+            .spawn_scoped(scope, || lint_parsed(source, path, cfg))
+            .map(|handle| handle.join())
+    });
+    match joined {
+        Ok(Ok(result)) => result,
+        Ok(Err(payload)) => Err(fail(format!(
+            "internal error while parsing or analysing: {}; the file was not analysed (please report it at {ISSUES_URL})",
+            panic_text(payload.as_ref())
+        ))),
+        // No thread available: analyse on the caller's stack.
+        Err(_) => lint_parsed(source, path, cfg),
+    }
+}
+
+fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, ParseFailure> {
     let result = full_moon::parse_fallible(source, LuaVersion::luau());
     if let Some(err) = result.errors().first() {
         return Err(ParseFailure {
