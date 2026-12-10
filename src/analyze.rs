@@ -271,6 +271,14 @@ impl HandlerKind {
 enum HandlerTarget {
     Body(Box<FunctionBody>),
     Named(String),
+    /// A handler passed through a wrapper call such as
+    /// `RateLimit.wrap(function(player, x) ... end)` or `guard(onBuy, schema)`.
+    Wrapped {
+        candidates: Vec<HandlerTarget>,
+        /// The wrapper receives another argument that looks like a schema
+        /// (table constructor, call or member access, e.g. `t.tuple(...)`).
+        has_schema: bool,
+    },
     Unresolvable,
 }
 
@@ -298,7 +306,64 @@ impl Discovery {
                 None => HandlerTarget::Unresolvable,
             },
             Expression::Var(v @ Var::Expression(_)) => HandlerTarget::Named(compact(v)),
+            Expression::FunctionCall(fc) => Discovery::wrapped_target(fc),
             _ => HandlerTarget::Unresolvable,
+        }
+    }
+
+    /// Resolve `wrapper(handler, ...)` / `wrapper(..., handler)`: a function
+    /// literal argument is the handler; otherwise every plain or dotted name
+    /// argument is a candidate (resolved against the file's functions later).
+    fn wrapped_target(fc: &FunctionCall) -> HandlerTarget {
+        let calls = call_chain(fc);
+        let [only] = calls.as_slice() else {
+            return HandlerTarget::Unresolvable;
+        };
+        let args = arg_exprs(only.args);
+        let literal = args
+            .iter()
+            .position(|a| matches!(strip(a), Expression::Function(_)));
+        let (candidates, has_schema) = if let Some(i) = literal {
+            let schema = args.iter().enumerate().any(|(j, a)| {
+                j != i
+                    && matches!(
+                        strip(a),
+                        Expression::TableConstructor(_)
+                            | Expression::FunctionCall(_)
+                            | Expression::Var(_)
+                    )
+            });
+            (vec![Discovery::target_from_expr(args[i])], schema)
+        } else {
+            let nonliteral: Vec<&&Expression> = args
+                .iter()
+                .filter(|a| {
+                    matches!(
+                        strip(a),
+                        Expression::Var(_)
+                            | Expression::TableConstructor(_)
+                            | Expression::FunctionCall(_)
+                    )
+                })
+                .collect();
+            let names: Vec<HandlerTarget> = nonliteral
+                .iter()
+                .filter(|a| !matches!(strip(a), Expression::TableConstructor(_)))
+                .map(|a| Discovery::target_from_expr(a))
+                .collect();
+            let schema = nonliteral.len() > 1;
+            (names, schema)
+        };
+        if candidates.is_empty()
+            || candidates
+                .iter()
+                .all(|c| matches!(c, HandlerTarget::Unresolvable))
+        {
+            return HandlerTarget::Unresolvable;
+        }
+        HandlerTarget::Wrapped {
+            candidates,
+            has_schema,
         }
     }
 
@@ -1162,24 +1227,13 @@ pub fn lint_source(source: &str, path: &str, cfg: &Config) -> Result<FileReport,
     let mut findings = Vec::new();
 
     for site in &disc.handlers {
-        let body = match &site.target {
-            HandlerTarget::Body(b) => Some(b.as_ref()),
-            HandlerTarget::Named(n) => disc.functions.get(n).and_then(|cands| {
-                cands
-                    .iter()
-                    .rev()
-                    .find(|(line, _)| *line <= site.pos.0)
-                    .or_else(|| cands.first())
-                    .map(|(_, b)| b)
-            }),
-            HandlerTarget::Unresolvable => None,
-        };
-        let Some(body) = body else {
+        let mut wrap = Wrap::default();
+        let Some(body) = resolve_target(&disc, &site.target, site.pos.0, &mut wrap) else {
             report.unresolved_handlers += 1;
             continue;
         };
         report.handlers += 1;
-        analyze_handler(site, body, cfg, path, &mut findings);
+        analyze_handler(site, body, wrap, cfg, path, &mut findings);
     }
 
     for (pos, path_text) in &disc.invoke_client {
@@ -1223,9 +1277,67 @@ fn make_finding(
     }
 }
 
+/// What is known about wrapper calls around a handler.
+#[derive(Clone, Copy, Default)]
+struct Wrap {
+    wrapped: bool,
+    has_schema: bool,
+}
+
+fn resolve_target<'d>(
+    disc: &'d Discovery,
+    target: &'d HandlerTarget,
+    line: usize,
+    wrap: &mut Wrap,
+) -> Option<&'d FunctionBody> {
+    match target {
+        HandlerTarget::Body(b) => Some(b.as_ref()),
+        HandlerTarget::Named(n) => disc.functions.get(n).and_then(|cands| {
+            cands
+                .iter()
+                .rev()
+                .find(|(l, _)| *l <= line)
+                .or_else(|| cands.first())
+                .map(|(_, b)| b)
+        }),
+        HandlerTarget::Wrapped {
+            candidates,
+            has_schema,
+        } => {
+            let body = candidates
+                .iter()
+                .find_map(|c| resolve_target(disc, c, line, wrap))?;
+            wrap.wrapped = true;
+            wrap.has_schema |= *has_schema;
+            Some(body)
+        }
+        HandlerTarget::Unresolvable => None,
+    }
+}
+
+/// Names bound from the vararg expression: `local a, b = ...`.
+#[derive(Default)]
+struct VarargLocals(Vec<String>);
+
+impl Visitor for VarargLocals {
+    fn visit_local_assignment(&mut self, la: &LocalAssignment) {
+        let from_varargs = la.expressions().iter().next().is_some_and(
+            |e| matches!(strip(e), Expression::Symbol(t) if t.token().to_string() == "..."),
+        );
+        if from_varargs {
+            self.0.extend(
+                la.names()
+                    .iter()
+                    .filter_map(|n| ident(n).map(str::to_string)),
+            );
+        }
+    }
+}
+
 fn analyze_handler(
     site: &HandlerSite,
     body: &FunctionBody,
+    wrap: Wrap,
     cfg: &Config,
     path: &str,
     out: &mut Vec<Finding>,
@@ -1245,9 +1357,28 @@ fn analyze_handler(
         })
         .filter(|n| !n.starts_with('_'))
         .collect();
+    // `function(player, ...)` with `local a, b = ...` names the arguments.
+    let mut params = params;
+    let mut varargs = VarargLocals::default();
+    body.block().visit(&mut varargs);
+    for n in varargs.0 {
+        if !n.starts_with('_') && !params.contains(&n) && sender.as_deref() != Some(n.as_str()) {
+            params.push(n);
+        }
+    }
 
     let mut ha = HandlerAnalysis::new(cfg, sender, params);
     body.visit(&mut ha);
+    if wrap.wrapped {
+        // A wrapper (rate limiter, schema validator) may guard the handler.
+        ha.rate_evidence = true;
+    }
+    if wrap.has_schema {
+        let names: Vec<String> = ha.params.clone();
+        for p in names {
+            ha.validate_fully(&p);
+        }
+    }
 
     // Rate-limit evidence from identifier names.
     for name in referenced_names(body.block()) {

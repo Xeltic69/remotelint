@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-10
+
+### Added
+- Handlers passed through a wrapper call (`:Connect(RateLimit.wrap(function ... end))`,
+  `guard(onBuy, 1)`, nested wrappers) are now analysed instead of counted as
+  unresolved. RL005 is not reported for wrapped handlers (the wrapper may
+  rate-limit); a schema-like extra argument to the wrapper marks the arguments
+  as validated.
+- Arguments named from varargs (`function(player, ...) local a, b = ... end`)
+  are analysed as client arguments.
+- Golden vectors `handlers_wrapped` and `handlers_varargs`.
+
+### Changed
+- `tests/vectors/handlers_forms`: the wrapped handler is now analysed (one new RL001).
+
 ## [0.1.1] - 2026-12-10
 
 ### Fixed

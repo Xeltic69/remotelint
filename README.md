@@ -11,7 +11,7 @@ DataStore, purchase and position sinks, costly handlers without a rate limit,
 and server-side `InvokeClient`. It is a Rust library and CLI with text, JSON
 and SARIF 2.1.0 output, so findings show up in GitHub code scanning.
 
-Status: **alpha** (v0.1.1). Heuristic, syntactic analysis; see
+Status: **alpha** (v0.2.0). Heuristic, syntactic analysis; see
 [Limitations](#limitations) and the [real-world check](#tested-against).
 
 ## Why this exists / what exists already
@@ -37,7 +37,7 @@ remotelint fills the gap with a small CI-friendly static check. It complements
 From GitHub (not published to crates.io):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.1.1
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.2.0
 ```
 
 As a library:
@@ -92,9 +92,17 @@ IDs are stable and never reused. Rule names are accepted wherever IDs are.
   `function Handlers.buy(...)`, then `:Connect(onBuy)` / `= Handlers.buy`
 
 The first parameter is the sending Player; all later named parameters are
-client-controlled. Handlers wrapped in another call
-(`:Connect(RateLimit.wrap(function ... end))`) are counted as "unresolved" and
-not analysed.
+client-controlled.
+
+* Handlers wrapped in a call are analysed too:
+  `:Connect(RateLimit.wrap(function ... end))`, `:Connect(guard(onBuy, 1))`,
+  nested wrappers. The wrapper may rate-limit, so RL005 is not reported for a
+  wrapped handler. If the wrapper also receives a schema-like argument (table
+  constructor, call or name, e.g. `Net.validated(t.tuple(t.string), function ... end)`),
+  the arguments are taken as validated by the wrapper. A wrapper call with
+  no function literal or name inside stays "unresolved".
+* Arguments received through varargs are tracked when they are named in the
+  handler body: `function(player, ...) local item, amount = ... end`.
 
 ## Suppression and configuration
 
@@ -182,6 +190,13 @@ table: [docs/real-world-check.md](docs/real-world-check.md).
 * 8 of the 11 repositories were used to tune heuristics; 3 were held out.
   Recall was not measured.
 
+After the 0.2.0 changes (wrapped handlers, varargs) the same repositories were
+rescanned: 10 of 11 give identical findings; `tommyscholly/wave` gains three
+findings in `STAS3N.lua` (`heal` negated into `TakeDamage`, `thing` indexed
+without a type check), all correct (Luau type annotations are not runtime checks).
+The repositories contain no wrapped handlers, so that feature is covered by
+golden vectors only.
+
 Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
 [`tests/vectors/`](tests/vectors) (plain data files, reusable by ports).
 
@@ -192,8 +207,11 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
   (`local n = tonumber(a)` then `n` used: `n` is not analysed).
 * Validation done in another function is invisible; arguments that are only
   forwarded are therefore not reported (fewer false positives, more misses).
-* `...` varargs and wrapped handlers are not analysed. Remote wrapper libraries
-  (Knit, Net, BridgeNet2, Red, Blink, ...) are not understood yet.
+* Varargs are only tracked through `local a, b = ...`; `select(...)`,
+  `{...}` and `table.unpack` are not. Wrappers are not modelled: any wrapper
+  is assumed to rate-limit, and a schema-like argument is assumed to validate
+  everything. Remote libraries with their own declaration syntax (Knit, Net,
+  BridgeNet2, Red, Blink, ...) are not understood yet.
 * Validator detection uses names (`isValid*`, `check*`, `t.*`, config list);
   a function named `checkSomething` that does not validate silences findings.
 * `t` library calls are trusted as complete validation (including NaN).

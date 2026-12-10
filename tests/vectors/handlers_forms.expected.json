@@ -34,8 +34,15 @@
       "line": 23,
       "param": "page",
       "rule": "RL001"
+    },
+    {
+      "column": 9,
+      "level": "warning",
+      "line": 29,
+      "param": "x",
+      "rule": "RL001"
     }
   ],
-  "handlers": 5,
-  "unresolved_handlers": 1
+  "handlers": 6,
+  "unresolved_handlers": 0
 }

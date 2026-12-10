@@ -91,3 +91,14 @@ validation in called functions, and handlers wrapped in other calls.
 | Roblux_sample_game TAS_Server:64 RL001 | TP | client-supplied CFrames applied to the character |
 | banana-arc init.server:19 RL001 | low | length bounded, type unchecked |
 | banana-arc init.server:27 RL003 | TP | client can clone any visible part |
+
+## Rescan with v0.2.0 (2026-12-10)
+
+Wrapped-handler and varargs support. Ten repositories give identical findings;
+`wave` gains three, all true positives:
+
+| Finding | Verdict | Note |
+|---|---|---|
+| wave STAS3N:50 RL004 | TP | `heal` from varargs negated into `TakeDamage` (owner-gated handler) |
+| wave STAS3N:50 RL001 | TP | `heal` negated without a type check (annotation is not a runtime check) |
+| wave STAS3N:53 RL001 | TP | `thing` indexed without a type check |
