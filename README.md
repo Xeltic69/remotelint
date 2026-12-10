@@ -11,7 +11,7 @@ DataStore, purchase and position sinks, costly handlers without a rate limit,
 and server-side `InvokeClient`. It is a Rust library and CLI with text, JSON
 and SARIF 2.1.0 output, so findings show up in GitHub code scanning.
 
-Status: **alpha** (v0.3.0). Heuristic, syntactic analysis; see
+Status: **alpha** (v0.3.1). Heuristic, syntactic analysis; see
 [Limitations](#limitations) and the [real-world check](#tested-against).
 
 ## Why this exists / what exists already
@@ -37,7 +37,7 @@ remotelint fills the gap with a small CI-friendly static check. It complements
 From GitHub (not published to crates.io):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.3.0
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.3.1
 ```
 
 As a library:
@@ -96,7 +96,10 @@ IDs are stable and never reused. Rule names are accepted wherever IDs are.
   RemoteFunction), the `.`-form with an explicit `self`
   (`function ShopService.Client.Buy(self, player, ...)`,
   `ShopService.Client.Buy = function(self, player, ...)`), and RemoteSignal
-  listeners `self.Client.Bought:Connect(function(player, ...) end)`
+  listeners `self.Client.Bought:Connect(function(player, ...) end)`. These
+  shapes only count in a file that uses Knit (a `Knit` name, e.g. its
+  `require`, or a `CreateService` call), so an unrelated `Api.Client:Get(url)`
+  is not taken for a handler.
 
 The first parameter is the sending Player; all later named parameters are
 client-controlled.
@@ -118,7 +121,14 @@ client-controlled.
 * `local n = tonumber(amount)` (or `tonumber(amount) or 0`) makes `n` a
   client-derived number: tonumber checks the type but `tonumber("nan")` is
   NaN, so `n` needs its own NaN check (RL002) and bounds before sinks (RL004).
-  A NaN or bounds check on `amount` carries over to `n`.
+  A bounds check on `amount` carries over to `n` (comparing a string with a
+  number throws). A NaN check on `amount` only carries over when `amount` is
+  also checked to be a number (`typeof(amount) == "number"`): the strings
+  `"nan"` and `"1e999"` pass `amount ~= amount`, and Luau's `tonumber` parses
+  them with `strtod` (`luai_str2num` in
+  [lnumutils.h](https://github.com/luau-lang/luau/blob/master/VM/src/lnumutils.h),
+  used by `luaO_str2d`)
+  into NaN and infinity. A later `local n = ...` re-declaration ends the alias.
 
 ## Suppression and configuration
 
@@ -149,9 +159,11 @@ RL005 = "off"                                  # off / note / warning / error
 
 With a Rojo project file, the folder mapping comes from the project
 ([Rojo project format](https://rojo.space/docs/v7/project-format/)):
-`default.project.json` in the scanned folder or one of its parents (up to the
-repository root), or the file given with `--project <file>` /
-`rojo_project = "..."`. Each `$path` (string or `{ "optional": "..." }`) is
+`default.project.json` or `default.project.jsonc` (Rojo's
+`DEFAULT_PROJECT_NAMES`) in the scanned folder or one of its parents (up to
+the repository root), or the file given with `--project <file>` /
+`rojo_project = "..."` (a directory means its default project file, as in
+Rojo). Like Rojo, comments and trailing commas (JSONC) are accepted. Each `$path` (string or `{ "optional": "..." }`) is
 classified by the service it is mounted under:
 
 | Mounted under | Treatment |
@@ -160,19 +172,19 @@ classified by the service it is mounted under:
 | `ServerScriptService`, `ServerStorage` | server: scanned even inside a folder named `client`, except `*.client.lua(u)` |
 | anything else (`ReplicatedStorage`, `Workspace`, ...) or not mounted | folder-name heuristics below |
 
-`*.server.lua(u)` files are never skipped: a Script with the Legacy run
+`*.server.lua(u)` files are never skipped, with or without a project file: a Script with the Legacy run
 context runs in server containers such as Workspace, where characters and
 equipped Tools live, and a Script with RunContext Server can run in more places
 ([script locations](https://create.roblox.com/docs/scripting/locations)), so
 remotelint errs on the side of scanning them. Only place
 projects (root `$className` `DataModel`) are classified; nested
-`*.project.json` `$path`s are not followed. `--no-project` (or
+`*.project.json(c)` `$path`s are not followed. `--no-project` (or
 `ignore_rojo_project = true`) uses the name heuristics only.
 
 Without a project file, or for unmapped paths, skipped by default: folders named `client`, `clients`, `StarterPlayer`,
 `StarterPlayerScripts`, `StarterCharacterScripts`, `StarterGui`,
-`StarterPack`, `ReplicatedFirst` (case-insensitive), files ending in
-`.client.lua(u)`, and vendor folders (`Packages`, `DevPackages`,
+`StarterPack`, `ReplicatedFirst` (case-insensitive) except `*.server.lua(u)`
+files, files ending in `.client.lua(u)`, and vendor folders (`Packages`, `DevPackages`,
 `ServerPackages`, `_Index`, `node_modules`, `roblox_packages`, `.git`, `target`).
 
 ## Library usage
@@ -269,7 +281,10 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
 * `t` library calls are trusted as complete validation (including NaN).
 * The client/server split comes from the Rojo project where one exists, else
   from folder names. Script `RunContext` set in `.meta.json` files or Studio is
-  not read.
+  not read. Every non-`.server` file in a client mount is skipped, including
+  ModuleScripts that a server Script in the same Tool requires (a Tool mounted
+  under `StarterPack`): handlers wired in such a module are not seen. Scan
+  them with `--include-client` or `--no-project`.
 * Files that full_moon cannot parse are reported and skipped.
 
 ## Assumptions

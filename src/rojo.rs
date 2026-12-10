@@ -20,6 +20,10 @@ use std::path::{Path, PathBuf};
 /// Default project file name looked up by Rojo and by remotelint.
 pub const DEFAULT_PROJECT_FILE: &str = "default.project.json";
 
+/// Default project file names in lookup order, as in Rojo's
+/// `DEFAULT_PROJECT_NAMES` (rojo `src/project.rs`).
+pub const DEFAULT_PROJECT_NAMES: [&str; 2] = ["default.project.json", "default.project.jsonc"];
+
 /// Where the scripts mounted from a `$path` run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Context {
@@ -51,7 +55,7 @@ impl RojoProject {
     /// Parse a project file. `$path` entries that do not exist are ignored.
     pub fn load(file: &Path) -> Result<RojoProject, String> {
         let text = std::fs::read_to_string(file)
-            .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+            .map_err(|e| format!("cannot read {}: {e}", plain_display(file)))?;
         let base = file
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -59,14 +63,15 @@ impl RojoProject {
         RojoProject::from_json_str(&text, base, file)
     }
 
-    /// Parse project JSON whose `$path`s are relative to `base`.
+    /// Parse project JSON whose `$path`s are relative to `base`. Like Rojo,
+    /// comments, trailing commas (JSONC) and a leading UTF-8 BOM are accepted.
     pub fn from_json_str(text: &str, base: &Path, file: &Path) -> Result<RojoProject, String> {
-        let v: Value = serde_json::from_str(text)
-            .map_err(|e| format!("{}: invalid Rojo project JSON: {e}", file.display()))?;
+        let v: Value = serde_json::from_str(&jsonc_to_json(text))
+            .map_err(|e| format!("{}: invalid Rojo project JSON: {e}", plain_display(file)))?;
         let tree = v
             .get("tree")
             .and_then(Value::as_object)
-            .ok_or_else(|| format!("{}: Rojo project has no `tree` object", file.display()))?;
+            .ok_or_else(|| format!("{}: Rojo project has no `tree` object", plain_display(file)))?;
         let mut mappings = Vec::new();
         let is_place = tree.get("$className").and_then(Value::as_str) == Some("DataModel");
         if is_place {
@@ -122,6 +127,7 @@ fn collect(node: &Value, ctx: Context, base: &Path, out: &mut Vec<(PathBuf, Cont
     if let Some(p) = path_of(node)
         // Nested project files are not followed.
         && !p.ends_with(".project.json")
+        && !p.ends_with(".project.jsonc")
         && let Ok(canon) = std::fs::canonicalize(base.join(p))
     {
         out.push((canon, ctx));
@@ -133,8 +139,121 @@ fn collect(node: &Value, ctx: Context, base: &Path, out: &mut Vec<(PathBuf, Cont
     }
 }
 
-/// Look for `default.project.json` in `start` and its ancestors, stopping at
-/// the first directory that contains `.git` (the repository root).
+/// Project file path for reports and messages: relative to the current
+/// directory when possible, `/`-separated, without the Windows verbatim prefix
+/// (`\\?\C:\...` as returned by `canonicalize`).
+pub(crate) fn plain_display(file: &Path) -> String {
+    let rel = std::env::current_dir()
+        .ok()
+        .and_then(|d| std::fs::canonicalize(d).ok())
+        .and_then(|d| {
+            std::fs::canonicalize(file)
+                .ok()?
+                .strip_prefix(&d)
+                .ok()
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| file.to_path_buf());
+    let s = rel.to_string_lossy().replace('\\', "/");
+    s.strip_prefix("//?/").map(str::to_string).unwrap_or(s)
+}
+
+/// Rojo-style project lookup for a user-given path: a file is used as is, a
+/// directory yields its first [`DEFAULT_PROJECT_NAMES`] file (Rojo
+/// `Project::load_fuzzy`). `None` when nothing is found.
+pub fn locate(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    if !path.is_dir() {
+        return None;
+    }
+    DEFAULT_PROJECT_NAMES
+        .iter()
+        .map(|n| path.join(n))
+        .find(|c| c.is_file())
+}
+
+/// Strip a leading BOM, `//` and `/* */` comments and trailing commas outside
+/// strings, so JSONC parses as JSON. Line numbers are preserved.
+fn jsonc_to_json(text: &str) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            out.push(c);
+            if c == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 1;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match (c, chars.get(i + 1)) {
+            ('"', _) => {
+                in_str = true;
+                out.push(c);
+                i += 1;
+            }
+            ('/', Some('/')) => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            ('/', Some('*')) => {
+                i += 2;
+                while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                    if chars[i] == '\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+                i += 2;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    // Trailing commas: `,` followed only by whitespace before `}` or `]`.
+    let mut in_str = false;
+    let mut escaped = false;
+    for k in 0..out.len() {
+        let c = out[k];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+        } else if c == ','
+            && matches!(
+                out[k + 1..].iter().find(|ch| !ch.is_whitespace()),
+                Some('}') | Some(']')
+            )
+        {
+            out[k] = ' ';
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Look for `default.project.json` / `default.project.jsonc` in `start` and
+/// its ancestors, stopping at the first directory that contains `.git` (the
+/// repository root).
 pub fn find_project(start: &Path) -> Option<PathBuf> {
     let start = std::fs::canonicalize(start).ok()?;
     let mut dir = if start.is_file() {
@@ -143,8 +262,11 @@ pub fn find_project(start: &Path) -> Option<PathBuf> {
         start
     };
     loop {
-        let candidate = dir.join(DEFAULT_PROJECT_FILE);
-        if candidate.is_file() {
+        if let Some(candidate) = DEFAULT_PROJECT_NAMES
+            .iter()
+            .map(|n| dir.join(n))
+            .find(|c| c.is_file())
+        {
             return Some(candidate);
         }
         if dir.join(".git").exists() {
@@ -192,5 +314,45 @@ mod tests {
         let p = RojoProject::from_json_str(json, Path::new("."), Path::new("x")).unwrap();
         assert!(p.mappings.is_empty());
         assert!(RojoProject::from_json_str("{}", Path::new("."), Path::new("x")).is_err());
+    }
+
+    #[test]
+    fn jsonc_comments_trailing_commas_and_bom() {
+        // Rojo parses project files as JSONC (rojo src/json.rs, jsonc_parser).
+        let text = "\u{feff}{\n  // comment\n  \"name\": \"a // not a comment\",\n  /* block\n */ \"tree\": { \"$className\": \"DataModel\", },\n}";
+        let p = RojoProject::from_json_str(text, Path::new("."), Path::new("x.project.jsonc"));
+        assert!(p.is_ok(), "{p:?}");
+        let v: Value = serde_json::from_str(&jsonc_to_json(text)).unwrap();
+        assert_eq!(v["name"], "a // not a comment");
+        assert_eq!(jsonc_to_json("[\"a\\\",\" , ]"), "[\"a\\\",\"   ]");
+    }
+
+    #[test]
+    fn locate_accepts_directories_and_jsonc() {
+        let dir = std::env::temp_dir().join(format!("remotelint-locate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(locate(&dir), None);
+        std::fs::write(dir.join("default.project.jsonc"), "{}").unwrap();
+        assert_eq!(locate(&dir), Some(dir.join("default.project.jsonc")));
+        std::fs::write(dir.join(".git"), "").unwrap();
+        assert_eq!(
+            find_project(&dir).map(|p| p.file_name().unwrap().to_owned()),
+            Some("default.project.jsonc".into())
+        );
+        std::fs::write(dir.join("default.project.json"), "{}").unwrap();
+        assert_eq!(locate(&dir), Some(dir.join("default.project.json")));
+        assert_eq!(locate(&dir.join("missing.project.json")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn errors_show_plain_paths() {
+        let e = RojoProject::from_json_str(
+            "{",
+            Path::new("."),
+            Path::new(r"\\?\C:\p\default.project.json"),
+        )
+        .unwrap_err();
+        assert!(e.starts_with("C:/p/default.project.json: invalid"), "{e}");
     }
 }

@@ -54,8 +54,9 @@ struct Cli {
     include_client: bool,
 
     /// Rojo project file used to classify client/server folders
-    /// (default: default.project.json in the scanned folder or its parents).
-    #[arg(long, value_name = "FILE")]
+    /// (default: default.project.json(c) in the scanned folder or its
+    /// parents). A directory means its default.project.json(c).
+    #[arg(long, value_name = "FILE|DIR")]
     project: Option<PathBuf>,
 
     /// Ignore Rojo project files; classify folders by name only.
@@ -96,10 +97,11 @@ fn run(cli: Cli) -> Result<bool, String> {
         cfg.include_client = true;
     }
     if let Some(p) = &cli.project {
-        if !p.is_file() {
+        // Like Rojo, a directory means its default.project.json(c).
+        let Some(file) = remotelint::rojo::locate(p) else {
             return Err(format!("Rojo project not found: {}", p.display()));
-        }
-        cfg.rojo_project = Some(p.to_string_lossy().into_owned());
+        };
+        cfg.rojo_project = Some(file.to_string_lossy().into_owned());
         cfg.ignore_rojo_project = false;
     }
     if cli.no_project {

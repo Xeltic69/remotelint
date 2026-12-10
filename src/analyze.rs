@@ -671,6 +671,9 @@ const TIME_CALLS: &[&str] = &[
 struct Facts {
     typed: bool,
     number_typed: bool,
+    /// Checked to be a number value (`typeof(p) == "number"` or a validator);
+    /// unlike `number_typed`, `tonumber(p)` does not set it.
+    number_checked: bool,
     finite: bool,
     bounded: bool,
     owned: bool,
@@ -783,6 +786,7 @@ impl<'c> HandlerAnalysis<'c> {
     fn validate_fully(&mut self, p: &str) {
         let f = self.f(p);
         f.typed = true;
+        f.number_checked = true;
         f.finite = true;
         f.bounded = true;
         f.owned = true;
@@ -1143,6 +1147,7 @@ impl Visitor for HandlerAnalysis<'_> {
                                         if side_is_type_call {
                                             if s == "number" {
                                                 f.number_typed = true;
+                                                f.number_checked = true;
                                             } else if s == "Instance" {
                                                 f.instance_evidence = true;
                                             }
@@ -1294,6 +1299,17 @@ pub fn lint_source(source: &str, path: &str, cfg: &Config) -> Result<FileReport,
     let ast = result.ast();
     let mut disc = Discovery::default();
     ast.nodes().visit(&mut disc);
+    // `X.Client:Method` / `X.Client.Signal:Connect` only count as Knit handlers
+    // in a file that uses Knit (a `Knit` name or a `CreateService` call).
+    let uses_knit = ast
+        .nodes()
+        .tokens()
+        .filter_map(ident)
+        .any(|n| n.contains("Knit") || n == "CreateService");
+    if !uses_knit {
+        disc.handlers
+            .retain(|h| !matches!(h.kind, HandlerKind::KnitMethod | HandlerKind::KnitSignal));
+    }
 
     let mut report = FileReport::default();
     let mut findings = Vec::new();
@@ -1456,6 +1472,9 @@ impl Visitor for VarargLocals {
             return;
         }
         let names: Vec<Option<&str>> = la.names().iter().map(ident).collect();
+        // A re-declaration ends an earlier `tonumber` alias of the same name.
+        self.tonumber_aliases
+            .retain(|(alias, _)| !names.contains(&Some(alias.as_str())));
         let n_exprs = la.expressions().len();
         for (i, e) in la.expressions().iter().enumerate() {
             if let (Some(Some(alias)), Some(src)) = (names.get(i), tonumber_source(e)) {
@@ -1512,10 +1531,21 @@ fn analyze_handler(
     let mut sender = sender;
     let mut varargs = VarargLocals::default();
     body.block().visit(&mut varargs);
-    // Without a named first parameter, `...[0]` is the sending Player.
+    // A vararg's position in the full parameter list: named parameters come
+    // first. Positions before `skip_params` are `self` (Knit dot form); without
+    // a named sender the vararg at `skip_params` is the sending Player.
     let no_named_sender = sender.is_none();
+    let named = body
+        .parameters()
+        .iter()
+        .take_while(|p| matches!(p, Parameter::Name(_)))
+        .count();
     for (n, idx) in varargs.found {
-        if no_named_sender && idx == 0 {
+        let at = named + idx;
+        if at < site.skip_params {
+            continue;
+        }
+        if no_named_sender && at == site.skip_params {
             sender = Some(n);
         } else if !n.starts_with('_') && !params.contains(&n) && sender.as_deref() != Some(&n) {
             params.push(n);
@@ -1543,9 +1573,13 @@ fn analyze_handler(
         f.number_typed = true;
     }
     body.visit(&mut ha);
-    // A finite or bounded source makes the alias finite or bounded too.
+    // A bounded source makes the alias bounded too (comparing a string with a
+    // number throws). A finite check on the source only carries over when the
+    // source is known to be a number: `amount ~= amount` passes for the strings
+    // "nan" or "1e999", which `tonumber` (strtod) turns into NaN or infinity.
     for (alias, src) in &aliases {
-        let (finite, bounded) = (ha.facts[src].finite, ha.facts[src].bounded);
+        let s = &ha.facts[src];
+        let (finite, bounded) = (s.finite && s.number_checked, s.bounded);
         let f = ha.f(alias);
         f.finite |= finite;
         f.bounded |= bounded;
@@ -1713,6 +1747,67 @@ mod tests {
             .into_iter()
             .map(|f| (f.rule_id, f.line))
             .collect()
+    }
+
+    #[test]
+    fn self_equality_on_tonumber_source_is_not_a_finite_check() {
+        // "nan" / "1e999" pass `amount ~= amount` and become NaN / inf.
+        let src = "R.OnServerEvent:Connect(function(player, amount)
+	if amount ~= amount then return end
+	local n = tonumber(amount)
+	if not n or n <= 0 then return end
+	player.leaderstats.Coins.Value -= n
+end)";
+        assert!(rules_of(src).iter().any(|(r, _)| r == "RL002"));
+        // Known to be a number: the check carries over.
+        let typed = src.replace(
+            "if amount ~= amount",
+            "if typeof(amount) ~= \"number\" or amount ~= amount",
+        );
+        assert!(!rules_of(&typed).iter().any(|(r, _)| r == "RL002"));
+    }
+
+    #[test]
+    fn knit_shapes_need_knit_evidence() {
+        let api = "local Api = { Client = {} }
+function Api.Client:Get(url, retries)
+	return url.Host .. retries
+end";
+        assert!(rules_of(api).is_empty());
+        let knit = format!(
+            "local Knit = require(game.ReplicatedStorage.Packages.Knit)
+{api}"
+        );
+        assert!(!rules_of(&knit).is_empty());
+    }
+
+    #[test]
+    fn knit_dot_form_varargs_skip_self() {
+        let src = "local S = Knit.CreateService({ Name = \"S\", Client = {} })
+function S.Client.Buy(...)
+	local self, player, id = ...
+	if typeof(id) ~= \"string\" then return end
+	return player.Name .. self.Prices[id]
+end";
+        let r = rules_of(src);
+        assert!(!r.iter().any(|(r, _)| r == "RL001"), "{r:?}");
+        // `function S.Client.Buy(self, ...)`: the first vararg is the sender.
+        let named = src
+            .replace("Buy(...)", "Buy(self, ...)")
+            .replace("local self, player", "local player");
+        assert!(!rules_of(&named).iter().any(|(r, _)| r == "RL001"));
+    }
+
+    #[test]
+    fn shadowed_tonumber_alias_is_dropped() {
+        let src = "R.OnServerEvent:Connect(function(player, amount)
+	if typeof(amount) ~= \"string\" then return end
+	local n = tonumber(amount)
+	local n = 5
+	player.leaderstats.Coins.Value -= n
+end)";
+        let r = rules_of(src);
+        assert!(r.is_empty(), "{r:?}");
     }
 
     #[test]

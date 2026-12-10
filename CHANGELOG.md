@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-10
+
+### Fixed
+- A NaN check on the source of a `tonumber` alias (`if amount ~= amount`) no
+  longer makes the alias finite unless the source is also checked to be a
+  number: the strings `"nan"` and `"1e999"` pass the check and `tonumber`
+  turns them into NaN / infinity. RL002 is reported on the alias again.
+- `*.server.lua(u)` files inside a folder named `client` (or another client
+  folder) are no longer skipped in heuristic mode (no project file,
+  `--no-project`, unmapped or shared mounts), as the 0.3.0 notes promised.
+- Knit shapes (`X.Client:Method`, `X.Client.Signal:Connect`) only count as
+  handlers in files that use Knit (a `Knit` name or a `CreateService` call).
+- Knit `.`-form methods that only take varargs
+  (`function S.Client.Buy(...) local self, player, id = ... end`) now skip
+  `self`: `player` is the sender, not a client argument.
+- A re-declared `tonumber` alias (`local n = tonumber(a); local n = 5`) is no
+  longer analysed as client data.
+- Rojo lookup matches Rojo: `default.project.jsonc` is found, `--project` /
+  `rojo_project` accept a directory, and project files may contain comments,
+  trailing commas and a UTF-8 BOM.
+- Rojo warnings show the same plain relative path as `rojo_projects` instead
+  of the Windows verbatim (`\\?\`) absolute path.
+
+### Documentation
+- README: Knit evidence rule, `tonumber` carry-over rule with the Luau source
+  reference, and the limitation that modules next to a server Script in a
+  `StarterPack` Tool are skipped.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added

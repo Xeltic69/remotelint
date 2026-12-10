@@ -152,3 +152,60 @@ fn missing_project_file_is_a_usage_error() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+const BAD_HANDLER: &str = "game.ReplicatedStorage.R.OnServerEvent:Connect(function(player, amount)\n\tplayer.leaderstats.Coins.Value += amount\nend)\n";
+
+fn temp_place(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("remotelint-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src/client")).unwrap();
+    std::fs::write(dir.join(".git"), "").unwrap();
+    std::fs::write(dir.join("src/client/X.server.lua"), BAD_HANDLER).unwrap();
+    std::fs::write(dir.join("src/client/Y.lua"), BAD_HANDLER).unwrap();
+    dir
+}
+
+#[test]
+fn server_scripts_in_client_folders_are_scanned_without_project() {
+    let dir = temp_place("heuristic");
+    let v = json_of(&["-f", "json", &dir.to_string_lossy()]);
+    assert_eq!(v["stats"]["files_scanned"], 1);
+    assert_eq!(v["stats"]["files_skipped_client"], 1);
+    assert_eq!(v["findings"][0]["path"], "src/client/X.server.lua");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jsonc_project_and_project_directory() {
+    let dir = temp_place("jsonc");
+    // JSONC (comments, trailing commas) with a BOM, as Rojo accepts it.
+    std::fs::write(
+        dir.join("default.project.jsonc"),
+        "\u{feff}{\n  // place\n  \"name\": \"p\",\n  \"tree\": {\n    \"$className\": \"DataModel\",\n    \"ServerScriptService\": { \"$path\": \"src/client\", },\n  },\n}\n",
+    )
+    .unwrap();
+    let root = dir.to_string_lossy().into_owned();
+    let v = json_of(&["-f", "json", &root]);
+    assert_eq!(v["stats"]["files_scanned"], 2, "{v}");
+    assert_eq!(v["rojo_projects"].as_array().unwrap().len(), 1);
+    // `--project <dir>` means the directory's default project file.
+    let v = json_of(&["-f", "json", "--project", &root, &root]);
+    assert_eq!(v["stats"]["files_scanned"], 2, "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn project_warnings_show_plain_paths() {
+    let dir = temp_place("warn");
+    std::fs::write(dir.join("default.project.json"), "{ not json").unwrap();
+    let v = json_of(&["-f", "json", &dir.to_string_lossy()]);
+    let w = v["warnings"][0].as_str().unwrap();
+    assert!(!w.contains(r"\?\") && !w.starts_with("//?/"), "{w}");
+    assert!(
+        w.contains("default.project.json: invalid Rojo project JSON"),
+        "{w}"
+    );
+    // Falls back to the name heuristics.
+    assert_eq!(v["stats"]["files_scanned"], 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
