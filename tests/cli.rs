@@ -153,6 +153,93 @@ fn missing_project_file_is_a_usage_error() {
     assert_eq!(out.status.code(), Some(2));
 }
 
+#[test]
+fn unusable_explicit_project_is_a_usage_error() {
+    let dir = temp_place("badproject");
+    let root = dir.to_string_lossy().into_owned();
+    for (name, text) in [
+        ("invalid.json", "{ not json"),
+        ("notree.project.json", "{ \"name\": \"p\" }"),
+        ("array.project.json", "[1, 2]"),
+    ] {
+        let file = dir.join(name);
+        std::fs::write(&file, text).unwrap();
+        let out = bin()
+            .args(["--project", &file.to_string_lossy(), &root])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{name}");
+        // The same file named in the config file.
+        std::fs::write(
+            dir.join("remotelint.toml"),
+            format!(
+                "rojo_project = {name:?}
+"
+            ),
+        )
+        .unwrap();
+        let out = bin()
+            .args([
+                "--config",
+                &dir.join("remotelint.toml").to_string_lossy(),
+                &root,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "config {name}");
+    }
+    // A config `rojo_project` that does not exist is an error too.
+    std::fs::write(
+        dir.join("remotelint.toml"),
+        "rojo_project = \"nope.json\"
+",
+    )
+    .unwrap();
+    let out = bin()
+        .args([
+            "--config",
+            &dir.join("remotelint.toml").to_string_lossy(),
+            &root,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_rojo_project_is_relative_to_the_config_file() {
+    let dir = temp_place("cfgrel");
+    std::fs::write(
+        dir.join("place.project.json"),
+        "{ \"name\": \"p\", \"tree\": { \"$className\": \"DataModel\", \"ServerScriptService\": { \"$path\": \"src/client\" } } }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("remotelint.toml"),
+        "rojo_project = \"place.project.json\"
+",
+    )
+    .unwrap();
+    // Run from another directory: the path is resolved against the config's folder.
+    let out = bin()
+        .current_dir(std::env::temp_dir())
+        .args([
+            "-f",
+            "json",
+            "--config",
+            &dir.join("remotelint.toml").to_string_lossy(),
+            &dir.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.code().is_some_and(|c| c < 2), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["stats"]["files_scanned"], 2, "{v}");
+    assert!(v["warnings"].as_array().unwrap().is_empty(), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const BAD_HANDLER: &str = "game.ReplicatedStorage.R.OnServerEvent:Connect(function(player, amount)\n\tplayer.leaderstats.Coins.Value += amount\nend)\n";
 
 fn temp_place(name: &str) -> std::path::PathBuf {

@@ -107,6 +107,18 @@ fn run(cli: Cli) -> Result<bool, String> {
     if cli.no_project {
         cfg.ignore_rojo_project = true;
     }
+    // An explicitly named project file (`--project` or `rojo_project`) that is
+    // missing or unusable is an error, not a silent fallback to the name
+    // heuristics. An unusable auto-detected default project file only warns.
+    if !cfg.ignore_rojo_project
+        && let Some(f) = &cfg.rojo_project
+    {
+        let path = std::path::Path::new(f);
+        let Some(file) = remotelint::rojo::locate(path) else {
+            return Err(format!("Rojo project not found: {}", path.display()));
+        };
+        remotelint::rojo::RojoProject::load(&file)?;
+    }
     for p in &cli.paths {
         if !p.exists() {
             return Err(format!("path not found: {}", p.display()));

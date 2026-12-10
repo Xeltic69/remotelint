@@ -11,7 +11,7 @@ DataStore, purchase and position sinks, costly handlers without a rate limit,
 and server-side `InvokeClient`. It is a Rust library and CLI with text, JSON
 and SARIF 2.1.0 output, so findings show up in GitHub code scanning.
 
-Status: **alpha** (v0.3.1). Heuristic, syntactic analysis; see
+Status: **alpha** (v0.3.2). Heuristic, syntactic analysis; see
 [Limitations](#limitations) and the [real-world check](#tested-against).
 
 ## Why this exists / what exists already
@@ -37,7 +37,7 @@ remotelint fills the gap with a small CI-friendly static check. It complements
 From GitHub (not published to crates.io):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.3.1
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.3.2
 ```
 
 As a library:
@@ -121,14 +121,22 @@ client-controlled.
 * `local n = tonumber(amount)` (or `tonumber(amount) or 0`) makes `n` a
   client-derived number: tonumber checks the type but `tonumber("nan")` is
   NaN, so `n` needs its own NaN check (RL002) and bounds before sinks (RL004).
-  A bounds check on `amount` carries over to `n` (comparing a string with a
-  number throws). A NaN check on `amount` only carries over when `amount` is
+  A bounds check on the value of `amount` (`amount > 5`, `math.clamp`, a
+  table lookup, a number validator such as `t.number`) carries over to `n`
+  (comparing a string with a number throws); a length check (`#amount > 5`,
+  `string.len`) or a non-number validator (`t.string`) does not: `"-9999"` is
+  five characters. A NaN check on `amount` only carries over when `amount` is
   also checked to be a number (`typeof(amount) == "number"`): the strings
   `"nan"` and `"1e999"` pass `amount ~= amount`, and Luau's `tonumber` parses
   them with `strtod` (`luai_str2num` in
   [lnumutils.h](https://github.com/luau-lang/luau/blob/master/VM/src/lnumutils.h),
   used by `luaO_str2d`)
-  into NaN and infinity. A later `local n = ...` re-declaration ends the alias.
+  into NaN and infinity. `tonumber(amount, base)` with a literal base other
+  than 10 parses digits with `strtoull` (`luaB_tonumber` in
+  [lbaselib.cpp](https://github.com/luau-lang/luau/blob/master/VM/src/lbaselib.cpp))
+  and is treated as finite. A later `local n = ...` re-declaration ends the
+  alias; an alias declared inside an `if`/`do`/loop block whose name is also
+  used outside that block is not tracked.
 
 ## Suppression and configuration
 
@@ -163,7 +171,11 @@ With a Rojo project file, the folder mapping comes from the project
 `DEFAULT_PROJECT_NAMES`) in the scanned folder or one of its parents (up to
 the repository root), or the file given with `--project <file>` /
 `rojo_project = "..."` (a directory means its default project file, as in
-Rojo). Like Rojo, comments and trailing commas (JSONC) are accepted. Each `$path` (string or `{ "optional": "..." }`) is
+Rojo; in a config file a relative path is resolved against the config file's
+folder). A project file named with `--project` or `rojo_project` that is
+missing or unusable (invalid JSON, no `tree`) is an error (exit code 2); an
+unusable auto-detected `default.project.json` only gives a warning and the
+scan falls back to the folder-name heuristics. Like Rojo, comments and trailing commas (JSONC) are accepted. Each `$path` (string or `{ "optional": "..." }`) is
 classified by the service it is mounted under:
 
 | Mounted under | Treatment |
@@ -272,7 +284,14 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
   is assumed to rate-limit, and a schema-like argument (table, call or
   schema-named value) is assumed to validate everything; a call next to a name
   counts, so `wrap(guard(fn, 1), cooldown)` is read as having a schema.
-* Knit: client methods and `Client.<Signal>:Connect` listeners are analysed;
+* Knit: client methods and `Client.<Signal>:Connect` listeners are analysed
+  when the service is a name or field path (`self.Client`,
+  `ShopService.Client`, `self.MatchService.Client`), not an instance path
+  rooted at `workspace`, `game` or `script` or going through `.Parent`
+  (`workspace.Client.Touched`); a local holding an instance
+  (`local f = workspace.F; f.Client.Touched:Connect(...)`) in a file that uses
+  Knit is still read as a Knit signal. An alias of the client table
+  (`local C = S.Client; function C:Buy(player, id)`) is not followed;
   Knit middleware (`Middleware = { Inbound = ... }`) is not modelled, so
   validation done there is invisible. Other remote libraries with their own
   declaration syntax (Net, BridgeNet2, Red, Blink, ...) are not understood yet.

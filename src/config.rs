@@ -28,7 +28,8 @@ pub struct Config {
     pub include_client: bool,
     /// Rojo project file used to classify client/server folders. Default:
     /// `default.project.json` in the scanned root or its ancestors (up to the
-    /// repository root).
+    /// repository root). In a config file a relative path is resolved against
+    /// the config file's folder ([`Config::from_file`]).
     pub rojo_project: Option<String>,
     /// Do not read any Rojo project file; use folder-name heuristics only.
     pub ignore_rojo_project: bool,
@@ -51,10 +52,20 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Read a config file. A relative `rojo_project` is resolved against the
+    /// folder containing the config file, not the current directory.
     pub fn from_file(path: &Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        Config::from_toml_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+        let mut cfg =
+            Config::from_toml_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let (Some(project), Some(dir)) = (&cfg.rojo_project, path.parent())
+            && Path::new(project).is_relative()
+            && !dir.as_os_str().is_empty()
+        {
+            cfg.rojo_project = Some(dir.join(project).to_string_lossy().into_owned());
+        }
+        Ok(cfg)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -145,6 +156,38 @@ unvalidated-argument = "error"
         assert!(cfg.is_validator("Shared.isValidItem"));
         assert!(!cfg.is_validator("Other.number"));
         assert!(cfg.is_rate_limiter("RateLimit.check"));
+    }
+
+    #[test]
+    fn rojo_project_is_relative_to_the_config_file() {
+        let dir = std::env::temp_dir().join(format!("remotelint-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("remotelint.toml");
+        std::fs::write(
+            &file,
+            "rojo_project = \"place.project.json\"
+",
+        )
+        .unwrap();
+        let cfg = Config::from_file(&file).unwrap();
+        assert_eq!(
+            cfg.rojo_project.as_deref().map(Path::new),
+            Some(dir.join("place.project.json").as_path())
+        );
+        // Absolute paths are kept.
+        let abs = dir.join("abs.project.json");
+        let toml = format!(
+            "rojo_project = {:?}
+",
+            abs.to_string_lossy()
+        );
+        std::fs::write(&file, toml).unwrap();
+        let cfg = Config::from_file(&file).unwrap();
+        assert_eq!(
+            cfg.rojo_project.as_deref().map(Path::new),
+            Some(abs.as_path())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

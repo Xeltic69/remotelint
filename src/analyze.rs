@@ -8,7 +8,7 @@ use crate::config::{Config, RuleSetting, last_segment};
 use crate::rules::{Level, find_rule};
 use full_moon::LuaVersion;
 use full_moon::ast::{
-    Assignment, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall,
+    Assignment, Block, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall,
     FunctionDeclaration, GenericFor, Index, LocalAssignment, LocalFunction, NumericFor, Parameter,
     Prefix, Suffix, Var,
 };
@@ -314,13 +314,25 @@ struct HandlerSite {
 }
 
 /// `Service.Client` prefix of a Knit client member path (`a.Client.b` → true).
+/// The service is a name or a field path (`self`, `ShopService`,
+/// `self.MatchService`); instance paths rooted at `workspace`, `game` or
+/// `script`, or going through `.Parent`, are not Knit services.
 fn knit_client_member(path: &str) -> Option<(&str, &str)> {
     let (head, member) = path.rsplit_once(['.', ':'])?;
-    let ok = head.ends_with(".Client")
-        && !member.is_empty()
-        && member
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let service = head.strip_suffix(".Client")?;
+    let mut segments = service.split('.');
+    let root = segments.next().unwrap_or("");
+    let ok =
+        service.split('.').all(|seg| {
+            !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }) && !matches!(
+            root,
+            "workspace" | "Workspace" | "game" | "script" | "plugin" | "shared" | "_G"
+        ) && !segments.any(|seg| seg == "Parent")
+            && !member.is_empty()
+            && member
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
     ok.then_some((head, member))
 }
 
@@ -676,6 +688,11 @@ struct Facts {
     number_checked: bool,
     finite: bool,
     bounded: bool,
+    /// The value itself is range-limited (`p > 5`, `math.clamp(p, ..)`, a
+    /// lookup, a number validator), not only its length (`#p > 5`) or a
+    /// non-number validator (`t.string(p)`). Only this kind of bound carries
+    /// over to `tonumber(p)`.
+    value_bounded: bool,
     owned: bool,
     instance_evidence: bool,
     direct_use: Option<(Pos, &'static str)>,
@@ -710,6 +727,15 @@ struct HandlerAnalysis<'c> {
     /// Positions of `T[p]` reads, and of `T[p] = v` writes (writes are not lookups).
     lookups: Vec<(String, Pos)>,
     key_writes: HashSet<Pos>,
+}
+
+/// `t` library checks that only pass numbers: `t.number`, `t.integer`,
+/// `t.numberMin`, `t.numberConstrained`, ... Other `t` checks (`t.string`,
+/// combinators such as `t.union`) say nothing about `tonumber(p)`.
+fn t_checks_number(callee: &str) -> bool {
+    callee
+        .strip_prefix("t.")
+        .is_some_and(|n| n.starts_with("number") || n.starts_with("integer"))
 }
 
 fn validator_by_name(last: &str) -> bool {
@@ -784,12 +810,22 @@ impl<'c> HandlerAnalysis<'c> {
     }
 
     fn validate_fully(&mut self, p: &str) {
+        self.validate_as(p, true);
+    }
+
+    /// A passing validator. `number` is false for validators known to check
+    /// for a non-number type (`t.string`): the argument itself is then still
+    /// considered validated, but nothing carries over to `tonumber(p)`.
+    fn validate_as(&mut self, p: &str, number: bool) {
         let f = self.f(p);
         f.typed = true;
-        f.number_checked = true;
         f.finite = true;
         f.bounded = true;
         f.owned = true;
+        if number {
+            f.number_checked = true;
+            f.value_bounded = true;
+        }
     }
 
     fn sink(&mut self, param: &str, sink: &str, pos: Pos, cond: SinkCond, level: Option<Level>) {
@@ -998,11 +1034,16 @@ impl Visitor for HandlerAnalysis<'_> {
                         f.number_typed = true;
                     }
                     "math.isfinite" => self.f(p).finite = true,
-                    "math.clamp" | "math.min" | "math.max" => self.f(p).bounded = true,
+                    "math.clamp" | "math.min" | "math.max" => {
+                        let direct = direct_args.contains(p);
+                        let f = self.f(p);
+                        f.bounded = true;
+                        f.value_bounded |= direct;
+                    }
                     _ => {}
                 }
                 if is_t_lib || is_validator {
-                    self.validate_fully(p);
+                    self.validate_as(p, is_validator || t_checks_number(&call.callee));
                 }
                 if OWNERSHIP_METHODS.contains(&last.as_str()) {
                     self.f(p).owned = true;
@@ -1111,8 +1152,12 @@ impl Visitor for HandlerAnalysis<'_> {
                     }
                     "<" | ">" | "<=" | ">=" => {
                         for (side, other) in sides {
+                            let direct = self.param_of(side);
                             for p in self.params_in(side) {
                                 self.f(&p).bounded = true;
+                                if direct.as_deref() == Some(p.as_str()) {
+                                    self.f(&p).value_bounded = true;
+                                }
                                 if compact(other).contains("math.huge") {
                                     self.f(&p).finite = true;
                                 }
@@ -1138,7 +1183,9 @@ impl Visitor for HandlerAnalysis<'_> {
                             let other_text = compact(other);
                             let side_is_type_call = matches!(strip(side), Expression::FunctionCall(fc)
                                 if matches!(compact(fc.prefix()).as_str(), "typeof" | "type"));
+                            let direct = self.param_of(side);
                             for p in ps {
+                                let is_direct = direct.as_deref() == Some(p.as_str());
                                 match literal(other) {
                                     Some(Literal::Nil) => {}
                                     Some(Literal::Str(s)) => {
@@ -1153,12 +1200,14 @@ impl Visitor for HandlerAnalysis<'_> {
                                             }
                                         } else {
                                             f.bounded = true;
+                                            f.value_bounded |= is_direct;
                                         }
                                     }
                                     Some(Literal::Other) => {
                                         let f = self.f(&p);
                                         f.typed = true;
                                         f.bounded = true;
+                                        f.value_bounded |= is_direct;
                                     }
                                     None => {
                                         let f = self.f(&p);
@@ -1169,6 +1218,7 @@ impl Visitor for HandlerAnalysis<'_> {
                                         } else {
                                             f.owned = true;
                                             f.bounded = true;
+                                            f.value_bounded |= is_direct;
                                         }
                                     }
                                 }
@@ -1410,10 +1460,38 @@ fn resolve_target<'d>(
 #[derive(Default)]
 struct VarargLocals {
     found: Vec<(String, usize)>,
-    /// `(alias, source)` for `local alias = tonumber(source)` (optionally
-    /// followed by `or default`).
-    tonumber_aliases: Vec<(String, String)>,
+    /// `local alias = tonumber(source)` (optionally followed by `or default`).
+    tonumber_aliases: Vec<TonumberAlias>,
     depth: usize,
+    /// Byte ranges of the blocks being visited (the handler body first).
+    blocks: Vec<Option<(usize, usize)>>,
+}
+
+struct TonumberAlias {
+    alias: String,
+    source: String,
+    /// `tonumber(s, base)` with a literal base other than 10 parses digits
+    /// with `strtoull` (Luau `luaB_tonumber`), so it never returns NaN/inf.
+    finite: bool,
+    /// Byte range of the nested block (`if`/`do`/loop body) declaring the
+    /// alias; `None` for the handler's top-level block.
+    scope: Option<(usize, usize)>,
+}
+
+/// Whether `name` is referenced as a variable in `node` outside `[start, end)`.
+fn name_used_outside(node: &impl Node, name: &str, (start, end): (usize, usize)) -> bool {
+    let mut prev_is_access = false;
+    for t in node.tokens() {
+        let text = t.token().to_string();
+        if !prev_is_access && ident(t) == Some(name) {
+            let b = t.token().start_position().bytes();
+            if b < start || b >= end {
+                return true;
+            }
+        }
+        prev_is_access = text == "." || text == ":";
+    }
+    false
 }
 
 /// Arguments of a single plain call `name(args)`.
@@ -1448,14 +1526,19 @@ fn select_varargs(e: &Expression) -> Option<usize> {
 }
 
 /// `source` of `tonumber(source)`, `tonumber(source, base)` or
-/// `tonumber(source) or default`.
-fn tonumber_source(e: &Expression) -> Option<String> {
+/// `tonumber(source) or default`, and whether the result is always finite
+/// (a literal base other than 10).
+fn tonumber_source(e: &Expression) -> Option<(String, bool)> {
     let e = match strip(e) {
         Expression::BinaryOperator { lhs, binop, .. } if compact(binop) == "or" => lhs.as_ref(),
         other => other,
     };
     let args = plain_call_args(e, "tonumber")?;
-    as_name(args.first()?).map(str::to_string)
+    let finite = args.get(1).is_some_and(|b| match strip(b) {
+        Expression::Number(t) => t.token().to_string().parse::<f64>().ok() != Some(10.0),
+        _ => false,
+    });
+    as_name(args.first()?).map(|n| (n.to_string(), finite))
 }
 
 impl Visitor for VarargLocals {
@@ -1467,6 +1550,15 @@ impl Visitor for VarargLocals {
         self.depth -= 1;
     }
 
+    fn visit_block(&mut self, b: &Block) {
+        let range = b.range().map(|(s, e)| (s.bytes(), e.bytes()));
+        self.blocks.push(range);
+    }
+
+    fn visit_block_end(&mut self, _: &Block) {
+        self.blocks.pop();
+    }
+
     fn visit_local_assignment(&mut self, la: &LocalAssignment) {
         if self.depth > 0 {
             return;
@@ -1474,11 +1566,22 @@ impl Visitor for VarargLocals {
         let names: Vec<Option<&str>> = la.names().iter().map(ident).collect();
         // A re-declaration ends an earlier `tonumber` alias of the same name.
         self.tonumber_aliases
-            .retain(|(alias, _)| !names.contains(&Some(alias.as_str())));
+            .retain(|a| !names.contains(&Some(a.alias.as_str())));
         let n_exprs = la.expressions().len();
+        let scope = if self.blocks.len() > 1 {
+            self.blocks.last().copied().flatten()
+        } else {
+            None
+        };
         for (i, e) in la.expressions().iter().enumerate() {
-            if let (Some(Some(alias)), Some(src)) = (names.get(i), tonumber_source(e)) {
-                self.tonumber_aliases.push((alias.to_string(), src));
+            if let (Some(Some(alias)), Some((source, finite))) = (names.get(i), tonumber_source(e))
+            {
+                self.tonumber_aliases.push(TonumberAlias {
+                    alias: alias.to_string(),
+                    source,
+                    finite,
+                    scope,
+                });
                 continue;
             }
             let start = if is_varargs(e) {
@@ -1554,41 +1657,37 @@ fn analyze_handler(
 
     // `local n = tonumber(amount)`: `n` is a client-derived number. tonumber
     // checks the type but not NaN/infinity (`tonumber("nan")` is NaN).
-    let mut aliases: Vec<(String, String)> = Vec::new();
-    for (alias, src) in varargs.tonumber_aliases {
-        if params.contains(&src)
-            && !alias.starts_with('_')
-            && !params.contains(&alias)
-            && sender.as_deref() != Some(alias.as_str())
+    // An alias declared in a nested block whose name is also used outside
+    // that block is ambiguous (the outside uses are another variable or a
+    // global); it is dropped rather than misattributed.
+    let mut aliases: Vec<TonumberAlias> = Vec::new();
+    for a in varargs.tonumber_aliases {
+        if params.contains(&a.source)
+            && !a.alias.starts_with('_')
+            && !params.contains(&a.alias)
+            && sender.as_deref() != Some(a.alias.as_str())
+            && !a
+                .scope
+                .is_some_and(|r| name_used_outside(body.block(), &a.alias, r))
         {
-            params.push(alias.clone());
-            aliases.push((alias, src));
+            params.push(a.alias.clone());
+            aliases.push(a);
         }
     }
 
     let mut ha = HandlerAnalysis::new(cfg, sender, params);
-    for (alias, _) in &aliases {
-        let f = ha.f(alias);
+    for a in &aliases {
+        let f = ha.f(&a.alias);
         f.typed = true;
         f.number_typed = true;
+        f.finite |= a.finite;
     }
     body.visit(&mut ha);
-    // A bounded source makes the alias bounded too (comparing a string with a
-    // number throws). A finite check on the source only carries over when the
-    // source is known to be a number: `amount ~= amount` passes for the strings
-    // "nan" or "1e999", which `tonumber` (strtod) turns into NaN or infinity.
-    for (alias, src) in &aliases {
-        let s = &ha.facts[src];
-        let (finite, bounded) = (s.finite && s.number_checked, s.bounded);
-        let f = ha.f(alias);
-        f.finite |= finite;
-        f.bounded |= bounded;
-    }
     let origin = |p: &str| -> String {
         aliases
             .iter()
-            .find(|(a, _)| a == p)
-            .map(|(_, src)| format!(" (`tonumber({src})`)"))
+            .find(|a| a.alias == p)
+            .map(|a| format!(" (`tonumber({})`)", a.source))
             .unwrap_or_default()
     };
     if wrap.wrapped {
@@ -1615,7 +1714,21 @@ fn analyze_handler(
             let f = ha.f(&p);
             f.typed = true;
             f.bounded = true;
+            f.value_bounded = true;
         }
+    }
+    // A bound on the source value makes the alias bounded too (comparing a
+    // string with a number throws); a length check (`#amount > 5`) or a
+    // non-number validator (`t.string`) does not: "-9999" is five characters.
+    // A finite check on the source only carries over when the source is known
+    // to be a number: `amount ~= amount` passes for the strings "nan" or
+    // "1e999", which `tonumber` (strtod) turns into NaN or infinity.
+    for a in &aliases {
+        let s = &ha.facts[&a.source];
+        let (finite, bounded) = (s.finite && s.number_checked, s.value_bounded);
+        let f = ha.f(&a.alias);
+        f.finite |= finite;
+        f.bounded |= bounded;
     }
 
     let remote = Some(site.remote.clone());
@@ -1796,6 +1909,106 @@ end";
             .replace("Buy(...)", "Buy(self, ...)")
             .replace("local self, player", "local player");
         assert!(!rules_of(&named).iter().any(|(r, _)| r == "RL001"));
+    }
+
+    fn alias_rules(src: &str) -> Vec<String> {
+        lint_source(src, "t.server.luau", &Config::default())
+            .unwrap()
+            .findings
+            .into_iter()
+            .filter(|f| f.param.as_deref() == Some("n"))
+            .map(|f| f.rule_id)
+            .collect()
+    }
+
+    const ALIAS_SINK: &str = "R.OnServerEvent:Connect(function(player, amount)
+	CHECK
+	local n = tonumber(amount)
+	if not n then return end
+	player.leaderstats.Coins.Value -= n
+end)";
+
+    #[test]
+    fn length_check_on_source_does_not_bound_alias() {
+        // "-9999" is five characters: `-= n` then adds 9999 coins.
+        for check in [
+            "if typeof(amount) ~= \"string\" or #amount > 5 then return end",
+            "if typeof(amount) ~= \"string\" or string.len(amount) > 5 then return end",
+            "if typeof(amount) ~= \"string\" or amount:len() > 5 then return end",
+        ] {
+            let r = alias_rules(&ALIAS_SINK.replace("CHECK", check));
+            assert!(r.contains(&"RL004".to_string()), "{check}: {r:?}");
+        }
+        // A bound on the value itself still carries over.
+        let r = alias_rules(&ALIAS_SINK.replace(
+            "CHECK",
+            "if typeof(amount) ~= \"number\" or amount ~= amount or amount < 1 or amount > 5 then return end",
+        ));
+        assert!(r.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn non_number_validator_on_source_does_not_carry_over() {
+        // "nan", "1e999" and "-1e9" all pass t.string.
+        let r =
+            alias_rules(&ALIAS_SINK.replace("CHECK", "if not t.string(amount) then return end"));
+        assert!(r.contains(&"RL002".to_string()), "{r:?}");
+        assert!(r.contains(&"RL004".to_string()), "{r:?}");
+        // A number validator does carry over.
+        let r =
+            alias_rules(&ALIAS_SINK.replace("CHECK", "if not t.number(amount) then return end"));
+        assert!(r.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn out_of_scope_alias_is_not_tracked() {
+        let src = "R.OnServerEvent:Connect(function(player, amount)
+	if amount then local n = tonumber(amount) end
+	player.leaderstats.Coins.Value -= n
+end)";
+        let r = alias_rules(src);
+        assert!(r.is_empty(), "{r:?}");
+        // Used inside its own block: still tracked.
+        let inside = "R.OnServerEvent:Connect(function(player, amount)
+	if amount then
+		local n = tonumber(amount)
+		if not n then return end
+		player.leaderstats.Coins.Value -= n
+	end
+end)";
+        let r = alias_rules(inside);
+        assert!(r.contains(&"RL004".to_string()), "{r:?}");
+    }
+
+    #[test]
+    fn tonumber_with_non_decimal_base_is_finite() {
+        let hex = ALIAS_SINK
+            .replace("CHECK", "")
+            .replace("tonumber(amount)", "tonumber(amount, 16)");
+        let r = alias_rules(&hex);
+        assert!(!r.contains(&"RL002".to_string()), "{r:?}");
+        assert!(r.contains(&"RL004".to_string()), "{r:?}");
+        let dec = hex.replace("tonumber(amount, 16)", "tonumber(amount, 10)");
+        assert!(alias_rules(&dec).contains(&"RL002".to_string()));
+    }
+
+    #[test]
+    fn instance_named_client_is_not_a_knit_signal() {
+        let src = "local Knit = require(game.ReplicatedStorage.Packages.Knit)
+workspace.Client.Touched:Connect(function(hit)
+	hit.Parent:Destroy()
+end)
+script.Parent.Client.Touched:Connect(function(hit)
+	hit.Parent:Destroy()
+end)";
+        let r = lint_source(src, "t.server.luau", &Config::default()).unwrap();
+        assert_eq!(r.handlers, 0, "{:?}", r.findings);
+        assert!(knit_client_member("self.Client.Bought").is_some());
+        assert!(knit_client_member("ShopService.Client:Buy").is_some());
+        assert!(knit_client_member("self.MatchService.Client.MatchEnded").is_some());
+        assert!(knit_client_member("workspace.Client.Touched").is_none());
+        assert!(knit_client_member("game.Workspace.Client.Touched").is_none());
+        assert!(knit_client_member("model.Parent.Client.Touched").is_none());
     }
 
     #[test]

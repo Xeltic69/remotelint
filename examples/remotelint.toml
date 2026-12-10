@@ -22,6 +22,8 @@ include_client = false
 # the repository root). Paths mounted under StarterPlayer, StarterGui,
 # StarterPack or ReplicatedFirst are skipped; ServerScriptService and
 # ServerStorage are always scanned.
+# A relative path is resolved against this file's folder. A missing or invalid
+# project file named here is an error (exit code 2).
 # rojo_project = "place.project.json"
 # ignore_rojo_project = false
 

@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-10
+
+### Fixed
+- A length check on the source of a `tonumber` alias (`#amount > 5`,
+  `string.len(amount) > 5`) no longer bounds the alias: `"-9999"` is five
+  characters. Only bounds on the source value (`amount > 5`, `math.clamp`,
+  lookups, number validators) carry over. RL004 is reported on the alias again.
+- A non-number `t` validator on the source (`t.string(amount)`) no longer makes
+  the alias finite and bounded; RL002 and RL004 are reported on it. `t.number*`
+  and `t.integer` checks still carry over.
+- A `tonumber` alias declared inside an `if`/`do`/loop block is no longer
+  tracked when its name is also used outside that block (false RL002/RL004 on
+  an unrelated variable).
+- `tonumber(s, base)` with a literal base other than 10 is treated as finite
+  (Luau parses it with `strtoull`); no RL002 on such aliases.
+- Instance paths rooted at `workspace`, `game` or `script`, or going through
+  `.Parent` (`workspace.Client.Touched`, `script.Parent.Client.X`), are no
+  longer analysed as Knit client members.
+- A project file named with `--project` or `rojo_project` that is invalid
+  (bad JSON, no `tree`, not an object) or missing is now an error (exit code 2)
+  instead of a warning with a silent fallback to the name heuristics.
+- `rojo_project` in a config file is resolved against the config file's folder,
+  not the current directory.
+- `examples/github-actions-sarif.yml` installs the current release.
+
 ## [0.3.1] - 2026-12-10
 
 ### Fixed
