@@ -1,0 +1,27 @@
+{
+  "findings": [
+    {
+      "column": 1,
+      "level": "note",
+      "line": 9,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
+      "level": "error",
+      "line": 11,
+      "param": "slot",
+      "rule": "RL004"
+    },
+    {
+      "column": 6,
+      "level": "warning",
+      "line": 15,
+      "param": "tool",
+      "rule": "RL003"
+    }
+  ],
+  "handlers": 3,
+  "unresolved_handlers": 0
+}

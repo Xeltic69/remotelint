@@ -7,6 +7,31 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Server listeners of networking libraries are analysed as handlers
+  ([docs/libraries.md](docs/libraries.md), checked against each library's
+  source): ByteNet `packets.x.listen(function(data, player))` (the Player is
+  the **second** parameter), generated Blink/Zap server modules
+  (`Net.X.On(fn)`, `Net.X.SetCallback(fn)` and their camelCase/snake_case
+  forms), Packet (Suphi) `OnServerEvent`/`OnServerInvoke`, Red 2.0
+  `Event:Server():On(fn)`, BridgeNet2 `ServerBridge`/`ReferenceBridge`
+  `:Connect`/`:Once`/`.OnServerInvoke`, Warp 1.0 `Warp.Server("X"):Connect` and
+  1.1 `Warp.Server().Connect("X", fn)`, RbxUtil Net `Net:Connect`/
+  `ConnectUnreliable`/`Handle` and RbxUtil Comm `BindFunction` and
+  `CreateSignal(...):Connect`. Messages name the library
+  (`... of the BridgeNet2 handler for ...`).
+- Schema-typed libraries (ByteNet, Blink, Zap, Packet; Red through its
+  Validate function): RL001 is not reported for their arguments; RL002 is
+  not reported either because the schema is not read (float fields can
+  still be NaN); RL003 and RL004 are unchanged.
+- Calls that also register client listeners (`Net:Connect`, ByteNet
+  `listen`, Blink/Zap `On`, `ReferenceBridge`) only count in files without
+  client evidence (`LocalPlayer`, `FireServer`, `InvokeServer`,
+  `OnClientEvent`, `OnClientInvoke`); generic shapes (`x.listen(fn)` without
+  a `ByteNet` name, `.On(fn)` on a module whose require path does not
+  contain `server`) need a player-like parameter name. BridgeNet2
+  `bridge:RateLimit(n)` counts as a rate limit for RL005.
+- Golden vectors `tests/vectors/lib_*.luau` per library, with negative
+  cases (look-alike objects, client code).
 - Roblox place and model files are scanned directly, for Studio-only
   projects without Rojo: `remotelint MyGame.rbxl`. Binary `.rbxl` / `.rbxm`
   and XML `.rbxlx` / `.rbxmx` (format detected from the content), decoded

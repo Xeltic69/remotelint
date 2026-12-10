@@ -10,7 +10,9 @@
 
 remotelint parses the Luau code of a Roblox project (a Rojo folder or a
 Studio place/model file such as `MyGame.rbxl`), finds every
-`OnServerEvent` / `OnServerInvoke` handler and reports the classic remote
+`OnServerEvent` / `OnServerInvoke` handler (also Knit services and the
+server listeners of networking libraries such as Blink, Zap, ByteNet,
+BridgeNet2, Warp and RbxUtil Net/Comm) and reports the classic remote
 exploits before they ship: client arguments used without a type check, numbers
 without a NaN/infinity check, client-supplied Instances modified without an
 ownership check, client values flowing into damage, health, currency,
@@ -150,6 +152,28 @@ IDs are stable and never reused. Rule names are accepted wherever IDs are.
 
 The first parameter is the sending Player; all later named parameters are
 client-controlled.
+
+* Networking libraries (details, source links and what is assumed:
+  [docs/libraries.md](docs/libraries.md)):
+
+  | Library | Server shape recognised | Player | Typed |
+  |---|---|---|---|
+  | [ByteNet](https://github.com/ffrostfall/ByteNet) | `packets.x.listen(function(data, player))` | **2nd** | yes |
+  | [Blink](https://github.com/1Axen/blink) | `Net.X.On(function(Player, ...))` | 1st | yes |
+  | [Zap](https://github.com/red-blox/zap) | `Net.X.SetCallback(fn)`, `Net.X.On(fn)` | 1st | yes |
+  | [Packet](https://devforum.roblox.com/t/packet-networking-library/3573907) | `packet.OnServerEvent:Connect(fn)`, `.OnServerInvoke` | 1st | yes |
+  | [Red](https://github.com/red-blox/Red) 2.0 | `Event:Server():On(fn)` | 1st | Validate fn |
+  | [BridgeNet2](https://github.com/ffrostfall/BridgeNet2) | `ServerBridge(n):Connect(fn)`, `.OnServerInvoke` | 1st | no |
+  | [Warp](https://github.com/imezx/Warp) | `Warp.Server("X"):Connect(fn)`, `Warp.Server().Connect("X", fn)` | 1st | no |
+  | [Net](https://github.com/Sleitnick/RbxUtil) (RbxUtil) | `Net:Connect("X", fn)`, `Net:Handle("X", fn)` | 1st | no |
+  | [Comm](https://github.com/Sleitnick/RbxUtil) (RbxUtil) | `comm:BindFunction("X", fn)`, `comm:CreateSignal("X"):Connect(fn)` | 1st | no |
+
+  For typed libraries the deserializer enforces the declared types, so RL001
+  is not reported; RL002 is not reported either (remotelint does not read
+  the schema; float fields can still be NaN or infinity), while RL003 and
+  RL004 stay. Calls that also register client listeners (`Net:Connect`,
+  ByteNet `listen`, Blink/Zap `On`) are skipped in files with client
+  evidence (`LocalPlayer`, `FireServer`, ...).
 
 * Handlers wrapped in a call are analysed too:
   `:Connect(RateLimit.wrap(function ... end))`, `:Connect(guard(onBuy, 1))`,
@@ -430,6 +454,13 @@ Place files (unreleased): the 17 local corpora give identical Luau results;
 without error and give one finding (correct, low impact) and one documented
 miss; see the [real-world check](docs/real-world-check.md#place-and-model-files-unreleased-2026-12-10).
 
+Networking libraries (unreleased): the 17 local corpora give identical
+results; on four public repositories that use Blink, ByteNet, Comm and
+BridgeNet2, 42 previously invisible library handlers are analysed (0 new
+findings; one documented miss: a BridgeNet2 currency handler that forwards
+its argument to another function); see the
+[real-world check](docs/real-world-check.md#networking-libraries-unreleased-2026-12-11).
+
 Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
 [`tests/vectors/`](tests/vectors) (plain data files, reusable by ports).
 
@@ -455,8 +486,13 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
   Knit is still read as a Knit signal. An alias of the client table
   (`local C = S.Client; function C:Buy(player, id)`) is not followed;
   Knit middleware (`Middleware = { Inbound = ... }`) is not modelled, so
-  validation done there is invisible. Other remote libraries with their own
-  declaration syntax (Net, BridgeNet2, Red, Blink, ...) are not understood yet.
+  validation done there is invisible.
+* Networking libraries ([docs/libraries.md](docs/libraries.md)): BridgeNet2,
+  Warp and Comm objects must be created in the scanned file; library
+  middleware, Warp schemas and IDL/schema ranges are not read, so float
+  fields of typed libraries are not checked for NaN (RL002) and `unknown`/`Any`
+  fields are taken as typed. Packet handlers are recognised by a
+  `Packet(...)` object or a required module whose name contains `packet`.
 * Validator detection uses names (`isValid*`, `check*`, `t.*`, config list);
   a function named `checkSomething` that does not validate silences findings.
 * `t` library calls are trusted as complete validation (including NaN).
@@ -480,7 +516,8 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
 ## Assumptions
 
 * The first handler parameter is the sending Player (true for `OnServerEvent`
-  and `OnServerInvoke`).
+  and `OnServerInvoke`), except for ByteNet listeners, which receive
+  `(data, player)`.
 * Instance-only members (`Parent`, `FindFirstChild`, `GetAttribute`,
   modifying methods, ...) are taken as evidence that a value is an Instance.
 * Equality with a non-literal value is taken as an identity/ownership check.

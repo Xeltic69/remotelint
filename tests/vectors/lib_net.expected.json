@@ -1,0 +1,48 @@
+{
+  "findings": [
+    {
+      "column": 1,
+      "level": "note",
+      "line": 6,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 8,
+      "level": "warning",
+      "line": 7,
+      "param": "item",
+      "rule": "RL001"
+    },
+    {
+      "column": 2,
+      "level": "error",
+      "line": 11,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 36,
+      "level": "warning",
+      "line": 11,
+      "param": "amount",
+      "rule": "RL002"
+    },
+    {
+      "column": 9,
+      "level": "warning",
+      "line": 15,
+      "param": "item",
+      "rule": "RL001"
+    },
+    {
+      "column": 6,
+      "level": "warning",
+      "line": 19,
+      "param": "tool",
+      "rule": "RL003"
+    }
+  ],
+  "handlers": 3,
+  "unresolved_handlers": 0
+}

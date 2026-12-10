@@ -1,0 +1,41 @@
+{
+  "findings": [
+    {
+      "column": 9,
+      "level": "warning",
+      "line": 8,
+      "param": "item",
+      "rule": "RL001"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 12,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 3,
+      "level": "error",
+      "line": 14,
+      "param": "amount",
+      "rule": "RL004"
+    },
+    {
+      "column": 37,
+      "level": "warning",
+      "line": 14,
+      "param": "amount",
+      "rule": "RL002"
+    },
+    {
+      "column": 9,
+      "level": "warning",
+      "line": 23,
+      "param": "cardId",
+      "rule": "RL001"
+    }
+  ],
+  "handlers": 3,
+  "unresolved_handlers": 0
+}

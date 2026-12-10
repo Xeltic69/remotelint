@@ -232,3 +232,43 @@ with the previous build and the new one (default options, JSON compared):
 findings, parse failures, stats and exit codes are identical. No corpus
 script hits the new limits, and no ModuleScript changes its client/server
 role.
+
+## Networking libraries (unreleased, 2026-12-11)
+
+**Rescan of the 17 local corpora** (11 original + 6 Knit repositories,
+default options, JSON compared with the build before this change): findings,
+handler counts and parse failures are identical. None of them uses one of
+the newly supported libraries' server shapes.
+
+**New: public repositories that use networking libraries** (found with
+GitHub code search for each library's server call, shallow-cloned on
+2026-12-11, nothing executed):
+
+| Repository | Commit | Library | Handlers before | After | Findings before / after |
+|---|---|---|---|---|---|
+| [ItipatS/Voxl](https://github.com/ItipatS/Voxl) | de16550 | Blink | 2 | 15 | 0 / 0 |
+| [OsamuDF/Football-Remake](https://github.com/OsamuDF/Football-Remake) | 10b1cb0 | ByteNet | 0 | 2 | 0 / 0 |
+| [davidnurkkala/under-siege-rpg](https://github.com/davidnurkkala/under-siege-rpg) | 6b3181b | Comm (RbxUtil) | 0 | 25 | 0 / 0 |
+| [snaker938/drakons-legacy](https://github.com/snaker938/drakons-legacy) | 80adbd3 | BridgeNet2 | 10 | 12 | 2 / 2 |
+
+42 library handlers that were invisible before are now analysed. Notes:
+
+* Voxl: the 13 Blink listeners are all server listeners
+  (`require(ServerScriptService.ServerNet)`, the IDL's `ServerOutput`); the
+  client listeners of the same IDL are in client folders and skipped. Spot
+  check: `UseSlot` compares `slot` with bounds, which NaN would pass, but the
+  IDL declares `Data: u8`, so no NaN can arrive; not reporting RL002 for
+  typed arguments is right here.
+* under-siege-rpg: Comm signals are created and connected in one chain
+  (`self.Comm:CreateSignal("CardPlayed"):Connect(...)`); every handler checks
+  its arguments with `t` before use. No finding is expected.
+* Football-Remake: two server ByteNet listeners with `(data, player)`; the
+  client `PingController` listener is in a client folder. Fields of `data`
+  are passed to other functions (not analysed).
+* drakons-legacy: the `bridge.OnServerInvoke = ...` handlers were
+  already analysed as plain `OnServerInvoke`; the two RL001 findings are
+  unchanged and now name BridgeNet2. Two `bridge:Connect` handlers are new.
+  **Miss:** `addDraken.OnServerInvoke = function(localPlayer, amountToAdd)`
+  forwards a client-chosen amount to `Module.AddDraken` (currency), which
+  remotelint does not follow (validation and sinks in called functions are
+  invisible by design).

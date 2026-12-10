@@ -305,6 +305,9 @@ enum HandlerKind {
     KnitMethod,
     /// Knit RemoteSignal listened to on the server: `self.Client.Signal:Connect(fn)`.
     KnitSignal,
+    /// A server-side listener of a networking library (see docs/libraries.md),
+    /// labelled with the library and API, e.g. "BridgeNet2 Connect".
+    Library(&'static str),
 }
 
 impl HandlerKind {
@@ -314,6 +317,7 @@ impl HandlerKind {
             HandlerKind::Invoke => "OnServerInvoke",
             HandlerKind::KnitMethod => "Knit client method",
             HandlerKind::KnitSignal => "Knit client signal",
+            HandlerKind::Library(label) => label,
         }
     }
 }
@@ -355,6 +359,38 @@ struct HandlerSite {
     /// Leading parameters before the sending Player (`self` of a Knit client
     /// method written with `.`).
     skip_params: usize,
+    /// The library passes `(data, player)` instead of `(player, ...)` (ByteNet).
+    data_first: bool,
+    /// The library deserializes the arguments against a declared schema, so
+    /// their types are enforced (Blink, Zap, ByteNet, Packet, Red validators).
+    typed: bool,
+    /// The same call also registers a client-side listener (`Net:Connect`,
+    /// ByteNet `listen`, generated Blink/Zap `On`): only a handler in a file
+    /// without client evidence counts.
+    server_context_only: bool,
+    /// Parameter (counted after `skip_params`) whose name must look like a
+    /// Player (`player`, `plr`, ...) for the site to count; used where the call
+    /// shape alone is too generic (`x.listen(fn)`, `Net.Event.On(fn)`).
+    player_hint: Option<usize>,
+    /// The library object has a built-in rate limit (BridgeNet2 `:RateLimit`).
+    rate_limited: bool,
+}
+
+impl HandlerSite {
+    fn new(remote: String, kind: HandlerKind, pos: Pos, target: HandlerTarget) -> Self {
+        HandlerSite {
+            remote,
+            kind,
+            pos,
+            target,
+            skip_params: 0,
+            data_first: false,
+            typed: false,
+            server_context_only: false,
+            player_hint: None,
+            rate_limited: false,
+        }
+    }
 }
 
 /// `Service.Client` prefix of a Knit client member path (`a.Client.b` → true).
@@ -380,12 +416,188 @@ fn knit_client_member(path: &str) -> Option<(&str, &str)> {
     ok.then_some((head, member))
 }
 
+// ---------------------------------------------------------------------------
+// Networking libraries (docs/libraries.md)
+// ---------------------------------------------------------------------------
+
+/// What a local name or field path holds, as far as networking libraries are
+/// concerned. Only same-file bindings are seen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Binding {
+    /// `require(path)`; the lower-cased path text.
+    Require(String),
+    /// BridgeNet2 `ServerBridge(name)` (`server`) or `ReferenceBridge(name)`.
+    Bridge { server: bool },
+    /// Warp 1.1 server object `Warp.Server()`.
+    WarpServer,
+    /// Warp 1.0 remote `Warp.Server("Remote")`.
+    WarpRemote,
+    /// Comm `ServerComm.new(parent, namespace)`.
+    ServerComm,
+    /// Comm `serverComm:CreateSignal(name)`.
+    CommSignal,
+    /// Packet (Suphi) object `Packet(name, ...)`, the Packet module, or a
+    /// module or table holding Packet objects.
+    Packet,
+}
+
+/// Last segment of a lower-cased `require` path:
+/// `replicatedstorage:waitforchild("packets")` → `packets`.
+fn require_tail(path: &str) -> &str {
+    path.trim_end_matches([')', '"', '\'', '`', ' '])
+        .rsplit(['.', ':', '/', '(', '"', '\'', '`'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+}
+
+#[derive(Default)]
+struct Bindings {
+    map: HashMap<String, Binding>,
+    /// Bridges with a `:RateLimit(...)` call.
+    rate_limited: HashSet<String>,
+}
+
+impl Bindings {
+    fn get(&self, path: &str) -> Option<&Binding> {
+        self.map.get(path)
+    }
+
+    fn require_tail(&self, name: &str) -> Option<&str> {
+        match self.map.get(name) {
+            Some(Binding::Require(p)) => Some(require_tail(p)),
+            _ => None,
+        }
+    }
+
+    /// The Packet module itself, a module of Packet objects
+    /// (`require(...Packets)`), or a Packet object.
+    fn is_packet(&self, name: &str) -> bool {
+        self.map.get(name) == Some(&Binding::Packet)
+            || self
+                .require_tail(name)
+                .is_some_and(|t| t.contains("packet"))
+    }
+
+    fn binding_of(&self, e: &Expression) -> Option<Binding> {
+        match strip(e) {
+            Expression::Var(v) => self.map.get(&compact(v)).cloned(),
+            Expression::FunctionCall(fc) => {
+                let chain = call_chain(fc);
+                let [call] = chain.as_slice() else {
+                    return None;
+                };
+                let callee = call.callee.as_str();
+                let args = arg_exprs(call.args);
+                if callee == "require" {
+                    return args
+                        .first()
+                        .map(|a| Binding::Require(compact(*a).to_ascii_lowercase()));
+                }
+                if let Some((recv, m)) = callee.rsplit_once(':') {
+                    return (m == "CreateSignal" && self.get(recv) == Some(&Binding::ServerComm))
+                        .then_some(Binding::CommSignal);
+                }
+                let root = callee.split(['.', '[']).next().unwrap_or(callee);
+                let last = callee.rsplit('.').next().unwrap_or(callee);
+                if callee != last && last == "ServerBridge" {
+                    Some(Binding::Bridge { server: true })
+                } else if callee != last && last == "ReferenceBridge" {
+                    Some(Binding::Bridge { server: false })
+                } else if callee.ends_with("ServerComm.new") {
+                    Some(Binding::ServerComm)
+                } else if callee != last
+                    && last == "Server"
+                    && root.to_ascii_lowercase().contains("warp")
+                {
+                    Some(if args.is_empty() {
+                        Binding::WarpServer
+                    } else {
+                        Binding::WarpRemote
+                    })
+                } else if callee == root && self.require_tail(root).is_some_and(|t| t == "packet") {
+                    Some(Binding::Packet)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn bind(&mut self, name: String, e: &Expression) {
+        if let Some(b) = self.binding_of(e) {
+            self.map.insert(name, b);
+            return;
+        }
+        // `local Packets = { Buy = Packet("Buy", ...) }`, `{ Buy = BridgeNet2.ServerBridge("Buy") }`.
+        if let Expression::TableConstructor(tc) = strip(e) {
+            let mut any_packet = false;
+            for f in tc.fields() {
+                if let Field::NameKey { key, value, .. } = f
+                    && let (Some(k), Some(b)) = (ident(key), self.binding_of(value))
+                {
+                    any_packet |= b == Binding::Packet;
+                    self.map.insert(format!("{name}.{k}"), b);
+                }
+            }
+            if any_packet {
+                self.map.insert(name, Binding::Packet);
+            }
+        }
+    }
+}
+
+impl Visitor for Bindings {
+    fn visit_local_assignment(&mut self, la: &LocalAssignment) {
+        let exprs: Vec<&Expression> = la.expressions().iter().collect();
+        for (i, name) in la.names().iter().enumerate() {
+            if let (Some(n), Some(e)) = (ident(name), exprs.get(i)) {
+                self.bind(n.to_string(), e);
+            }
+        }
+    }
+
+    fn visit_assignment(&mut self, a: &Assignment) {
+        let exprs: Vec<&Expression> = a.expressions().iter().collect();
+        for (i, var) in a.variables().iter().enumerate() {
+            if let Some(e) = exprs.get(i) {
+                self.bind(compact(var), e);
+            }
+        }
+    }
+
+    fn visit_function_call(&mut self, fc: &FunctionCall) {
+        for call in call_chain(fc) {
+            if let Some((recv, "RateLimit")) = call.callee.rsplit_once(':')
+                && matches!(self.get(recv), Some(Binding::Bridge { .. }))
+            {
+                self.rate_limited.insert(recv.to_string());
+            }
+        }
+    }
+}
+
+/// `player`, `plr`, `Player`, `sender`: a parameter name that says it is the
+/// sending Player.
+fn player_like(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.contains("player") || l.starts_with("plr") || l == "sender"
+}
+
+fn string_literal(e: &Expression) -> Option<String> {
+    match literal(e) {
+        Some(Literal::Str(s)) => Some(s),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Discovery {
     handlers: Vec<HandlerSite>,
     /// Function declarations by name: (line, body).
     functions: HashMap<String, Vec<(usize, FunctionBody)>>,
     invoke_client: Vec<(Pos, String)>,
+    bindings: Bindings,
 }
 
 impl Discovery {
@@ -456,11 +668,179 @@ impl Discovery {
         }
     }
 
+    /// `OnServerEvent` / `OnServerInvoke` of a Packet (Suphi) object: the root
+    /// of the remote path (or the path itself) is a Packet binding.
+    fn packet_remote(&self, remote: &str) -> bool {
+        let root = remote.split(['.', '[', ':']).next().unwrap_or(remote);
+        self.bindings.is_packet(remote) || self.bindings.is_packet(root)
+    }
+
     fn add_function(&mut self, name: String, line: usize, body: &FunctionBody) {
         self.functions
             .entry(name)
             .or_default()
             .push((line, body.clone()));
+    }
+}
+
+impl Discovery {
+    /// Library handler shapes on a method call `recv:m(args)`.
+    fn library_method_call(&mut self, recv: &str, m: &str, args: &[&Expression], pos: Pos) {
+        let target_at = |i: usize| {
+            args.get(i)
+                .map(|e| Discovery::target_from_expr(e))
+                .unwrap_or(HandlerTarget::Unresolvable)
+        };
+        let named = |i: usize| match args.get(i).and_then(|e| string_literal(e)) {
+            Some(n) => format!("{recv}.{n}"),
+            None => recv.to_string(),
+        };
+        let mut site = match (self.bindings.get(recv), m) {
+            // BridgeNet2 v1: `bridge:Connect(function(player, content))`.
+            (Some(Binding::Bridge { server }), "Connect" | "Once") => {
+                let mut s = HandlerSite::new(
+                    recv.to_string(),
+                    HandlerKind::Library("BridgeNet2"),
+                    pos,
+                    target_at(0),
+                );
+                s.server_context_only = !server;
+                s.rate_limited = self.bindings.rate_limited.contains(recv);
+                s
+            }
+            // Warp 1.0: `Warp.Server("Remote"):Connect(function(player, ...))`.
+            (Some(Binding::WarpRemote), "Connect" | "Once") => HandlerSite::new(
+                recv.to_string(),
+                HandlerKind::Library("Warp"),
+                pos,
+                target_at(0),
+            ),
+            // Comm: `serverComm:CreateSignal(name):Connect(function(player, ...))`.
+            (Some(Binding::CommSignal), "Connect") => HandlerSite::new(
+                recv.to_string(),
+                HandlerKind::Library("Comm signal"),
+                pos,
+                target_at(0),
+            ),
+            // Comm, chained: `serverComm:CreateSignal(name):Connect(fn)`.
+            (_, "Connect")
+                if recv
+                    .strip_suffix(":CreateSignal()")
+                    .is_some_and(|c| self.bindings.get(c) == Some(&Binding::ServerComm)) =>
+            {
+                HandlerSite::new(
+                    recv.to_string(),
+                    HandlerKind::Library("Comm signal"),
+                    pos,
+                    target_at(0),
+                )
+            }
+            // Comm: `serverComm:BindFunction(name, function(player, ...))`.
+            (Some(Binding::ServerComm), "BindFunction") => HandlerSite::new(
+                named(0),
+                HandlerKind::Library("Comm BindFunction"),
+                pos,
+                target_at(1),
+            ),
+            // RbxUtil Net: `Net:Connect(name, fn)` connects OnServerEvent on the
+            // server and OnClientEvent on the client; `Net:Handle` is server-only.
+            (_, "Connect" | "ConnectUnreliable" | "Handle")
+                if self.bindings.require_tail(recv) == Some("net")
+                    && args.first().is_some_and(|a| string_literal(a).is_some()) =>
+            {
+                let mut s = HandlerSite::new(
+                    named(0),
+                    HandlerKind::Library(if m == "Handle" {
+                        "Net Handle"
+                    } else {
+                        "Net Connect"
+                    }),
+                    pos,
+                    target_at(1),
+                );
+                s.server_context_only = m != "Handle";
+                s
+            }
+            // Red 2.0: `Event:Server():On(function(player, ...))`; the event's
+            // Validate function runs on the arguments first.
+            (_, "On") if recv.ends_with(":Server()") => {
+                let mut s = HandlerSite::new(
+                    recv.trim_end_matches(":Server()").to_string(),
+                    HandlerKind::Library("Red"),
+                    pos,
+                    target_at(0),
+                );
+                s.typed = true;
+                s
+            }
+            _ => return,
+        };
+        site.pos = pos;
+        self.handlers.push(site);
+    }
+
+    /// Library handler shapes on a plain call `path(args)`.
+    fn library_call(&mut self, path: &str, args: &[&Expression], pos: Pos) {
+        let Some((obj, f)) = path.rsplit_once('.') else {
+            return;
+        };
+        let target_at = |i: usize| {
+            args.get(i)
+                .map(|e| Discovery::target_from_expr(e))
+                .unwrap_or(HandlerTarget::Unresolvable)
+        };
+        let root = obj.split(['.', '[']).next().unwrap_or(obj);
+        let site = match f {
+            // ByteNet: `packets.buy.listen(function(data, player))`.
+            "listen" => {
+                let mut s = HandlerSite::new(
+                    obj.to_string(),
+                    HandlerKind::Library("ByteNet listen"),
+                    pos,
+                    target_at(0),
+                );
+                s.data_first = true;
+                s.typed = true;
+                s.server_context_only = true;
+                s.player_hint = Some(1);
+                s
+            }
+            // Warp 1.1: `Server.Connect("Remote", function(player, ...))`.
+            "Connect" | "Once" if self.bindings.get(obj) == Some(&Binding::WarpServer) => {
+                let remote = match args.first().and_then(|a| string_literal(a)) {
+                    Some(n) => format!("{obj}.{n}"),
+                    None => obj.to_string(),
+                };
+                HandlerSite::new(remote, HandlerKind::Library("Warp"), pos, target_at(1))
+            }
+            // Blink / Zap generated server module:
+            // `Net.Buy.On(function(player, ...))`, `Net.Buy.SetCallback(...)`.
+            "On" | "on" | "SetCallback" | "setCallback" | "set_callback"
+                if obj != root && !obj.contains(['(', '[', ':']) =>
+            {
+                let Some(tail) = self.bindings.require_tail(root) else {
+                    return;
+                };
+                let server_module = match self.bindings.get(root) {
+                    Some(Binding::Require(p)) => p.contains("server"),
+                    _ => false,
+                } || tail.contains("server");
+                let mut s = HandlerSite::new(
+                    obj.to_string(),
+                    HandlerKind::Library("Blink/Zap"),
+                    pos,
+                    target_at(0),
+                );
+                s.typed = true;
+                s.server_context_only = true;
+                s.player_hint = (!server_module).then_some(0);
+                s
+            }
+            _ => return,
+        };
+        if !matches!(site.target, HandlerTarget::Unresolvable) {
+            self.handlers.push(site);
+        }
     }
 }
 
@@ -485,13 +865,14 @@ impl Visitor for Discovery {
                             .first()
                             .map(|e| Discovery::target_from_expr(e))
                             .unwrap_or(HandlerTarget::Unresolvable);
-                        self.handlers.push(HandlerSite {
-                            remote: remote.to_string(),
-                            kind: HandlerKind::Event,
-                            pos: pos_of(fc),
+                        let mut site = HandlerSite::new(
+                            remote.to_string(),
+                            HandlerKind::Event,
+                            pos_of(fc),
                             target,
-                            skip_params: 0,
-                        });
+                        );
+                        site.typed = self.packet_remote(remote);
+                        self.handlers.push(site);
                     } else if matches!(m.as_str(), "Connect" | "Once")
                         && !path.contains(':')
                         && knit_client_member(&path).is_some()
@@ -500,13 +881,16 @@ impl Visitor for Discovery {
                             .first()
                             .map(|e| Discovery::target_from_expr(e))
                             .unwrap_or(HandlerTarget::Unresolvable);
-                        self.handlers.push(HandlerSite {
-                            remote: path.clone(),
-                            kind: HandlerKind::KnitSignal,
-                            pos: pos_of(fc),
+                        self.handlers.push(HandlerSite::new(
+                            path.clone(),
+                            HandlerKind::KnitSignal,
+                            pos_of(fc),
                             target,
-                            skip_params: 0,
-                        });
+                        ));
+                    } else {
+                        let args = arg_exprs(mc.args());
+                        let recv = path.clone();
+                        self.library_method_call(&recv, &m, &args, pos_of(fc));
                     }
                     if m == "InvokeClient" {
                         self.invoke_client.push((pos_of(s), path.clone()));
@@ -515,7 +899,12 @@ impl Visitor for Discovery {
                     path.push_str(&m);
                     path.push_str("()");
                 }
-                Suffix::Call(Call::AnonymousCall(_)) => path.push_str("()"),
+                Suffix::Call(Call::AnonymousCall(args)) => {
+                    let args = arg_exprs(args);
+                    let callee = path.clone();
+                    self.library_call(&callee, &args, pos_of(fc));
+                    path.push_str("()");
+                }
                 _ => {}
             }
         }
@@ -527,23 +916,31 @@ impl Visitor for Discovery {
             let target = compact(var);
             let Some(rhs) = exprs.get(i) else { continue };
             if let Some(remote) = target.strip_suffix(".OnServerInvoke") {
-                self.handlers.push(HandlerSite {
-                    remote: remote.to_string(),
-                    kind: HandlerKind::Invoke,
-                    pos: pos_of(var),
-                    target: Discovery::target_from_expr(rhs),
-                    skip_params: 0,
-                });
+                let mut site = HandlerSite::new(
+                    remote.to_string(),
+                    HandlerKind::Invoke,
+                    pos_of(var),
+                    Discovery::target_from_expr(rhs),
+                );
+                site.typed = self.packet_remote(remote);
+                if let Some(Binding::Bridge { server }) = self.bindings.get(remote) {
+                    // BridgeNet2: `bridge.OnServerInvoke = function(player, content)`.
+                    site.kind = HandlerKind::Library("BridgeNet2 OnServerInvoke");
+                    site.server_context_only = !server;
+                    site.rate_limited = self.bindings.rate_limited.contains(remote);
+                }
+                self.handlers.push(site);
             } else if let Expression::Function(f) = strip(rhs) {
                 if knit_client_member(&target).is_some() {
                     // `Service.Client.Method = function(self, player, ...)`.
-                    self.handlers.push(HandlerSite {
-                        remote: target.clone(),
-                        kind: HandlerKind::KnitMethod,
-                        pos: pos_of(var),
-                        target: HandlerTarget::Body(Box::new(f.body().clone())),
-                        skip_params: 1,
-                    });
+                    let mut site = HandlerSite::new(
+                        target.clone(),
+                        HandlerKind::KnitMethod,
+                        pos_of(var),
+                        HandlerTarget::Body(Box::new(f.body().clone())),
+                    );
+                    site.skip_params = 1;
+                    self.handlers.push(site);
                 }
                 self.add_function(target, pos_of(var).0, f.body());
             }
@@ -563,13 +960,14 @@ impl Visitor for Discovery {
         if knit_client_member(&name).is_some() {
             // `function S.Client:M(player, ...)` has an implicit `self`;
             // `function S.Client.M(self, player, ...)` names it.
-            self.handlers.push(HandlerSite {
-                remote: name.clone(),
-                kind: HandlerKind::KnitMethod,
-                pos: pos_of(fd),
-                target: HandlerTarget::Body(Box::new(fd.body().clone())),
-                skip_params: usize::from(fd.name().method_name().is_none()),
-            });
+            let mut site = HandlerSite::new(
+                name.clone(),
+                HandlerKind::KnitMethod,
+                pos_of(fd),
+                HandlerTarget::Body(Box::new(fd.body().clone())),
+            );
+            site.skip_params = usize::from(fd.name().method_name().is_none());
+            self.handlers.push(site);
         }
         self.add_function(name, pos_of(fd).0, fd.body());
     }
@@ -1544,7 +1942,12 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
         });
     }
     let ast = result.ast();
-    let mut disc = Discovery::default();
+    let mut bindings = Bindings::default();
+    ast.nodes().visit(&mut bindings);
+    let mut disc = Discovery {
+        bindings,
+        ..Discovery::default()
+    };
     ast.nodes().visit(&mut disc);
     // `X.Client:Method` / `X.Client.Signal:Connect` only count as Knit handlers
     // in a file that uses Knit (a `Knit` name or a `CreateService` call).
@@ -1558,15 +1961,52 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
             .retain(|h| !matches!(h.kind, HandlerKind::KnitMethod | HandlerKind::KnitSignal));
     }
 
+    // Library calls that also register client-side listeners (`Net:Connect`,
+    // ByteNet `listen`, Blink/Zap `On`, BridgeNet2 `ReferenceBridge`) only
+    // count in a file without client evidence.
+    let names: HashSet<&str> = ast.nodes().tokens().filter_map(ident).collect();
+    let client_evidence = [
+        "LocalPlayer",
+        "FireServer",
+        "InvokeServer",
+        "OnClientEvent",
+        "OnClientInvoke",
+    ]
+    .iter()
+    .any(|n| names.contains(n));
+    let uses_bytenet = names.iter().any(|n| n.contains("ByteNet"));
+    disc.handlers
+        .retain(|h| !(h.server_context_only && client_evidence));
+    for h in &mut disc.handlers {
+        if h.kind == HandlerKind::Library("ByteNet listen") && uses_bytenet {
+            h.player_hint = None;
+        }
+    }
+
     let mut report = FileReport::default();
     let mut findings = Vec::new();
 
     for site in &disc.handlers {
         let mut wrap = Wrap::default();
         let Some(body) = resolve_target(&disc, &site.target, site.pos.0, &mut wrap) else {
-            report.unresolved_handlers += 1;
+            if site.player_hint.is_none() {
+                report.unresolved_handlers += 1;
+            }
             continue;
         };
+        if let Some(i) = site.player_hint {
+            let name = body
+                .parameters()
+                .iter()
+                .nth(site.skip_params + i)
+                .and_then(|p| match p {
+                    Parameter::Name(t) => ident(t),
+                    _ => None,
+                });
+            if !name.is_some_and(player_like) {
+                continue;
+            }
+        }
         report.handlers += 1;
         analyze_handler(site, body, wrap, cfg, path, &mut findings);
     }
@@ -1809,23 +2249,26 @@ fn analyze_handler(
     path: &str,
     out: &mut Vec<Finding>,
 ) {
-    // First parameter is the sending Player (injected by the engine).
-    let sender = body
+    // The sending Player is injected by the engine or library: the first
+    // parameter after `skip_params` (`self`), or the second for libraries that
+    // pass `(data, player)` (ByteNet), whose only client value comes first.
+    let sender_at = site.skip_params + usize::from(site.data_first);
+    let client_at =
+        |i: usize| i >= site.skip_params && i != sender_at && (!site.data_first || i < sender_at);
+    let named_params: Vec<Option<String>> = body
         .parameters()
         .iter()
-        .nth(site.skip_params)
-        .and_then(|p| match p {
-            Parameter::Name(t) => ident(t).map(str::to_string),
-            _ => None,
-        });
-    let params: Vec<String> = body
-        .parameters()
-        .iter()
-        .skip(site.skip_params + 1)
-        .filter_map(|p| match p {
+        .map(|p| match p {
             Parameter::Name(t) => ident(t).map(str::to_string),
             _ => None,
         })
+        .collect();
+    let sender = named_params.get(sender_at).cloned().flatten();
+    let params: Vec<String> = named_params
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| client_at(*i))
+        .filter_map(|(_, n)| n.clone())
         .filter(|n| !n.starts_with('_'))
         .collect();
     // `function(player, ...)` with `local a, b = ...` names the arguments.
@@ -1835,7 +2278,7 @@ fn analyze_handler(
     body.block().visit(&mut varargs);
     // A vararg's position in the full parameter list: named parameters come
     // first. Positions before `skip_params` are `self` (Knit dot form); without
-    // a named sender the vararg at `skip_params` is the sending Player.
+    // a named sender the vararg at `sender_at` is the sending Player.
     let no_named_sender = sender.is_none();
     let named = body
         .parameters()
@@ -1844,12 +2287,13 @@ fn analyze_handler(
         .count();
     for (n, idx) in varargs.found {
         let at = named + idx;
-        if at < site.skip_params {
-            continue;
-        }
-        if no_named_sender && at == site.skip_params {
+        if no_named_sender && at == sender_at {
             sender = Some(n);
-        } else if !n.starts_with('_') && !params.contains(&n) && sender.as_deref() != Some(&n) {
+        } else if client_at(at)
+            && !n.starts_with('_')
+            && !params.contains(&n)
+            && sender.as_deref() != Some(&n)
+        {
             params.push(n);
         }
     }
@@ -1889,9 +2333,18 @@ fn analyze_handler(
             .map(|a| format!(" (`tonumber({})`)", a.source))
             .unwrap_or_default()
     };
-    if wrap.wrapped {
-        // A wrapper (rate limiter, schema validator) may guard the handler.
+    if wrap.wrapped || site.rate_limited {
+        // A wrapper (rate limiter, schema validator) may guard the handler;
+        // BridgeNet2 `bridge:RateLimit(n)` limits it.
         ha.rate_evidence = true;
+    }
+    if site.typed {
+        // The library's deserializer enforced the declared types; ranges,
+        // NaN/infinity and Instance ownership are not assumed (docs/libraries.md).
+        let names: Vec<String> = ha.params.clone();
+        for p in names {
+            ha.f(&p).typed = true;
+        }
     }
     if wrap.has_schema {
         let names: Vec<String> = ha.params.clone();
@@ -2220,6 +2673,60 @@ end)";
 end)";
         let r = rules_of(src);
         assert!(r.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn require_tail_takes_last_path_segment() {
+        assert_eq!(require_tail("replicatedstorage.packages.net"), "net");
+        assert_eq!(
+            require_tail("replicatedstorage:waitforchild(\"packets\")"),
+            "packets"
+        );
+        assert_eq!(require_tail("\"@pkg/bytenet\""), "bytenet");
+    }
+
+    #[test]
+    fn bytenet_sender_is_the_second_parameter() {
+        // ByteNet calls `listener(value, player)` (src/process/read.luau).
+        let src = "local ByteNet = require(game.ReplicatedStorage.ByteNet)
+packets.drop.listen(function(tool, player)
+	tool.Parent = player.Backpack
+end)
+packets.other.listen(function(player, tool)
+	player.Parent = workspace
+end)";
+        let r = lint_source(src, "t.luau", &Config::default()).unwrap();
+        assert_eq!(r.handlers, 2);
+        let params: Vec<_> = r
+            .findings
+            .iter()
+            .map(|f| (f.rule_id.as_str(), f.param.clone().unwrap_or_default()))
+            .collect();
+        // `tool` (first) is client data in the first listener; in the second,
+        // the first parameter is client data whatever its name.
+        assert!(
+            params.contains(&("RL003", "tool".to_string())),
+            "{params:?}"
+        );
+        assert!(
+            params.contains(&("RL003", "player".to_string())),
+            "{params:?}"
+        );
+        assert_eq!(params.len(), 2, "{params:?}");
+    }
+
+    #[test]
+    fn library_kind_is_in_the_message() {
+        let src = "local BridgeNet2 = require(game.ReplicatedStorage.BridgeNet2)
+local b = BridgeNet2.ServerBridge(\"Buy\")
+b:Connect(function(player, item) print(item.Name) end)";
+        let r = lint_source(src, "t.luau", &Config::default()).unwrap();
+        assert_eq!(r.findings.len(), 1);
+        assert!(
+            r.findings[0].message.contains("BridgeNet2 handler for `b`"),
+            "{}",
+            r.findings[0].message
+        );
     }
 
     #[test]
