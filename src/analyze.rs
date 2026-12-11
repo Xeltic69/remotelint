@@ -9,8 +9,8 @@ use crate::rules::{Level, find_rule};
 use full_moon::LuaVersion;
 use full_moon::ast::{
     Assignment, Block, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall,
-    FunctionDeclaration, GenericFor, Index, LocalAssignment, LocalFunction, NumericFor, Parameter,
-    Prefix, Suffix, Var,
+    FunctionDeclaration, GenericFor, If, Index, LastStmt, LocalAssignment, LocalFunction,
+    NumericFor, Parameter, Prefix, Stmt, Suffix, UnOp, Var,
 };
 use full_moon::node::Node;
 use full_moon::tokenizer::{TokenReference, TokenType};
@@ -1261,7 +1261,9 @@ struct HandlerAnalysis<'c> {
     params: Vec<String>,
     facts: BTreeMap<String, Facts>,
     sinks: Vec<SinkHit>,
-    costly: Option<String>,
+    /// Costly work: description, position, and whether it creates an
+    /// Instance (`Instance.new`, `:Clone()`).
+    costly: Vec<(String, Pos, bool)>,
     /// Name of the first parameter (the sending Player).
     sender: Option<String>,
     rate_evidence: bool,
@@ -1309,7 +1311,7 @@ impl<'c> HandlerAnalysis<'c> {
             params,
             facts,
             sinks: Vec::new(),
-            costly: None,
+            costly: Vec::new(),
             sender,
             rate_evidence: false,
             lookups: Vec::new(),
@@ -1379,9 +1381,29 @@ impl<'c> HandlerAnalysis<'c> {
         });
     }
 
-    fn mark_costly(&mut self, what: &str) {
-        if self.costly.is_none() {
-            self.costly = Some(what.to_string());
+    fn mark_costly(&mut self, what: &str, pos: Pos, creation: bool) {
+        self.costly.push((what.to_string(), pos, creation));
+    }
+
+    /// Costly calls inside an assignment target such as
+    /// `Instance.new("Part").Parent = x` or `template:Clone().Parent = x`.
+    fn costly_target_calls(&mut self, ve: &full_moon::ast::VarExpression) {
+        let mut path = compact(ve.prefix());
+        let pos = pos_of(ve);
+        for suffix in ve.suffixes() {
+            match suffix {
+                Suffix::Call(Call::AnonymousCall(_)) if path == "Instance.new" => {
+                    self.mark_costly("Instance.new()", pos, true);
+                }
+                Suffix::Call(Call::MethodCall(mc)) => {
+                    let name = mc.name().token().to_string();
+                    if COSTLY_CALLS.contains(&name.as_str()) && name != "TakeDamage" {
+                        self.mark_costly(&format!("{path}:{name}()"), pos, name == "Clone");
+                    }
+                }
+                _ => {}
+            }
+            path.push_str(&compact(suffix));
         }
     }
 
@@ -1455,7 +1477,7 @@ impl<'c> HandlerAnalysis<'c> {
         for p in rhs_params {
             match prop.as_str() {
                 "Health" | "MaxHealth" => {
-                    self.mark_costly(&format!("{prop} change"));
+                    self.mark_costly(&format!("{prop} change"), pos, false);
                     self.sink(
                         &p,
                         &format!("`{target}`"),
@@ -1467,7 +1489,7 @@ impl<'c> HandlerAnalysis<'c> {
                 "Value" => {
                     let leaderstats = target.to_ascii_lowercase().contains("leaderstats");
                     if is_gain && (compound_op.is_some() || leaderstats) {
-                        self.mark_costly("value change");
+                        self.mark_costly("value change", pos, false);
                         self.sink(
                             &p,
                             &format!("`{target}` (increment)"),
@@ -1476,7 +1498,7 @@ impl<'c> HandlerAnalysis<'c> {
                             Some(Level::Error),
                         );
                     } else if is_change && (compound_op.is_some() || leaderstats) {
-                        self.mark_costly("value change");
+                        self.mark_costly("value change", pos, false);
                         self.sink(
                             &p,
                             &format!("`{target}` (change)"),
@@ -1550,7 +1572,8 @@ impl Visitor for HandlerAnalysis<'_> {
             if (COSTLY_CALLS.contains(&last.as_str()) && !hits_sender)
                 || call.callee == "Instance.new"
             {
-                self.mark_costly(&format!("{}()", call.callee));
+                let creation = call.callee == "Instance.new" || last == "Clone";
+                self.mark_costly(&format!("{}()", call.callee), call.pos, creation);
             }
             if TIME_CALLS.contains(&call.callee.as_str()) || self.cfg.is_rate_limiter(&call.callee)
             {
@@ -1820,6 +1843,13 @@ impl Visitor for HandlerAnalysis<'_> {
     fn visit_assignment(&mut self, a: &Assignment) {
         let exprs: Vec<&Expression> = a.expressions().iter().collect();
         let vars: Vec<&Var> = a.variables().iter().collect();
+        for var in &vars {
+            // `Instance.new("Part").Parent = workspace`: the call is part of
+            // the assignment target, not a separate FunctionCall node.
+            if let Var::Expression(ve) = var {
+                self.costly_target_calls(ve);
+            }
+        }
         for (i, var) in vars.iter().enumerate() {
             // `seen[player] = true`: per-player state written by the handler is
             // treated as a debounce (precision over recall).
@@ -2566,7 +2596,21 @@ fn analyze_handler(
             ));
         }
     }
-    if let Some(what) = &ha.costly
+    // Arguments limited to known values (`Stats[name]` lookups, range
+    // checks) cannot create an unbounded number of keys or names.
+    let free: Vec<String> = ha
+        .params
+        .iter()
+        .filter(|p| !ha.facts[*p].value_bounded)
+        .cloned()
+        .collect();
+    let guards = cost_guards(body.block(), ha.sender.as_deref(), &free);
+    let unguarded = ha.costly.iter().find(|(_, pos, creation)| {
+        !guards
+            .iter()
+            .any(|g| (g.all_work || *creation) && g.from <= *pos && *pos <= g.to)
+    });
+    if let Some((what, _, _)) = unguarded
         && !ha.rate_evidence
     {
         out.push(make_finding(
@@ -2578,6 +2622,363 @@ fn analyze_handler(
             remote,
         ));
     }
+}
+
+/// A source range in which costly work is bounded by a visible guard (RL005).
+#[derive(Debug)]
+struct CostGuard {
+    from: Pos,
+    to: Pos,
+    /// The guard bounds every kind of work (one-shot flag, admin gate); the
+    /// others (idempotent `FindFirstChild` creation, per-player cap) only
+    /// bound Instance creation.
+    all_work: bool,
+    /// One-shot flag: the guard is dropped if the handler resets the flag or
+    /// declares it as a local.
+    flag: Option<String>,
+}
+
+/// Name fragments of an admin/developer check (`isAdmin(player)`).
+/// `owner` is not included: `isOwner(player, plot)` usually checks the
+/// ownership of an object, not of the game.
+const ADMIN_CHECKS: &[&str] = &[
+    "isadmin",
+    "is_admin",
+    "isdeveloper",
+    "is_developer",
+    "isdev",
+    "is_dev",
+    "iscreator",
+    "is_creator",
+    "ismod",
+    "is_mod",
+    "ismoderator",
+    "is_moderator",
+    "isstaff",
+    "is_staff",
+];
+
+fn binop_text(e: &Expression) -> Option<(String, &Expression, &Expression)> {
+    match strip(e) {
+        Expression::BinaryOperator { lhs, binop, rhs } => {
+            Some((binop.token().token().to_string(), lhs, rhs))
+        }
+        _ => None,
+    }
+}
+
+/// Operands of a chain of `op` (`a and b and c` -> `[a, b, c]`).
+fn split_op<'e>(e: &'e Expression, op: &str, out: &mut Vec<&'e Expression>) {
+    match binop_text(e) {
+        Some((o, lhs, rhs)) if o == op => {
+            split_op(lhs, op, out);
+            split_op(rhs, op, out);
+        }
+        _ => out.push(strip(e)),
+    }
+}
+
+fn negated(e: &Expression) -> Option<&Expression> {
+    match strip(e) {
+        Expression::UnaryOperator {
+            unop: UnOp::Not(_),
+            expression,
+        } => Some(strip(expression)),
+        _ => None,
+    }
+}
+
+fn is_symbol(e: &Expression, sym: &str) -> bool {
+    matches!(strip(e), Expression::Symbol(t) if t.token().to_string() == sym)
+}
+
+/// All identifier tokens, field names included (`stats.MaxCount`).
+fn any_ident(node: &impl Node, pred: impl Fn(&str) -> bool) -> bool {
+    node.tokens().any(|t| ident(t).is_some_and(&pred))
+}
+
+struct GuardCollector<'a> {
+    sender: Option<&'a str>,
+    /// Client arguments that are not limited to known values.
+    params: &'a [String],
+    /// Locals whose value comes from the sender
+    /// (`local n = player:GetAttribute("Placed")`).
+    sender_locals: HashSet<String>,
+    locals: HashSet<String>,
+    /// Names assigned `false` or `nil` somewhere in the handler.
+    reset: HashSet<String>,
+    guards: Vec<CostGuard>,
+}
+
+impl GuardCollector<'_> {
+    fn has_client_value(&self, node: &impl Node) -> bool {
+        let names = referenced_names(node);
+        self.params.iter().any(|p| names.contains(p))
+    }
+
+    /// Derived from the sender and free of client arguments.
+    fn sender_based(&self, e: &Expression) -> bool {
+        let names = referenced_names(e);
+        let from_sender = self.sender.is_some_and(|s| names.contains(s))
+            || self.sender_locals.iter().any(|l| names.contains(l));
+        from_sender && !self.has_client_value(e)
+    }
+
+    fn limit_like(&self, e: &Expression) -> bool {
+        any_ident(e, |n| {
+            let l = n.to_ascii_lowercase();
+            l.contains("max") || l.contains("limit") || l.contains("capacity")
+        }) && !self.has_client_value(e)
+    }
+
+    /// `x:FindFirstChild("Name")` (or `OfClass`, `WhichIsA`) without client values.
+    fn find_first_child(&self, e: &Expression) -> bool {
+        let Expression::FunctionCall(fc) = strip(e) else {
+            return false;
+        };
+        call_chain(fc)
+            .last()
+            .is_some_and(|c| last_segment(&c.callee).starts_with("FindFirstChild"))
+            && !self.has_client_value(fc)
+    }
+
+    /// `isAdmin(player)` or `player.UserId == game.CreatorId`.
+    fn admin_check(&self, e: &Expression, op: &str) -> bool {
+        let Some(sender) = self.sender else {
+            return false;
+        };
+        if let Some((o, lhs, rhs)) = binop_text(e) {
+            let user_id = format!("{sender}.UserId");
+            let (l, r) = (compact(lhs), compact(rhs));
+            return o == op
+                && ((l == user_id && r == "game.CreatorId")
+                    || (r == user_id && l == "game.CreatorId"));
+        }
+        let Expression::FunctionCall(fc) = strip(e) else {
+            return false;
+        };
+        call_chain(fc).last().is_some_and(|c| {
+            ADMIN_CHECKS.contains(&last_segment(&c.callee).to_ascii_lowercase().as_str())
+                && referenced_names(c.args).contains(sender)
+        })
+    }
+
+    /// `count < max` (the branch runs while the per-player count is below a limit).
+    fn below_cap(&self, op: &str, lhs: &Expression, rhs: &Expression) -> bool {
+        match op {
+            "<" | "<=" => self.sender_based(lhs) && self.limit_like(rhs),
+            ">" | ">=" => self.limit_like(lhs) && self.sender_based(rhs),
+            _ => false,
+        }
+    }
+
+    /// A flag name that is not a handler argument.
+    fn flag_name<'e>(&self, e: &'e Expression) -> Option<&'e str> {
+        as_name(e).filter(|n| self.sender != Some(*n) && !self.params.iter().any(|p| p == n))
+    }
+
+    /// Guard for the `then` branch of an `if` with condition operand `c`:
+    /// `Some((all_work, one-shot flag))`.
+    fn then_guard(&self, c: &Expression, block: &Block) -> Option<(bool, Option<String>)> {
+        if let Some(inner) = negated(c) {
+            if self.find_first_child(inner) {
+                return Some((false, None));
+            }
+            if let Some(f) = self.flag_name(inner)
+                && sets_true(block, f)
+            {
+                return Some((true, Some(f.to_string())));
+            }
+            return None;
+        }
+        if self.admin_check(c, "==") {
+            return Some((true, None));
+        }
+        let (op, lhs, rhs) = binop_text(c)?;
+        if op == "==" {
+            if (is_symbol(rhs, "nil") && self.find_first_child(lhs))
+                || (is_symbol(lhs, "nil") && self.find_first_child(rhs))
+            {
+                return Some((false, None));
+            }
+            if (is_symbol(rhs, "false") || is_symbol(rhs, "nil"))
+                && let Some(f) = self.flag_name(lhs)
+                && sets_true(block, f)
+            {
+                return Some((true, Some(f.to_string())));
+            }
+        }
+        self.below_cap(&op, lhs, rhs).then_some((false, None))
+    }
+
+    /// Guard after `if c then return end` at the top level of the handler:
+    /// `Some((all_work, flag that must be set later))`.
+    fn exit_guard(&self, c: &Expression) -> Option<(bool, Option<String>)> {
+        if let Some(inner) = negated(c) {
+            return self.admin_check(inner, "==").then_some((true, None));
+        }
+        if self.admin_check(c, "~=") {
+            return Some((true, None));
+        }
+        if self.find_first_child(c) {
+            return Some((false, None));
+        }
+        if let Some(f) = self.flag_name(c) {
+            return Some((true, Some(f.to_string())));
+        }
+        let (op, lhs, rhs) = binop_text(c)?;
+        if op == "~="
+            && ((is_symbol(rhs, "nil") && self.find_first_child(lhs))
+                || (is_symbol(lhs, "nil") && self.find_first_child(rhs)))
+        {
+            return Some((false, None));
+        }
+        if op == "==" && is_symbol(rhs, "true") {
+            return self.flag_name(lhs).map(|f| (true, Some(f.to_string())));
+        }
+        // `count >= max`: the opposite of `below_cap`.
+        let flipped = match op.as_str() {
+            ">=" => "<",
+            ">" => "<=",
+            "<=" => ">",
+            "<" => ">=",
+            _ => return None,
+        };
+        self.below_cap(flipped, lhs, rhs).then_some((false, None))
+    }
+}
+
+/// `flag = true` as a top-level statement of `block`.
+fn sets_true(block: &Block, flag: &str) -> bool {
+    block.stmts().any(|s| assigns_true(s, flag))
+}
+
+fn assigns_true(s: &Stmt, flag: &str) -> bool {
+    let Stmt::Assignment(a) = s else {
+        return false;
+    };
+    let vars: Vec<&Var> = a.variables().iter().collect();
+    let exprs: Vec<&Expression> = a.expressions().iter().collect();
+    vars.len() == 1
+        && exprs.len() == 1
+        && matches!(vars[0], Var::Name(t) if ident(t) == Some(flag))
+        && is_symbol(exprs[0], "true")
+}
+
+impl Visitor for GuardCollector<'_> {
+    fn visit_local_assignment(&mut self, la: &LocalAssignment) {
+        let from_sender = la.expressions().iter().any(|e| {
+            let names = referenced_names(e);
+            self.sender.is_some_and(|s| names.contains(s))
+                || self.sender_locals.iter().any(|l| names.contains(l))
+        });
+        for n in la.names().iter().filter_map(ident) {
+            self.locals.insert(n.to_string());
+            if from_sender && !self.has_client_value(la) {
+                self.sender_locals.insert(n.to_string());
+            }
+        }
+    }
+
+    fn visit_assignment(&mut self, a: &Assignment) {
+        let exprs: Vec<&Expression> = a.expressions().iter().collect();
+        for (i, var) in a.variables().iter().enumerate() {
+            if let Var::Name(t) = var
+                && let Some(n) = ident(t)
+                && exprs
+                    .get(i)
+                    .is_some_and(|e| is_symbol(e, "false") || is_symbol(e, "nil"))
+            {
+                self.reset.insert(n.to_string());
+            }
+        }
+    }
+
+    fn visit_if(&mut self, node: &If) {
+        let from = pos_of(node.then_token());
+        let to = node
+            .else_if()
+            .and_then(|v| v.first())
+            .map(|e| pos_of(e.else_if_token()))
+            .or_else(|| node.else_token().map(pos_of))
+            .unwrap_or_else(|| pos_of(node.end_token()));
+        let mut conds = Vec::new();
+        split_op(node.condition(), "and", &mut conds);
+        for c in conds {
+            if let Some((all_work, flag)) = self.then_guard(c, node.block()) {
+                self.guards.push(CostGuard {
+                    from,
+                    to,
+                    all_work,
+                    flag,
+                });
+            }
+        }
+    }
+}
+
+/// Guards that bound how often the handler's costly work can run (RL005,
+/// see docs/rules/RL005.md): an idempotent `if not x:FindFirstChild(..)`
+/// creation, a one-shot flag (`if not done then done = true ...`, never
+/// reset in the handler), a per-player cap (`if count < max then`, the count
+/// derived from the sender), and an admin/developer gate. Early-exit forms
+/// (`if count >= max then return end`) count from the end of the `if` when
+/// they are top-level statements of the handler.
+fn cost_guards(block: &Block, sender: Option<&str>, params: &[String]) -> Vec<CostGuard> {
+    let mut gc = GuardCollector {
+        sender,
+        params,
+        sender_locals: HashSet::new(),
+        locals: HashSet::new(),
+        reset: HashSet::new(),
+        guards: Vec::new(),
+    };
+    block.visit(&mut gc);
+    let stmts: Vec<&Stmt> = block.stmts().collect();
+    for (i, s) in stmts.iter().enumerate() {
+        let Stmt::If(node) = s else { continue };
+        if node.else_if().is_some()
+            || node.else_token().is_some()
+            || !matches!(node.block().last_stmt(), Some(LastStmt::Return(_)))
+        {
+            continue;
+        }
+        let mut conds = Vec::new();
+        split_op(node.condition(), "or", &mut conds);
+        for c in conds {
+            let Some((all_work, flag)) = gc.exit_guard(c) else {
+                continue;
+            };
+            // `if done then return end` only guards from a later `done = true`.
+            let from = match &flag {
+                Some(f) => match stmts[i + 1..].iter().find(|s| assigns_true(s, f)) {
+                    Some(set) => pos_of(*set),
+                    None => continue,
+                },
+                None => pos_of(node.end_token()),
+            };
+            gc.guards.push(CostGuard {
+                from,
+                to: (usize::MAX, usize::MAX),
+                all_work,
+                flag,
+            });
+        }
+    }
+    let GuardCollector {
+        guards,
+        reset,
+        locals,
+        ..
+    } = gc;
+    guards
+        .into_iter()
+        .filter(|g| {
+            g.flag
+                .as_ref()
+                .is_none_or(|f| !reset.contains(f) && !locals.contains(f))
+        })
+        .collect()
 }
 
 fn apply_config_and_suppressions(findings: &mut Vec<Finding>, source: &str, cfg: &Config) {

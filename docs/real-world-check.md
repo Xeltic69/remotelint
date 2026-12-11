@@ -1,4 +1,4 @@
-# Real-world check (2026-12-10, remotelint v0.1.0)
+# Real-world check (2026-12-10, remotelint v0.1.0; updated for v0.5.0)
 
 Public open-source Roblox game repositories were shallow-cloned and scanned
 with default settings (no config). Every finding was reviewed by hand in its
@@ -51,7 +51,7 @@ change and not used for tuning.
 
 Factually correct findings (TP + low impact): 29/35 = 83% overall, 7/8 on
 the holdout set. Strict precision (TP only): 60% overall, 4/8 on the holdout.
-All six FP/unclear findings are RL005 (the note-level rule). Without RL005:
+All six FP/unclear findings are RL005 (the note-level rule; v0.5.0 removes three of them and re-rates one as TP, see the last section). Without RL005:
 24 findings, 16 TP, 8 low impact, 0 FP.
 
 Recall was not measured (there is no labelled ground truth); the rules are
@@ -283,3 +283,55 @@ and handler counts (Voxl 15, Football-Remake 2, under-siege-rpg 25,
 drakons-legacy 12 handlers; 2 findings in total). None of them uses
 `:RateLimit`, a chained BridgeNet2/Warp constructor, Red, or a mixed Packet
 table, and Voxl's server module path (`ServerNet`) still counts.
+
+## v0.5.0: RL005 guards and assignment-target calls (2026-12-11)
+
+Two analysis changes, both in RL005 (see [RL005](rules/RL005.md)):
+
+* Bounded work is no longer reported: idempotent creation
+  (`if not x:FindFirstChild("Name") then Instance.new ... end`), a one-shot
+  flag that the handler never resets, a per-player cap (the count derived
+  from the sender, the limit named `max`/`limit`/`capacity`) and an
+  admin/developer gate. Each guard only covers the code inside its `if`
+  (or after its top-level early-exit form).
+* Costly calls inside an assignment target are now seen:
+  `Instance.new("Part").Parent = workspace`, `tool:Clone().Parent = backpack`.
+  Before, these were invisible (a recall gap; the RL005 doc's own
+  "Reported" example was not reported).
+
+**Rescan** (default options, JSON compared with the v0.4.1-based build before
+the change): the 17 local corpora (11 original + 6 Knit) and the four
+networking-library repositories (same commits as above). The six
+place-file repositories were not available locally and were not rescanned.
+Handler counts, parse failures and exit codes are unchanged everywhere;
+findings change in three repositories:
+
+| Finding | Before | v0.5.0 | Verdict |
+|---|---|---|---|
+| zombie-strike MobileBaby:3 RL005 | reported (FP) | gone | idempotent `FindFirstChild` creation |
+| wave DeployableEngine:21 RL005 | reported (FP) | gone | per-player cap `deployableQuantity < maxQuantity`, both from `player:GetAttribute`; `deployableName` is looked up in `WeaponStats` |
+| Throw Spawning System:660 RL005 | reported (FP) | gone | `if not isDeveloper(player) then return end` |
+| Throw CheckMoney:11 RL005 | not seen | new | correct, low impact: `tool:Clone().Parent = player.Backpack` runs only after the price is paid, so the money bounds it (the handler also calls `ServerStorage:WaitForChild(itemName)` with the client's name before validating it, which can leave a thread waiting forever per call) |
+
+**Re-review:** Operation-Scorpion `Wait:59` RL005 was rated FP ("one-shot
+`dataRetrieved` flag"). The flag only guards the `initData` block; after it,
+every call runs `sql.query` (the game's database module), `script.Stats:Clone()`,
+`Instance.new` and `GetUserThumbnailAsync`. The finding is correct and is now
+rated TP. remotelint keeps reporting it because the costly calls are outside
+the guarded block.
+
+Totals for the 11 original repositories:
+
+| Rule | Findings | TP | Correct, low impact | FP / unclear |
+|---|---|---|---|---|
+| RL001-RL004, RL006 | 24 | 16 | 8 | 0 |
+| RL005 missing-rate-limit | 9 | 6 | 1 | 2 |
+| **All** | **33** | **22 (67%)** | **9 (27%)** | **2 (6%)** |
+
+Factually correct: 31/33 = 94% (was 29/35 = 83%). Strict precision: 22/33 =
+67% (was 60%). The two remaining unclear findings are zombie-strike
+`LobbyHandler:106` and `:250` (state guards such as `getPlayerLobby(player)`
+that remotelint cannot read). The former holdout repositories (Throw,
+Roblux_sample_game, banana-arc) now give 8 findings: 4 TP, 4 low impact, 0
+FP; they were looked at while designing the guards, so they are no longer a
+clean holdout set.

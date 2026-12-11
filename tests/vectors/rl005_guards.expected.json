@@ -1,0 +1,62 @@
+{
+  "findings": [
+    {
+      "column": 1,
+      "level": "note",
+      "line": 26,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 35,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 52,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 62,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 90,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 98,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 11,
+      "level": "warning",
+      "line": 99,
+      "param": "count",
+      "rule": "RL001"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 123,
+      "param": null,
+      "rule": "RL005"
+    }
+  ],
+  "handlers": 14,
+  "unresolved_handlers": 0
+}
