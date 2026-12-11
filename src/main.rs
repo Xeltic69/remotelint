@@ -3,7 +3,7 @@
 use clap::{Parser, ValueEnum};
 use remotelint::config::CONFIG_FILE_NAME;
 use remotelint::place::PlaceScript;
-use remotelint::{Config, Level, RULES, lint_paths_with_decoder, output};
+use remotelint::{Config, Level, RULES, lint_roots_with_decoder, output};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -288,28 +288,42 @@ fn run(cli: Cli) -> Result<bool, String> {
         };
         remotelint::rojo::RojoProject::load(&file)?;
     }
-    let mut paths = Vec::with_capacity(cli.paths.len());
+    let mut paths: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(cli.paths.len());
+    let mut warnings = Vec::new();
     for p in &cli.paths {
         if !p.exists() {
             return Err(format!("path not found: {}", p.display()));
         }
         // `remotelint default.project.json`: scan the project's folder with
-        // that project file, like `rojo build <project>`.
+        // that project file, like `rojo build <project>`. Each project file
+        // named as a path applies to its own folder only.
         if p.is_file() && is_rojo_project_file(p) {
-            if cfg.rojo_project.is_none() && !cfg.ignore_rojo_project {
-                remotelint::rojo::RojoProject::load(p)?;
-                cfg.rojo_project = Some(p.to_string_lossy().into_owned());
-            }
             let dir = p.parent().filter(|d| !d.as_os_str().is_empty());
-            paths.push(dir.map_or_else(|| PathBuf::from("."), Path::to_path_buf));
+            let dir = dir.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+            if cfg.ignore_rojo_project {
+                paths.push((dir, None));
+                continue;
+            }
+            remotelint::rojo::RojoProject::load(p)?;
+            if let Some(other) = &cfg.rojo_project
+                && !same_file(Path::new(other), p)
+            {
+                warnings.push(format!(
+                    "{} is scanned with its own project file; the project from --project or rojo_project ({other}) applies to the other paths only",
+                    p.display()
+                ));
+            }
+            paths.push((dir, Some(p.clone())));
             continue;
         }
-        paths.push(p.clone());
+        paths.push((p.clone(), None));
     }
-    let report = match std::env::current_exe() {
-        Ok(exe) => lint_paths_with_decoder(&paths, &cfg, &|f: &Path| decode_in_child(&exe, f)),
-        Err(_) => remotelint::lint_paths(&paths, &cfg),
+    let mut report = match std::env::current_exe() {
+        Ok(exe) => lint_roots_with_decoder(&paths, &cfg, &|f: &Path| decode_in_child(&exe, f)),
+        Err(_) => lint_roots_with_decoder(&paths, &cfg, &remotelint::scan::decode_place_file),
     };
+    warnings.append(&mut report.warnings);
+    report.warnings = warnings;
     // Colours only for the text report on stdout. anstream honours NO_COLOR /
     // CLICOLOR, turns on ANSI support in Windows consoles, and falls back to
     // the console API (or plain text) where ANSI is not available.
@@ -369,6 +383,16 @@ fn write_stdout_styled(text: &str, choice: anstream::ColorChoice) -> Result<(), 
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("cannot write to stdout: {e}")),
         _ => Ok(()),
+    }
+}
+
+/// True if both paths name the same file (`rojo_project` may be a directory,
+/// which means its default.project.json(c)).
+fn same_file(configured: &Path, file: &Path) -> bool {
+    let a = remotelint::rojo::locate(configured).unwrap_or_else(|| configured.to_path_buf());
+    match (a.canonicalize(), file.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == file,
     }
 }
 

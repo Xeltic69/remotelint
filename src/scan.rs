@@ -112,12 +112,23 @@ fn is_client_file(rel: &Path, ctx: Option<Context>, extra_dirs: &[String]) -> bo
 
 /// The Rojo project to use for `root`, honouring the config.
 pub fn project_for(root: &Path, cfg: &Config) -> Result<Option<RojoProject>, String> {
+    project_for_root(root, None, cfg)
+}
+
+/// Like [`project_for`]; `named` is a project file given for this root only
+/// (`remotelint game.project.json`), which wins over the config.
+fn project_for_root(
+    root: &Path,
+    named: Option<&Path>,
+    cfg: &Config,
+) -> Result<Option<RojoProject>, String> {
     if cfg.ignore_rojo_project {
         return Ok(None);
     }
-    let file = match &cfg.rojo_project {
-        Some(f) => Some(locate(Path::new(f)).unwrap_or_else(|| PathBuf::from(f))),
-        None => find_project(root),
+    let file = match (named, &cfg.rojo_project) {
+        (Some(f), _) => Some(f.to_path_buf()),
+        (None, Some(f)) => Some(locate(Path::new(f)).unwrap_or_else(|| PathBuf::from(f))),
+        (None, None) => find_project(root),
     };
     file.map(|f| RojoProject::load(&f)).transpose()
 }
@@ -331,15 +342,28 @@ pub fn lint_paths_with_decoder(
     cfg: &Config,
     decode: &dyn Fn(&Path) -> Result<Vec<PlaceScript>, String>,
 ) -> Report {
+    let roots: Vec<(PathBuf, Option<PathBuf>)> = roots.iter().map(|r| (r.clone(), None)).collect();
+    lint_roots_with_decoder(&roots, cfg, decode)
+}
+
+/// Like [`lint_paths_with_decoder`], each root with an optional Rojo project
+/// file of its own (`remotelint a/default.project.json b/game.project.json`
+/// scans `a` with its project and `b` with its project). A root without one
+/// uses `rojo_project` from the config or the project found next to it.
+pub fn lint_roots_with_decoder(
+    roots: &[(PathBuf, Option<PathBuf>)],
+    cfg: &Config,
+    decode: &dyn Fn(&Path) -> Result<Vec<PlaceScript>, String>,
+) -> Report {
     let mut report = Report::default();
-    for root in roots {
+    for (root, named) in roots {
         let base = if root.is_file() {
             root.parent().unwrap_or(Path::new("")).to_path_buf()
         } else {
             root.clone()
         };
         // A place/model file named directly has no Rojo folders to classify.
-        let project = match project_for(root, cfg) {
+        let project = match project_for_root(root, named.as_deref(), cfg) {
             _ if root.is_file() && is_place_file(root) => None,
             Ok(p) => p,
             Err(e) => {

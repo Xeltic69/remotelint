@@ -194,6 +194,46 @@ fn rojo_project_classifies_folders() {
     assert_eq!(v["findings"].as_array().unwrap().len(), 3);
 }
 
+/// Two project files named as paths: each folder is classified by its own
+/// project, in either order. Before 0.5.1 the first one was used for both.
+#[test]
+fn each_project_file_argument_uses_its_own_project() {
+    let place = fixture("tests/data/rojo-place/default.project.json");
+    let dir = std::env::temp_dir().join(format!("remotelint-cli-twoproj-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("code")).unwrap();
+    // `code` is mounted in StarterPlayerScripts: client code.
+    std::fs::write(
+        dir.join("game.project.json"),
+        "{ \"name\": \"p2\", \"tree\": { \"$className\": \"DataModel\", \"StarterPlayer\": { \"StarterPlayerScripts\": { \"$path\": \"code\" } } } }",
+    )
+    .unwrap();
+    std::fs::write(dir.join("code/H.lua"), BAD_HANDLER).unwrap();
+    let p2 = dir.join("game.project.json").to_string_lossy().into_owned();
+    for args in [[p2.as_str(), place.as_str()], [place.as_str(), p2.as_str()]] {
+        let v = json_of(&["-f", "json", args[0], args[1]]);
+        assert_eq!(v["rojo_projects"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(v["stats"]["files_skipped_client"], 2, "{v}");
+        let findings = v["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 3, "{v}");
+        assert!(
+            findings
+                .iter()
+                .all(|f| f["path"] == "src/client/Remotes.lua"),
+            "{v}"
+        );
+        assert!(v["warnings"].as_array().unwrap().is_empty(), "{v}");
+    }
+    // `--project` names another file: the project-file argument still uses
+    // its own project, with a warning.
+    let v = json_of(&["-f", "json", "--project", &place, &p2]);
+    assert_eq!(v["stats"]["files_skipped_client"], 1, "{v}");
+    assert!(v["findings"].as_array().unwrap().is_empty(), "{v}");
+    let w = v["warnings"].to_string();
+    assert!(w.contains("is scanned with its own project file"), "{w}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn missing_project_file_is_a_usage_error() {
     let out = bin()
