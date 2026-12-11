@@ -13,6 +13,7 @@ All notable changes to this project are documented here. The format follows
   it with a Luau example); every rule page has a new "How to fix" section,
   and a test checks that each example is itself free of findings.
 - The text report ends with a "How to fix" line for each rule that fired.
+- `--help` shows three examples (place file, Rojo project, `--explain`).
 - Colours in the text report when stdout is a terminal (`--color
   auto|always|never`; `NO_COLOR` / `CLICOLOR` are honoured, and Windows
   consoles get ANSI support or the console API through `anstream`). Piped
