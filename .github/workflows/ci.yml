@@ -30,3 +30,29 @@ jobs:
           cargo run --quiet -- examples/rojo-game --format sarif --output example.sarif
           code=$?
           test "$code" -eq 1 || { echo "expected exit 1 (findings), got $code"; exit 1; }
+
+  gui:
+    name: desktop app (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p remotelint-gui --all-targets --locked -- -D warnings
+      # Unit tests of the state logic plus a headless frame of the whole
+      # window (no display or GPU needed).
+      - run: cargo test -p remotelint-gui --locked
+      - run: cargo build -p remotelint-gui --locked
+      - name: Smoke test (version and child-process place decoder)
+        shell: bash
+        run: |
+          gui=target/debug/remotelint-gui
+          $gui --version | grep -F "remotelint-gui "
+          $gui --internal-decode-place=tests/vectors/places/place_runcontext.rbxlx | grep -F '"ServerScriptService"'

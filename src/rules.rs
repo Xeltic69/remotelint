@@ -63,6 +63,12 @@ impl Rule {
             self.id
         )
     }
+
+    /// The text `remotelint --explain <RULE>` prints: the rule's page (what
+    /// it reports, why, how to fix it) and its online address.
+    pub fn explain(&self) -> String {
+        format!("{}\nOnline: {}\n", self.doc.trim_end(), self.help_uri())
+    }
 }
 
 pub const RULES: &[Rule] = &[

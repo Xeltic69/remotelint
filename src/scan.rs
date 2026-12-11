@@ -6,6 +6,7 @@ use crate::place::{self, PlaceScript, Role, is_place_file};
 use crate::rojo::{Context, RojoProject, find_project, locate, plain_display};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Serialize;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 /// Directory names (case-insensitive) that only contain client code in common
@@ -355,7 +356,35 @@ pub fn lint_roots_with_decoder(
     cfg: &Config,
     decode: &dyn Fn(&Path) -> Result<Vec<PlaceScript>, String>,
 ) -> Report {
+    lint_roots_with_progress(roots, cfg, decode, &mut |_| ControlFlow::Continue(()))
+        .unwrap_or_default()
+}
+
+/// Progress of [`lint_roots_with_progress`], reported before each file.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanProgress<'a> {
+    /// Files finished so far.
+    pub done: usize,
+    /// Files to lint under all roots (place/model files count once).
+    pub total: usize,
+    /// The file about to be linted, as shown in the report.
+    pub current: &'a str,
+}
+
+/// Like [`lint_roots_with_decoder`], calling `progress` before each file.
+/// Returning [`ControlFlow::Break`] stops the scan; the result is then `None`.
+/// The report is the same as [`lint_roots_with_decoder`]'s (the desktop app
+/// uses this to show progress and to cancel).
+pub fn lint_roots_with_progress(
+    roots: &[(PathBuf, Option<PathBuf>)],
+    cfg: &Config,
+    decode: &dyn Fn(&Path) -> Result<Vec<PlaceScript>, String>,
+    progress: &mut dyn FnMut(ScanProgress<'_>) -> ControlFlow<()>,
+) -> Option<Report> {
     let mut report = Report::default();
+    // First collect every root's files (so that the total is known), then
+    // lint them in the same order.
+    let mut planned: Vec<(PathBuf, Vec<PathBuf>)> = Vec::with_capacity(roots.len());
     for (root, named) in roots {
         let base = if root.is_file() {
             root.parent().unwrap_or(Path::new("")).to_path_buf()
@@ -380,8 +409,22 @@ pub fn lint_roots_with_decoder(
         let found = collect(root, cfg, project.as_ref());
         report.files_skipped_client += found.skipped_client;
         report.place_files_skipped += found.skipped_place;
-        for file in found.files {
+        planned.push((base, found.files));
+    }
+    let total = planned.iter().map(|(_, files)| files.len()).sum();
+    let mut done = 0;
+    for (base, files) in planned {
+        for file in files {
             let shown = display_path(&base, &file);
+            let step = ScanProgress {
+                done,
+                total,
+                current: &shown,
+            };
+            if progress(step).is_break() {
+                return None;
+            }
+            done += 1;
             if is_place_file(&file) {
                 lint_place(&file, &shown, cfg, decode, &mut report);
                 continue;
@@ -412,7 +455,7 @@ pub fn lint_roots_with_decoder(
             }
         }
     }
-    report
+    Some(report)
 }
 
 #[cfg(test)]
@@ -476,5 +519,56 @@ mod tests {
             &none
         ));
         assert!(is_client_file(srv, Some(Context::Shared), &none));
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    fn example() -> Vec<(PathBuf, Option<PathBuf>)> {
+        vec![(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/rojo-game"),
+            None,
+        )]
+    }
+
+    #[test]
+    fn progress_counts_every_file_and_keeps_the_report() {
+        let cfg = Config::default();
+        let mut seen = Vec::new();
+        let report = lint_roots_with_progress(&example(), &cfg, &decode_place_file, &mut |p| {
+            seen.push((p.done, p.total, p.current.to_string()));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        let plain = lint_roots_with_decoder(&example(), &cfg, &decode_place_file);
+        assert_eq!(
+            crate::output::to_json(&report),
+            crate::output::to_json(&plain)
+        );
+        let total = seen[0].1;
+        assert_eq!(seen.len(), total);
+        assert_eq!(total, report.files_scanned + report.parse_failures.len());
+        for (i, (done, t, current)) in seen.iter().enumerate() {
+            assert_eq!((*done, *t), (i, total));
+            assert!(current.ends_with(".luau") || current.ends_with(".lua"));
+        }
+    }
+
+    #[test]
+    fn break_cancels_the_scan() {
+        let mut calls = 0;
+        let report = lint_roots_with_progress(
+            &example(),
+            &Config::default(),
+            &decode_place_file,
+            &mut |_| {
+                calls += 1;
+                ControlFlow::Break(())
+            },
+        );
+        assert!(report.is_none());
+        assert_eq!(calls, 1);
     }
 }

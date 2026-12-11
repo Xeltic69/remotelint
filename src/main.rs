@@ -2,13 +2,10 @@
 
 use clap::{Parser, ValueEnum};
 use remotelint::config::CONFIG_FILE_NAME;
-use remotelint::place::PlaceScript;
+use remotelint::subprocess::{DECODE_FAILED, decode_in_child};
 use remotelint::{Config, Level, RULES, lint_roots_with_decoder, output};
-use std::ffi::OsString;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
-use std::time::{Duration, Instant};
+use std::process::ExitCode;
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum Format {
@@ -112,103 +109,9 @@ struct Cli {
     internal_decode_place: Option<PathBuf>,
 }
 
-/// Exit code of the child decoder when the file is not a valid place/model.
-const DECODE_FAILED: u8 = 3;
-
-/// Default time limit for decoding one place/model file
-/// (`REMOTELINT_DECODE_TIMEOUT`, in seconds, overrides it).
-const DECODE_TIMEOUT_SECS: u64 = 300;
-
-/// Upper bound for the JSON the child decoder may print (the scripts'
-/// sources plus their instance paths, which `place::MAX_TOTAL_PATH_BYTES`
-/// bounds); more makes the file "not analysed".
-const MAX_DECODER_OUTPUT: u64 = 3 * 1024 * 1024 * 1024;
-
-/// Only the start of the child's stderr is kept.
-const MAX_DECODER_STDERR: u64 = 64 * 1024;
-
-fn decode_timeout() -> Duration {
-    let secs = std::env::var("REMOTELINT_DECODE_TIMEOUT")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(DECODE_TIMEOUT_SECS);
-    Duration::from_secs(secs)
-}
-
-/// Read at most `limit + 1` bytes; the rest of the stream is drained so that
-/// the child never blocks on a full pipe.
-fn read_limited(mut r: impl Read, limit: u64) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let _ = (&mut r).take(limit + 1).read_to_end(&mut buf);
-    let _ = std::io::copy(&mut r, &mut std::io::sink());
-    buf
-}
-
-/// Decode a place/model file in a child process (`--internal-decode-place`).
-/// An allocation failure or crash in the decoder only ends the child; the
-/// file is then reported as not analysed. The child is killed after
-/// [`decode_timeout`].
-fn decode_in_child(exe: &Path, file: &Path) -> Result<Vec<PlaceScript>, String> {
-    // `--flag=value`, so that a path starting with `-` is not read as a flag.
-    let mut arg = OsString::from("--internal-decode-place=");
-    arg.push(file.as_os_str());
-    let mut child = Command::new(exe)
-        .arg(arg)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start the decoder process: {e}"))?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let out_reader = std::thread::spawn(move || read_limited(stdout, MAX_DECODER_OUTPUT));
-    let err_reader = std::thread::spawn(move || read_limited(stderr, MAX_DECODER_STDERR));
-    let timeout = decode_timeout();
-    let start = Instant::now();
-    let status = loop {
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "the decoder did not finish within {} s (REMOTELINT_DECODE_TIMEOUT)",
-                timeout.as_secs()
-            ));
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => return Err(format!("cannot wait for the decoder process: {e}")),
-        }
-    };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
-    if stdout.len() as u64 > MAX_DECODER_OUTPUT {
-        return Err(format!(
-            "the decoder output is larger than {} MiB",
-            MAX_DECODER_OUTPUT / (1024 * 1024)
-        ));
-    }
-    if status.success() {
-        return serde_json::from_slice(&stdout).map_err(|e| format!("invalid decoder output: {e}"));
-    }
-    let stderr = String::from_utf8_lossy(&stderr);
-    if status.code() == Some(DECODE_FAILED.into()) {
-        // The child printed exactly one `error: ...` message (maybe multi-line).
-        let msg = stderr.trim().trim_start_matches("error: ");
-        return Err(msg.split_whitespace().collect::<Vec<_>>().join(" "));
-    }
-    let last = stderr
-        .lines()
-        .map(str::trim)
-        .rfind(|l| !l.is_empty() && !l.starts_with("note:"))
-        .unwrap_or("")
-        .trim_start_matches("error: ");
-    Err(format!("the decoder crashed ({status}): {last}"))
-}
-
 fn decode_command(file: &Path) -> ExitCode {
-    match remotelint::scan::decode_place_file(file) {
-        Ok(scripts) => match write_stdout(&serde_json::to_string(&scripts).unwrap()) {
+    match remotelint::subprocess::decode_to_json(file) {
+        Ok(json) => match write_stdout(&json) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -244,11 +147,7 @@ fn run(cli: Cli) -> Result<bool, String> {
                 ids.join(", ")
             ));
         };
-        write_stdout(&format!(
-            "{}\nOnline: {}\n",
-            rule.doc.trim_end(),
-            rule.help_uri()
-        ))?;
+        write_stdout(&rule.explain())?;
         return Ok(false);
     }
     let mut cfg = match &cli.config {

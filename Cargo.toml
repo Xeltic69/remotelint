@@ -1,6 +1,6 @@
 [package]
 name = "remotelint"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Static exploit linter for Roblox RemoteEvent/RemoteFunction server handlers (Luau)"
@@ -10,6 +10,12 @@ readme = "README.md"
 keywords = ["roblox", "luau", "linter", "security", "sarif"]
 categories = ["command-line-utilities", "development-tools"]
 publish = false
+
+# The optional desktop app lives in its own crate (gui/), so installing or
+# building the CLI never compiles GUI dependencies. Commands run in this
+# folder act on the CLI only; use `-p remotelint-gui` or `--workspace`.
+[workspace]
+members = ["gui"]
 
 [lib]
 name = "remotelint"
