@@ -1,4 +1,4 @@
-# Real-world check (2026-12-10, remotelint v0.1.0; updated for v0.6.0)
+# Real-world check (2026-12-10, remotelint v0.1.0; updated for v0.6.1)
 
 Public open-source Roblox game repositories were shallow-cloned and scanned
 with default settings (no config). Every finding was reviewed by hand in its
@@ -364,3 +364,11 @@ order). **Rescan** (default options, `--format json`, compared with the
 0.5.1 build of `main`): all 34 local data folders, including the 17 Roblox
 corpora (212 handlers, 38 findings). The JSON is identical apart from the
 `version` field.
+
+## v0.6.1: desktop app fixes, no analysis change (2026-12-11)
+
+0.6.1 only changes the desktop app and adds `rojo::with_display_dir`, which
+the CLI does not call (without it, Rojo project paths are still shown
+relative to the current directory). The rule logic and the CLI's report are
+unchanged, so the corpora were not rescanned; the golden vectors and the
+CLI tests pass unchanged.

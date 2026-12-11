@@ -6,11 +6,52 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-11
+## [0.6.1] - 2026-12-11
 
-0.5.0 and 0.5.1 were never tagged or released: this release also contains
-the changes listed under [0.5.0] below. The README, the action example and
-`examples/github-actions-sarif.yml` now point to v0.6.0.
+First release since 0.4.1: 0.5.0, 0.5.1 and 0.6.0 were never tagged, so
+this release also contains the desktop app `remotelint-gui`, scanning of
+place/model files, `--explain` and the RL005 changes described under
+[0.6.0] and [0.5.0] in
+[CHANGELOG.md](https://github.com/Xeltic69/remotelint/blob/v0.6.1/CHANGELOG.md).
+No analysis change since 0.6.0.
+
+### Added
+- Library: `rojo::with_display_dir` shows Rojo project paths in the report
+  and in warnings relative to a given folder instead of the current
+  directory.
+
+### Fixed
+- Desktop app: the exported JSON (`rojo_projects`, Rojo warnings) has paths
+  relative to the scanned folder, as `cd <folder> && remotelint .` writes
+  them. Before, they were relative to the app's current directory, so an
+  app started from a file manager wrote absolute paths that include the
+  user name.
+- Desktop app: the code of a script in a place file opened by a bare name
+  (`remotelint-gui MyGame.rbxlx` in its folder) is shown in the detail
+  pane; paths given on the command line are made absolute.
+- Desktop app: *Include client scripts* is disabled while a scan runs, and
+  a result scanned with the other setting is scanned again. Opening a path
+  that cannot be scanned (for example with a broken `remotelint.toml`)
+  keeps the previous target, its result and the Recent list. When several
+  files are dropped, the status bar says that only the first is scanned.
+- Desktop app: `--internal-decode-place=<file>` (the child-process place
+  decoder) accepts paths that are not valid Unicode, like the CLI; the flag
+  without `=<file>` or with other text after it is a usage error with a
+  matching message (before: "the path is not valid Unicode").
+- Desktop app on Windows: `remotelint-gui --version` without a redirected
+  output attaches to the parent console instead of writing nowhere.
+- README: macOS Sequoia needs *System Settings > Privacy & Security > Open
+  Anyway* for the non-notarized app (Control-click > *Open* no longer
+  works); Linux file dialogs need the XDG desktop portal or `zenity`; Rokit
+  does see the desktop app zips as compatible and prefers the CLI zip by
+  name (the 0.6.0 entry said the names avoid Rokit's keywords). Install
+  instructions and the action example move from v0.4.1 to v0.6.1 only
+  once the v0.6.1 release exists.
+
+## [0.6.0] - 2026-12-11 (not released)
+
+Never tagged or released; its changes are part of 0.6.1. It also contains
+the changes listed under [0.5.0].
 
 ### Added
 - Desktop app `remotelint-gui` (optional, in the new `gui/` workspace
@@ -22,9 +63,10 @@ the changes listed under [0.5.0] below. The README, the action example and
   report as JSON or SARIF (the same bytes as the CLI). `remotelint.toml` in
   the scanned folder is used. No console window on Windows; light/dark
   follows the system. Release zips `remotelint-gui-<version>-win-x64.zip`,
-  `-mac-arm64.zip`, `-mac-x64.zip` (app bundle) and `-lin-x64.zip`; their
-  names avoid the OS keywords Rokit and Aftman match, so both still install
-  the CLI (see the comment in `.github/workflows/release.yml`). README:
+  `-mac-arm64.zip`, `-mac-x64.zip` (app bundle) and `-lin-x64.zip`. Aftman
+  ignores them (no OS keyword it knows); Rokit sees them as compatible but
+  prefers the CLI zip by name, so both still install the CLI (see the
+  comment in `.github/workflows/release.yml`). README:
   "Desktop app".
 - Library: `lint_roots_with_progress` (progress callback that can stop the
   scan; same report as `lint_roots_with_decoder`), `ScanProgress`,
@@ -35,7 +77,7 @@ the changes listed under [0.5.0] below. The README, the action example and
 ### Changed
 - The repository is a Cargo workspace. The CLI's dependencies are
   unchanged; installing from git needs the package name:
-  `cargo install --git https://github.com/Xeltic69/remotelint --tag v0.6.0 --locked remotelint`.
+  `cargo install --git https://github.com/Xeltic69/remotelint --tag v0.6.1 --locked remotelint`.
 
 ### Fixed
 - RL005: `if isAdmin(player) then return end` (admins leave, every other

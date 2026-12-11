@@ -39,6 +39,10 @@ remotelint                  # a Rojo project: run it next to default.project.jso
 remotelint --explain RL002  # what a rule means and how to fix it, with Luau code
 ```
 
+Place files, `--explain` and the desktop app are new in 0.6.1, which is not
+released yet (the latest release is 0.4.1). Until it is, build `main` from
+source: `cargo install --git https://github.com/Xeltic69/remotelint --locked remotelint`.
+
 **3. Read the output** ([`examples/rojo-game`](examples/rojo-game)):
 
 ```text
@@ -83,7 +87,7 @@ changes, 31 of 33 findings (94%) are factually correct and 22 (67%) point
 at a handler that is really abusable; the two unclear ones are rate-limit
 notes. It is a heuristic, syntactic check: it misses validation done in
 other functions, and recall (how many real bugs it misses) was not measured.
-See [Limitations](#limitations). Status: **alpha** (latest release v0.6.0).
+See [Limitations](#limitations). Status: **alpha** (latest release v0.4.1; 0.6.1 on `main` is not released yet).
 
 ## Why this exists / what exists already
 
@@ -140,7 +144,7 @@ unzip it and put `remotelint` (`remotelint.exe` on Windows) on your `PATH`.
 edition 2024):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.6.0 --locked remotelint
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.4.1 --locked
 ```
 
 As a library:
@@ -163,10 +167,16 @@ same. Download `remotelint-gui-<version>-<platform>.zip` from the
 `win-x64` (Windows), `mac-arm64` (Apple silicon), `mac-x64` (Intel Mac) or
 `lin-x64` (Linux, glibc). Unzip it and start `remotelint-gui.exe`,
 `remotelint.app` or `remotelint-gui`. The builds are not code-signed:
-Windows SmartScreen may ask "Run anyway", and on macOS right-click the app
-and choose *Open* the first time. (These names deliberately avoid the words
-Rokit and Aftman use to find the CLI zip, so `rokit add` keeps installing
-the command-line tool.)
+Windows SmartScreen may ask "Run anyway". On macOS the app is ad-hoc signed
+but not notarized, so the first start is blocked: open *System Settings >
+Privacy & Security* and click *Open Anyway* next to the message about
+`remotelint.app` (since macOS Sequoia, Control-click > *Open* no longer
+skips this check:
+[Apple](https://developer.apple.com/news/?id=saqachfa)). `rokit add` and
+Aftman keep installing the command-line tool: Aftman sees no OS in the
+desktop app's zip names and ignores them; Rokit sees them as compatible but
+prefers the CLI zip, whose name has fewer extra words (see the comment at
+the top of `.github/workflows/release.yml`).
 
 What you see:
 
@@ -194,11 +204,26 @@ What you see:
   with the reason. A *Warnings* tab appears when a Rojo project could not be
   used.
 - *Export JSON…* and *Export SARIF…* save the full report, byte for byte
-  what `remotelint --format json|sarif` writes.
+  what `remotelint --format json|sarif` writes when run in the scanned
+  folder (the file's folder for a file): paths are relative to that folder,
+  wherever the app was started from.
+- **Several files dropped at once:** only the first is scanned, and the
+  status bar says so.
 
 Light or dark follows the system setting. From source:
 `cargo run --release -p remotelint-gui` (Rust 1.95+; on Linux the usual X11
 or Wayland libraries must be installed).
+
+On Linux the *Open file…* / *Open folder…* dialogs (and the message shown
+when the window cannot start) use the XDG desktop portal
+(`xdg-desktop-portal` with a backend such as `xdg-desktop-portal-gtk` or
+`-kde`, part of the usual desktops) and fall back to `zenity`. With neither
+installed the buttons do nothing; drag the file onto the window or start
+`remotelint-gui path/to/MyGame.rbxl` instead.
+
+On Windows the app has no console, so `remotelint-gui --version` prints to
+the console it was started from, or into a pipe
+(`remotelint-gui --version | Out-String` in PowerShell).
 
 ## Usage
 
@@ -509,14 +534,14 @@ for the runner (Linux, macOS or Windows; x86_64 or arm64), checks it against
 the release checksums and puts it on `PATH`:
 
 ```yaml
-- uses: Xeltic69/remotelint@v0.6.0
+- uses: Xeltic69/remotelint@v0.4.1
   with:
     # optional: run remotelint right away; omit to only install it
     args: src --format sarif --output remotelint.sarif --fail-on never
 ```
 
-Inputs: `version` (default: the version of the ref you use, `0.6.0` for
-`@v0.6.0`) and `args`. Output: `version`. Pin a release tag; there is no
+Inputs: `version` (default: the version of the ref you use, `0.4.1` for
+`@v0.4.1`) and `args`. Output: `version`. Pin a release tag; there is no
 moving `v0` tag.
 
 ## Supported specs and formats
