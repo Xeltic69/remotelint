@@ -1,4 +1,4 @@
-# Real-world check (2026-12-10, remotelint v0.1.0; updated for v0.5.0)
+# Real-world check (2026-12-10, remotelint v0.1.0; updated for v0.5.1)
 
 Public open-source Roblox game repositories were shallow-cloned and scanned
 with default settings (no config). Every finding was reviewed by hand in its
@@ -335,3 +335,23 @@ that remotelint cannot read). The former holdout repositories (Throw,
 Roblux_sample_game, banana-arc) now give 8 findings: 4 TP, 4 low impact, 0
 FP; they were looked at while designing the guards, so they are no longer a
 clean holdout set.
+
+## v0.5.1: stricter RL005 guards (2026-12-11)
+
+A review found look-alikes that the 0.5.0 guards hid (all reported by
+0.4.1): `if isAdmin(player) then return end` (inverted gate),
+`FindFirstChild` guards for a name that is never created, caps whose count
+never changes or whose "limit" is `hum.MaxHealth` or `math.max(..)`, and
+one-shot flags reset by another remote or set after a yielding call. 0.5.1
+requires each guard to bound the work (see [RL005](rules/RL005.md)); the
+look-alikes are in `tests/vectors/rl005_guards.luau`.
+
+**Rescan** (default options, JSON compared with the 0.5.0 build): the 17
+local corpora (11 original + 6 Knit), 212 handlers, 38 findings. Findings,
+handler counts and stats are identical. The three FPs removed in 0.5.0 stay
+removed: zombie-strike `MobileBaby` names and parents the `MobileDamageBuff`
+it looks for, wave `DeployableEngine` writes the count back with
+`SetAttribute("NumDeployable"..deployableName, deployableQuantity + 1)`,
+and Throw uses `if not isDeveloper(player) then return end`. The
+networking-library and place-file repositories were not available locally
+and were not rescanned; none of the changed guards is library-specific.

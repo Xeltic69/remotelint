@@ -6,7 +6,35 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-11
+## [0.5.1] - 2026-12-11
+
+0.5.0 was never tagged or released; its changes below ship with 0.5.1.
+
+### Fixed
+- RL005: `if isAdmin(player) then return end` (admins leave, every other
+  player runs the work) no longer counts as an admin gate.
+- RL005: an idempotent-creation guard (`if not x:FindFirstChild("Buff")`)
+  only counts when the guarded code parents an Instance with that literal
+  name (or class, for `FindFirstChildOfClass`/`WhichIsA`) to `x`.
+  `if not workspace:FindFirstChild("NeverExists") then ... end` and a loop
+  creating unnamed parts are reported again.
+- RL005: a per-player cap only counts when the handler changes the count
+  (`SetAttribute` with the same key, `table.insert`, `count += 1`, parenting
+  into the counted Instance), and the limit must be a name or field, not a
+  call or arithmetic (`math.max(1, 0) + 1e9`). `hum.Health < hum.MaxHealth`
+  and a `GetAttribute` count that is never written back are reported again.
+- RL005: a one-shot flag no longer counts when any code in the file resets
+  it (for example a `Stop` remote), or when it is set after a call that can
+  yield (`DataStore:SetAsync(...)` before `done = true`).
+- Several Rojo project files as paths
+  (`remotelint a/default.project.json b/game.project.json`): each folder is
+  classified with its own project. Before, the first project was used for
+  all folders. With `--project` or `rojo_project` naming another file, the
+  project-file argument keeps its own project and a warning is printed.
+- `lint_roots_with_decoder` (library API): scan roots with a project file
+  each.
+
+## [0.5.0] - 2026-12-11 (not released)
 
 ### Added
 - `--explain <RULE>` prints a rule's page (what it reports, why, how to fix

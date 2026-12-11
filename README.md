@@ -82,7 +82,7 @@ changes, 31 of 33 findings (94%) are factually correct and 22 (67%) point
 at a handler that is really abusable; the two unclear ones are rate-limit
 notes. It is a heuristic, syntactic check: it misses validation done in
 other functions, and recall (how many real bugs it misses) was not measured.
-See [Limitations](#limitations). Status: **alpha** (v0.5.0).
+See [Limitations](#limitations). Status: **alpha** (v0.5.1).
 
 ## Why this exists / what exists already
 
@@ -138,7 +138,7 @@ unzip it and put `remotelint` (`remotelint.exe` on Windows) on your `PATH`.
 edition 2024):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.5.0 --locked
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.5.1 --locked
 ```
 
 As a library:
@@ -306,7 +306,10 @@ Rojo; in a config file a relative path is resolved against the config file's
 folder). A project file named with `--project` or `rojo_project` that is
 missing or unusable (invalid JSON, no `tree`) is an error (exit code 2); an
 unusable auto-detected `default.project.json` only gives a warning and the
-scan falls back to the folder-name heuristics. Like Rojo, comments and trailing commas (JSONC) are accepted. Each `$path` (string or `{ "optional": "..." }`) is
+scan falls back to the folder-name heuristics. A project file given as a
+path (`remotelint a/default.project.json b/game.project.json`) applies to its
+own folder only; it wins over `--project` / `rojo_project` for that folder,
+with a warning. Like Rojo, comments and trailing commas (JSONC) are accepted. Each `$path` (string or `{ "optional": "..." }`) is
 classified by the service it is mounted under:
 
 | Mounted under | Treatment |
@@ -453,14 +456,14 @@ for the runner (Linux, macOS or Windows; x86_64 or arm64), checks it against
 the release checksums and puts it on `PATH`:
 
 ```yaml
-- uses: Xeltic69/remotelint@v0.5.0
+- uses: Xeltic69/remotelint@v0.5.1
   with:
     # optional: run remotelint right away; omit to only install it
     args: src --format sarif --output remotelint.sarif --fail-on never
 ```
 
-Inputs: `version` (default: the version of the ref you use, `0.5.0` for
-`@v0.5.0`) and `args`. Output: `version`. Pin a release tag; there is no
+Inputs: `version` (default: the version of the ref you use, `0.5.1` for
+`@v0.5.1`) and `args`. Output: `version`. Pin a release tag; there is no
 moving `v0` tag.
 
 ## Supported specs and formats
@@ -482,7 +485,7 @@ Real-world check: 11 public open-source Roblox game repositories (1126
 server-side files, 184 handlers), every finding reviewed by hand. Full
 table: [docs/real-world-check.md](docs/real-world-check.md).
 
-| v0.5.0 | Findings | True positive | Correct, low impact | FP / unclear |
+| v0.5.1 | Findings | True positive | Correct, low impact | FP / unclear |
 |---|---|---|---|---|
 | All rules | 33 | 22 (67%) | 9 (27%) | 2 (6%) |
 | Without RL005 | 24 | 16 | 8 | 0 |
@@ -500,6 +503,8 @@ table: [docs/real-world-check.md](docs/real-world-check.md).
 * 8 of the 11 repositories were used to tune heuristics; 3 were held out
   until v0.4.1. The 0.5.0 RL005 changes were checked against all 11, so
   there is no untouched holdout set any more. Recall was not measured.
+* v0.5.1 tightens the RL005 guards (look-alikes found in review); the
+  rescan gives identical findings on all 17 local corpora.
 
 After the 0.2.0 changes (wrapped handlers, varargs) the same repositories were
 rescanned: 10 of 11 give identical findings; `tommyscholly/wave` gains three
