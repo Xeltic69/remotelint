@@ -27,7 +27,8 @@ rokit add Xeltic69/remotelint
 No Rokit? Download the zip for your system from the
 [latest release](https://github.com/Xeltic69/remotelint/releases/latest)
 (Windows, macOS, Linux), unzip it and run `remotelint` (`remotelint.exe`)
-from a terminal. More options: [Install](#install).
+from a terminal. More options: [Install](#install). Prefer windows and
+buttons to a terminal? Use the [desktop app](#desktop-app).
 
 **2. Scan** a place file (Studio: *File > Save to File As...*, `.rbxl` or
 `.rbxlx`) or a Rojo project:
@@ -37,10 +38,6 @@ remotelint MyGame.rbxl      # a place or model file, no Rojo needed
 remotelint                  # a Rojo project: run it next to default.project.json
 remotelint --explain RL002  # what a rule means and how to fix it, with Luau code
 ```
-
-Place files and `--explain` are new in 0.5.1, which is not released yet
-(the latest release is 0.4.1). Until it is, build `main` from source:
-`cargo install --git https://github.com/Xeltic69/remotelint --locked`.
 
 **3. Read the output** ([`examples/rojo-game`](examples/rojo-game)):
 
@@ -86,7 +83,7 @@ changes, 31 of 33 findings (94%) are factually correct and 22 (67%) point
 at a handler that is really abusable; the two unclear ones are rate-limit
 notes. It is a heuristic, syntactic check: it misses validation done in
 other functions, and recall (how many real bugs it misses) was not measured.
-See [Limitations](#limitations). Status: **alpha** (latest release v0.4.1; 0.5.1 on `main` is not released yet).
+See [Limitations](#limitations). Status: **alpha** (latest release v0.6.0).
 
 ## Why this exists / what exists already
 
@@ -116,7 +113,8 @@ Every [release](https://github.com/Xeltic69/remotelint/releases) has prebuilt
 binaries, no Rust needed: Windows x86_64, Linux x86_64 and aarch64 (static
 musl builds), macOS x86_64 and aarch64 (Apple silicon). Each is a zip named
 `remotelint-<version>-<os>-<arch>.zip` with the binary at its root, plus a
-`remotelint-<version>-sha256sums.txt`.
+`remotelint-<version>-sha256sums.txt`. The `remotelint-gui-*.zip` files next to
+them are the optional [desktop app](#desktop-app).
 
 **[Rokit](https://github.com/rojo-rbx/rokit)** (recommended for Roblox
 projects; pins the version in `rokit.toml`):
@@ -142,7 +140,7 @@ unzip it and put `remotelint` (`remotelint.exe` on Windows) on your `PATH`.
 edition 2024):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.4.1 --locked
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.6.0 --locked remotelint
 ```
 
 As a library:
@@ -150,6 +148,57 @@ As a library:
 ```sh
 cargo add --git https://github.com/Xeltic69/remotelint remotelint
 ```
+
+The repository is a Cargo workspace: the CLI and library at the root, the
+[desktop app](#desktop-app) in `gui/`. Name the package (`remotelint`) when
+installing from git; building or installing the CLI never compiles the
+desktop app's dependencies.
+
+## Desktop app
+
+`remotelint-gui` is an optional window for people who do not use a
+terminal. It calls the same library as the CLI, so the findings are the
+same. Download `remotelint-gui-<version>-<platform>.zip` from the
+[latest release](https://github.com/Xeltic69/remotelint/releases/latest):
+`win-x64` (Windows), `mac-arm64` (Apple silicon), `mac-x64` (Intel Mac) or
+`lin-x64` (Linux, glibc). Unzip it and start `remotelint-gui.exe`,
+`remotelint.app` or `remotelint-gui`. The builds are not code-signed:
+Windows SmartScreen may ask "Run anyway", and on macOS right-click the app
+and choose *Open* the first time. (These names deliberately avoid the words
+Rokit and Aftman use to find the CLI zip, so `rokit add` keeps installing
+the command-line tool.)
+
+What you see:
+
+- **Start screen:** two big buttons, *Open file…* (a place or model file
+  saved from Studio, `.rbxl`, `.rbxlx`, `.rbxm`, `.rbxmx`, or a `.luau` /
+  `.lua` script) and *Open folder…* (a Rojo project or any folder with
+  scripts). You can also drag a file or folder onto the window (on Windows
+  and Linux also onto the program file). *Recent* lists the last eight paths; *Include client
+  scripts* also scans LocalScripts (`--include-client`).
+- **While scanning:** a progress bar with the file being analysed and a
+  *Cancel* button; the window stays usable. Place files are decoded in a
+  separate process, like in the CLI, so a broken file cannot crash the app.
+- **Results:** a summary line (findings, scripts scanned, handlers, files
+  not analysed), then a table of findings with severity, rule, script or
+  instance path and line. Click a column header to sort; filter by severity
+  and rule with the toggle buttons, or type in the search box. A
+  `remotelint.toml` in the scanned folder (the file's folder for a file) is
+  used, and the status bar names it.
+- **Detail pane:** for the selected finding, the message, file, instance,
+  remote and client argument, the code around the line (highlighted), the
+  rule's fix hint and the full rule explanation (the same text as
+  `remotelint --explain`). *Copy* puts the finding on the clipboard as a
+  text line.
+- **Not analysed** tab: files and scripts that could not be parsed or read,
+  with the reason. A *Warnings* tab appears when a Rojo project could not be
+  used.
+- *Export JSON…* and *Export SARIF…* save the full report, byte for byte
+  what `remotelint --format json|sarif` writes.
+
+Light or dark follows the system setting. From source:
+`cargo run --release -p remotelint-gui` (Rust 1.95+; on Linux the usual X11
+or Wayland libraries must be installed).
 
 ## Usage
 
@@ -460,14 +509,14 @@ for the runner (Linux, macOS or Windows; x86_64 or arm64), checks it against
 the release checksums and puts it on `PATH`:
 
 ```yaml
-- uses: Xeltic69/remotelint@v0.4.1
+- uses: Xeltic69/remotelint@v0.6.0
   with:
     # optional: run remotelint right away; omit to only install it
     args: src --format sarif --output remotelint.sarif --fail-on never
 ```
 
-Inputs: `version` (default: the version of the ref you use, `0.4.1` for
-`@v0.4.1`) and `args`. Output: `version`. Pin a release tag; there is no
+Inputs: `version` (default: the version of the ref you use, `0.6.0` for
+`@v0.6.0`) and `args`. Output: `version`. Pin a release tag; there is no
 moving `v0` tag.
 
 ## Supported specs and formats

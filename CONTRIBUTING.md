@@ -4,7 +4,11 @@ Thanks for helping. Issues with a minimal Luau snippet (false positive or
 missed exploit) are the most useful contribution.
 
 1. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
-   `cargo test` must pass.
+   `cargo test` must pass. For the desktop app (`gui/`, a workspace member
+   with its own dependencies) also `cargo fmt --all --check`,
+   `cargo clippy -p remotelint-gui --all-targets -- -D warnings` and
+   `cargo test -p remotelint-gui`. Keep UI-independent logic in
+   `gui/src/state.rs` so that it can be unit-tested.
 2. Behaviour changes need a golden vector in `tests/vectors/` (see its README).
    Regenerate with `REMOTELINT_BLESS=1 cargo test --test golden` and review the diff.
 3. New rules get the next free `RLxxx` ID (IDs are never reused), an entry in

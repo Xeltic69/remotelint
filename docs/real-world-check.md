@@ -1,4 +1,4 @@
-# Real-world check (2026-12-10, remotelint v0.1.0; updated for v0.5.1)
+# Real-world check (2026-12-10, remotelint v0.1.0; updated for v0.6.0)
 
 Public open-source Roblox game repositories were shallow-cloned and scanned
 with default settings (no config). Every finding was reviewed by hand in its
@@ -355,3 +355,12 @@ it looks for, wave `DeployableEngine` writes the count back with
 and Throw uses `if not isDeveloper(player) then return end`. The
 networking-library and place-file repositories were not available locally
 and were not rescanned; none of the changed guards is library-specific.
+
+## v0.6.0: desktop app, no analysis change (2026-12-11)
+
+0.6.0 adds the desktop app and a progress/cancel entry point to the scan
+loop (files are now collected for all roots before linting, in the same
+order). **Rescan** (default options, `--format json`, compared with the
+0.5.1 build of `main`): all 34 local data folders, including the 17 Roblox
+corpora (212 handlers, 38 findings). The JSON is identical apart from the
+`version` field.

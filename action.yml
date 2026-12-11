@@ -7,8 +7,8 @@ branding:
 inputs:
   version:
     description: >-
-      remotelint version to install, e.g. 0.4.1. Empty (default): the version
-      of the action ref you use, so `Xeltic69/remotelint@v0.4.1` installs 0.4.1.
+      remotelint version to install, e.g. 0.6.0. Empty (default): the version
+      of the action ref you use, so `Xeltic69/remotelint@v0.6.0` installs 0.6.0.
     required: false
     default: ''
   args:

@@ -6,10 +6,36 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-To be released as 0.5.1 (the version in `Cargo.toml`). 0.5.0 was never
-tagged or released; its changes below ship with 0.5.1. The README, the
-action example and `examples/github-actions-sarif.yml` keep pointing to
-v0.4.1 until the v0.5.1 release exists.
+## [0.6.0] - 2026-12-11
+
+0.5.0 and 0.5.1 were never tagged or released: this release also contains
+the changes listed under [0.5.0] below. The README, the action example and
+`examples/github-actions-sarif.yml` now point to v0.6.0.
+
+### Added
+- Desktop app `remotelint-gui` (optional, in the new `gui/` workspace
+  member; egui/eframe 0.38, Rust 1.95+): open a place/model file, a Luau
+  script or a Rojo project folder with buttons or drag and drop, scan it on
+  a background thread with progress and cancel, then sort and filter the
+  findings (severity, rule, search), see the code around each finding with
+  the fix hint and the `--explain` text, copy a finding, and export the
+  report as JSON or SARIF (the same bytes as the CLI). `remotelint.toml` in
+  the scanned folder is used. No console window on Windows; light/dark
+  follows the system. Release zips `remotelint-gui-<version>-win-x64.zip`,
+  `-mac-arm64.zip`, `-mac-x64.zip` (app bundle) and `-lin-x64.zip`; their
+  names avoid the OS keywords Rokit and Aftman match, so both still install
+  the CLI (see the comment in `.github/workflows/release.yml`). README:
+  "Desktop app".
+- Library: `lint_roots_with_progress` (progress callback that can stop the
+  scan; same report as `lint_roots_with_decoder`), `ScanProgress`,
+  `Rule::explain` (the `--explain` text) and the `subprocess` module (the
+  child-process place decoder, `decode_in_child`,
+  `decode_in_child_cancellable`, `decode_to_json`), moved out of the CLI.
+
+### Changed
+- The repository is a Cargo workspace. The CLI's dependencies are
+  unchanged; installing from git needs the package name:
+  `cargo install --git https://github.com/Xeltic69/remotelint --tag v0.6.0 --locked remotelint`.
 
 ### Fixed
 - RL005: `if isAdmin(player) then return end` (admins leave, every other
