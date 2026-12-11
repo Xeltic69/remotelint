@@ -76,7 +76,10 @@ fn text(report: &Report, st: &Styles) -> String {
             st.reset,
             f.rule_id,
             f.rule_name,
-            f.message
+            // Messages quote source text (remote names, parser messages that
+            // echo the offending character): control characters such as NUL
+            // or ESC are escaped so that the text report stays plain text.
+            crate::place::display_name(&f.message)
         ));
     }
     for p in &report.parse_failures {
@@ -87,7 +90,7 @@ fn text(report: &Report, st: &Styles) -> String {
             st.reset,
             st.error,
             st.reset,
-            p.message
+            crate::place::display_name(&p.message)
         ));
     }
     // One fix hint per rule that fired, in catalogue order.
