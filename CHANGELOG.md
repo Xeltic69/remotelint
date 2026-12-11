@@ -6,14 +6,67 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.6.1] - 2026-12-11
+## [0.6.2] - 2026-12-11
 
-First release since 0.4.1: 0.5.0, 0.5.1 and 0.6.0 were never tagged, so
-this release also contains the desktop app `remotelint-gui`, scanning of
-place/model files, `--explain` and the RL005 changes described under
-[0.6.0] and [0.5.0] in
-[CHANGELOG.md](https://github.com/Xeltic69/remotelint/blob/v0.6.1/CHANGELOG.md).
-No analysis change since 0.6.0.
+First release since 0.4.1 (0.5.0 to 0.6.1 were never tagged). New since
+0.4.1, in short (details under the versions below):
+
+- **Place and model files:** `remotelint MyGame.rbxl` scans `.rbxl`,
+  `.rbxlx`, `.rbxm` and `.rbxmx` saved from Studio, no Rojo needed;
+  findings name the instance path (`ServerScriptService.Shop.Handler`).
+- **Desktop app `remotelint-gui`** for Windows, macOS and Linux
+  (`remotelint-gui-<version>-<platform>.zip`): open or drop a place file,
+  script or project folder, filter the findings, read the code and the fix,
+  export JSON or SARIF.
+- **`--explain <RULE>`** prints what a rule means and how to fix it, with
+  Luau code; the text report ends with a fix hint per rule, in colour on a
+  terminal.
+- **Networking libraries:** server listeners of ByteNet, Blink, Zap,
+  Packet, Red, BridgeNet2, Warp, Comm and Net are analysed as handlers.
+- **RL005 (rate limit):** guards that bound the work (idempotent creation,
+  one-shot flags, per-player caps, admin gates) are recognised, and
+  `Instance.new(..).Parent = x` is seen. A Rojo project file can be passed
+  as the path (`remotelint default.project.json`).
+
+### Fixed
+- RL005 did not count `Health` changes and `.Value` increments as
+  state-changing unless a client argument reached the right-hand side, as
+  its documentation says it does. `player.leaderstats.Coins.Value += 1000`
+  (free currency for anyone firing the remote in a loop),
+  `coins.Value = coins.Value + 1000` and `hum.Health = hum.MaxHealth` in a
+  handler without a rate limit gave no finding; struct fields such as
+  ByteNet's `+= data.amount` neither. Lowering the sender's own health
+  (`player.Character.Humanoid.Health = 0`) is still not reported. Golden
+  vector `rl005_state.luau`. Real-world rescan: 2 new findings in one
+  repository, both correct (docs/real-world-check.md).
+- The text report escapes control characters (NUL, ESC, ...) in messages:
+  a Luau parse error echoed the offending byte raw to stdout.
+- Minimum Rust version: Cargo.toml and the README said 1.85, but the code
+  needs 1.88 (let-chains) and the locked dependencies 1.89 (`smol_str`).
+  Now 1.89, and CI builds the CLI with that version.
+- Desktop app: with `rojo_project` in `remotelint.toml` naming another
+  project file than the one opened, the exported JSON lacked the CLI's
+  warning that the opened file is scanned with its own project.
+- README: the accuracy figures were recounted for 0.6.2 (37 of 39 findings
+  correct, 26 true positives); the 0.5.x table had left out four findings.
+  The text report's protection against crafted instance names is described
+  precisely (no extra lines, but look-alike text is possible; tools should
+  read JSON or SARIF).
+- `examples/github-actions-sarif.yml` uses `codeql-action/upload-sarif@v4`
+  (GitHub's changelog of 2025-10-28 announced the deprecation of CodeQL
+  Action v3 for December 2026).
+
+### Changed
+- Desktop app zips contain `LICENSE.txt` and `THIRD-PARTY-LICENSES.txt`
+  (every bundled crate with its licence and repository).
+- Install instructions, the action example and the SARIF example point to
+  v0.6.2. Install from git with the package name:
+  `cargo install --git https://github.com/Xeltic69/remotelint --tag v0.6.2 --locked remotelint`.
+
+## [0.6.1] - 2026-12-11 (not released)
+
+Never tagged or released; its changes are part of 0.6.2. No analysis
+change since 0.6.0.
 
 ### Added
 - Library: `rojo::with_display_dir` shows Rojo project paths in the report

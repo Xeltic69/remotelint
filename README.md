@@ -39,9 +39,8 @@ remotelint                  # a Rojo project: run it next to default.project.jso
 remotelint --explain RL002  # what a rule means and how to fix it, with Luau code
 ```
 
-Place files, `--explain` and the desktop app are new in 0.6.1, which is not
-released yet (the latest release is 0.4.1). Until it is, build `main` from
-source: `cargo install --git https://github.com/Xeltic69/remotelint --locked remotelint`.
+Place files, `--explain` and the desktop app need 0.6.2 or later (0.4.1
+and older read a place file as Luau and report a parse error).
 
 **3. Read the output** ([`examples/rojo-game`](examples/rojo-game)):
 
@@ -82,12 +81,11 @@ Client/server folders from Rojo project: default.project.json
 ## How accurate is it?
 
 Every finding on 11 public open-source Roblox games was checked by hand
-([full table](docs/real-world-check.md)). After the 0.5.0 rate-limit
-changes, 31 of 33 findings (94%) are factually correct and 22 (67%) point
-at a handler that is really abusable; the two unclear ones are rate-limit
-notes. It is a heuristic, syntactic check: it misses validation done in
+([full table](docs/real-world-check.md)). With 0.6.2, 37 of 39 findings
+(95%) are factually correct and 26 (67%) point at a handler that is really
+abusable; the two unclear ones are rate-limit notes. It is a heuristic, syntactic check: it misses validation done in
 other functions, and recall (how many real bugs it misses) was not measured.
-See [Limitations](#limitations). Status: **alpha** (latest release v0.4.1; 0.6.1 on `main` is not released yet).
+See [Limitations](#limitations). Status: **alpha** (latest release v0.6.2).
 
 ## Why this exists / what exists already
 
@@ -140,11 +138,11 @@ unzip it and put `remotelint` (`remotelint.exe` on Windows) on your `PATH`.
 
 **GitHub Actions:** see [GitHub Actions and code scanning](#github-actions-and-code-scanning).
 
-**From source** with Cargo (not published to crates.io; requires Rust 1.85+,
+**From source** with Cargo (not published to crates.io; requires Rust 1.89+,
 edition 2024):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.4.1 --locked
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.6.2 --locked remotelint
 ```
 
 As a library:
@@ -459,7 +457,9 @@ anyway, matching the "Legacy Scripts are scanned in every location" rule.
 
 Findings name the place file, the instance path (like
 `Instance:GetFullName()` without `game`; control characters in names such as
-newlines are escaped, `\n`, so a crafted name cannot forge report lines) and
+newlines are escaped, `\n`, so a crafted name cannot add report lines; it
+can still contain text that looks like a finding, so tools should read
+`--format json` or `sarif`, not the text report) and
 the line and column inside the script's source:
 
 ```text
@@ -534,14 +534,14 @@ for the runner (Linux, macOS or Windows; x86_64 or arm64), checks it against
 the release checksums and puts it on `PATH`:
 
 ```yaml
-- uses: Xeltic69/remotelint@v0.4.1
+- uses: Xeltic69/remotelint@v0.6.2
   with:
     # optional: run remotelint right away; omit to only install it
     args: src --format sarif --output remotelint.sarif --fail-on never
 ```
 
-Inputs: `version` (default: the version of the ref you use, `0.4.1` for
-`@v0.4.1`) and `args`. Output: `version`. Pin a release tag; there is no
+Inputs: `version` (default: the version of the ref you use, `0.6.2` for
+`@v0.6.2`) and `args`. Output: `version`. Pin a release tag; there is no
 moving `v0` tag.
 
 ## Supported specs and formats
@@ -563,13 +563,13 @@ Real-world check: 11 public open-source Roblox game repositories (1126
 server-side files, 184 handlers), every finding reviewed by hand. Full
 table: [docs/real-world-check.md](docs/real-world-check.md).
 
-| v0.5.1 | Findings | True positive | Correct, low impact | FP / unclear |
+| v0.6.2 | Findings | True positive | Correct, low impact | FP / unclear |
 |---|---|---|---|---|
-| All rules | 33 | 22 (67%) | 9 (27%) | 2 (6%) |
-| Without RL005 | 24 | 16 | 8 | 0 |
-| RL005 (note) | 9 | 6 | 1 | 2 |
+| All rules | 39 | 26 (67%) | 11 (28%) | 2 (5%) |
+| Without RL005 | 27 | 19 | 8 | 0 |
+| RL005 (note) | 12 | 7 | 3 | 2 |
 
-* 94% of findings are factually correct (31/33); 67% point at a genuinely
+* 95% of findings are factually correct (37/39); 67% point at a genuinely
   abusable handler (stalled InvokeClient, spoofable table-as-Player,
   client-chosen inventory keys, unbounded spawning, client-placed deployables).
 * v0.1.0 to v0.4.1 gave 35 findings with 6 FP/unclear, all RL005. v0.5.0
@@ -583,6 +583,11 @@ table: [docs/real-world-check.md](docs/real-world-check.md).
   there is no untouched holdout set any more. Recall was not measured.
 * v0.5.1 tightens the RL005 guards (look-alikes found in review); the
   rescan gives identical findings on all 17 local corpora.
+* v0.6.2 recounts: the 0.5.x table (33) left out three `wave` findings
+  added in v0.2.0 and the place-file copy of a `ruinex` finding (all TP).
+  RL005 now also counts `.Value` increments and `Health` changes that no
+  client argument reaches (2 new findings in `Throw`, both paid upgrades:
+  correct, low impact).
 
 After the 0.2.0 changes (wrapped handlers, varargs) the same repositories were
 rescanned: 10 of 11 give identical findings; `tommyscholly/wave` gains three
