@@ -1,6 +1,6 @@
 //! Report formatting: human text, JSON and SARIF 2.1.0.
 
-use crate::rules::{RULES, rule_index};
+use crate::rules::{Level, RULES, Rule, rule_index};
 use crate::scan::Report;
 use serde_json::{Value, json};
 
@@ -8,16 +8,72 @@ pub const TOOL_NAME: &str = "remotelint";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const INFORMATION_URI: &str = "https://github.com/Xeltic69/remotelint";
 
-/// `path:line:col: level[RL001/name] message`, one per line, plus a summary.
+/// `1 finding`, `2 findings`.
+fn count(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
+/// ANSI styles for [`to_text_styled`]; empty strings when unstyled.
+struct Styles {
+    bold: &'static str,
+    dim: &'static str,
+    error: &'static str,
+    warning: &'static str,
+    note: &'static str,
+    reset: &'static str,
+}
+
+const PLAIN: Styles = Styles {
+    bold: "",
+    dim: "",
+    error: "",
+    warning: "",
+    note: "",
+    reset: "",
+};
+
+const ANSI: Styles = Styles {
+    bold: "\x1b[1m",
+    dim: "\x1b[2m",
+    error: "\x1b[1;31m",
+    warning: "\x1b[1;33m",
+    note: "\x1b[1;36m",
+    reset: "\x1b[0m",
+};
+
+/// `path:line:col: level[RL001/name] message`, one per line, then a fix hint
+/// per rule that fired and a summary.
 pub fn to_text(report: &Report) -> String {
+    text(report, &PLAIN)
+}
+
+/// [`to_text`] with ANSI colours (for a terminal; `anstream` strips them
+/// where they are not supported).
+pub fn to_text_styled(report: &Report) -> String {
+    text(report, &ANSI)
+}
+
+fn text(report: &Report, st: &Styles) -> String {
     let mut s = String::new();
     for f in &report.findings {
+        let colour = match f.level {
+            Level::Error => st.error,
+            Level::Warning => st.warning,
+            Level::Note => st.note,
+        };
         s.push_str(&format!(
-            "{}:{}:{}: {}[{}/{}] {}\n",
+            "{}{}:{}:{}{}: {colour}{}{}[{}/{}] {}\n",
+            st.bold,
             located(&f.path, f.instance.as_deref()),
             f.line,
             f.column,
+            st.reset,
             f.level,
+            st.reset,
             f.rule_id,
             f.rule_name,
             f.message
@@ -25,9 +81,31 @@ pub fn to_text(report: &Report) -> String {
     }
     for p in &report.parse_failures {
         s.push_str(&format!(
-            "{}: parse error: {}\n",
+            "{}{}{}: {}parse error{}: {}\n",
+            st.bold,
             located(&p.path, p.instance.as_deref()),
+            st.reset,
+            st.error,
+            st.reset,
             p.message
+        ));
+    }
+    // One fix hint per rule that fired, in catalogue order.
+    let fired: Vec<&Rule> = RULES
+        .iter()
+        .filter(|r| report.findings.iter().any(|f| f.rule_id == r.id))
+        .collect();
+    if !fired.is_empty() {
+        s.push_str(&format!("\n{}How to fix:{}\n", st.bold, st.reset));
+        for r in &fired {
+            s.push_str(&format!("  {} {:<28} {}\n", r.id, r.name, r.fix));
+        }
+        s.push_str(&format!(
+            "  {}Examples: `remotelint --explain {}` or {}{}\n",
+            st.dim,
+            fired[0].id,
+            fired[0].help_uri(),
+            st.reset
         ));
     }
     let files_with_findings = report
@@ -36,27 +114,75 @@ pub fn to_text(report: &Report) -> String {
         .map(|f| (f.path.as_str(), f.instance.as_deref()))
         .collect::<std::collections::HashSet<_>>()
         .len();
-    s.push_str(&format!(
-        "{} finding(s) in {} file(s) ({} scanned); {} handler(s) analysed, {} unresolved; {} client file(s) skipped; {} parse error(s)\n",
-        report.findings.len(),
-        files_with_findings,
-        report.files_scanned,
-        report.handlers,
-        report.unresolved_handlers,
-        report.files_skipped_client,
-        report.parse_failures.len()
-    ));
+    if !s.is_empty() {
+        s.push('\n');
+    }
+    if report.findings.is_empty() {
+        s.push_str(&format!("{}No findings.{}\n", st.bold, st.reset));
+    } else {
+        let levels: Vec<String> = [Level::Error, Level::Warning, Level::Note]
+            .into_iter()
+            .map(|l| (l, report.findings.iter().filter(|f| f.level == l).count()))
+            .filter(|(_, n)| *n > 0)
+            .map(|(l, n)| count(n, l.as_str()))
+            .collect();
+        s.push_str(&format!(
+            "{}{} in {}{} ({})\n",
+            st.bold,
+            count(report.findings.len(), "finding"),
+            count(files_with_findings, "script"),
+            st.reset,
+            levels.join(", "),
+        ));
+    }
+    let mut scanned = format!(
+        "Scanned {}: {} analysed",
+        count(report.files_scanned, "script"),
+        count(report.handlers, "server handler"),
+    );
+    if report.unresolved_handlers > 0 {
+        scanned.push_str(&format!(
+            ", {} not analysed (the handler function is not visible, e.g. passed in from another module)",
+            report.unresolved_handlers
+        ));
+    }
+    if report.files_skipped_client > 0 {
+        scanned.push_str(&format!(
+            ", {} skipped",
+            count(report.files_skipped_client, "client script")
+        ));
+    }
+    if !report.parse_failures.is_empty() {
+        scanned.push_str(&format!(
+            ", {} not analysed (see above)",
+            count(report.parse_failures.len(), "script")
+        ));
+    }
+    s.push_str(&scanned);
+    s.push('\n');
     if report.place_files > 0 || report.place_files_skipped > 0 {
         s.push_str(&format!(
-            "{} place/model file(s) decoded; {} skipped in Rojo project folders (name a file to scan it)\n",
-            report.place_files, report.place_files_skipped
+            "Place/model files: {} decoded",
+            report.place_files
         ));
+        if report.place_files_skipped > 0 {
+            s.push_str(&format!(
+                ", {} skipped because the folder is a Rojo project (name a file to scan it)",
+                report.place_files_skipped
+            ));
+        }
+        s.push('\n');
     }
     if !report.rojo_projects.is_empty() {
         s.push_str(&format!(
-            "client/server folders from Rojo project: {}
-",
+            "Client/server folders from Rojo project: {}\n",
             report.rojo_projects.join(", ")
+        ));
+    }
+    if report.handlers == 0 && report.unresolved_handlers == 0 && report.parse_failures.is_empty() {
+        s.push_str(&format!(
+            "{}No OnServerEvent/OnServerInvoke handlers were found. Scan the folder or place file with your server scripts; client folders and LocalScripts are skipped (--include-client).{}\n",
+            st.dim, st.reset
         ));
     }
     s

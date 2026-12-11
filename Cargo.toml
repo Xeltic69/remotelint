@@ -1,6 +1,6 @@
 [package]
 name = "remotelint"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Static exploit linter for Roblox RemoteEvent/RemoteFunction server handlers (Luau)"
@@ -20,6 +20,7 @@ name = "remotelint"
 path = "src/main.rs"
 
 [dependencies]
+anstream = "1.0.1"
 clap = { version = "4.6.10", features = ["derive"] }
 full_moon = { version = "3.1.0", features = ["luau"] }
 globset = "0.4.22"

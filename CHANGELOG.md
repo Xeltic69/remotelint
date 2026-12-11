@@ -6,7 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-11
+
 ### Added
+- `--explain <RULE>` prints a rule's page (what it reports, why, how to fix
+  it with a Luau example); every rule page has a new "How to fix" section,
+  and a test checks that each example is itself free of findings.
+- The text report ends with a "How to fix" line for each rule that fired.
+- Colours in the text report when stdout is a terminal (`--color
+  auto|always|never`; `NO_COLOR` / `CLICOLOR` are honoured, and Windows
+  consoles get ANSI support or the console API through `anstream`). Piped
+  output and `--output` files stay plain.
+- A Rojo project file can be passed as the path
+  (`remotelint default.project.json`): its folder is scanned with that
+  project. Before, the JSON file was parsed as Luau and reported as a parse
+  error.
+- RL005 recognises guards that bound costly work: idempotent
+  `if not x:FindFirstChild("Name")` creation, one-shot flags that the
+  handler never resets, per-player caps and admin/developer gates
+  ([docs/rules/RL005.md](docs/rules/RL005.md)); golden vector
+  `rl005_guards.luau` with look-alikes that are still reported. Three of
+  the six RL005 false positives of the real-world check are gone.
 - Server listeners of networking libraries are analysed as handlers
   ([docs/libraries.md](docs/libraries.md), checked against each library's
   source): ByteNet `packets.x.listen(function(data, player))` (the Player is
@@ -86,6 +106,18 @@ All notable changes to this project are documented here. The format follows
   `script`), so code that builds these structs with literals must be
   updated. The CLI and the JSON/SARIF formats only gain fields; the next
   release is therefore 0.5.0, not 0.4.2.
+- The text summary is rewritten for people: `3 findings in 1 script
+  (2 warnings, 1 note)` and `Scanned 2 scripts: 3 server handlers analysed,
+  1 client script skipped`, with plural forms, an explanation of handlers
+  that could not be analysed, and a hint when no handler was found. Scripts
+  that read the text summary need updating; JSON and SARIF are unchanged.
+- `--list-rules` aligns the level column and points to `--explain`.
+
+### Fixed
+- RL005 missed costly calls inside an assignment target:
+  `Instance.new("Part").Parent = workspace` and `x:Clone().Parent = y` were
+  not counted (the rule page's own example was not reported). One new
+  finding in the real-world check (correct, low impact).
 
 ## [0.4.1] - 2026-12-10
 

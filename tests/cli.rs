@@ -94,9 +94,59 @@ fn summary_counts_files_with_findings() {
     let out = bin().arg(fixture("examples/rojo-game")).output().unwrap();
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(
-        s.contains("3 finding(s) in 1 file(s) (2 scanned);"),
+        s.contains("3 findings in 1 script (2 warnings, 1 note)"),
         "unexpected summary: {s}"
     );
+    assert!(
+        s.contains("Scanned 2 scripts: 3 server handlers analysed"),
+        "{s}"
+    );
+}
+
+#[test]
+fn text_report_has_fix_hints_and_no_colour_when_piped() {
+    let esc = char::from(27u8);
+    let out = bin().arg(fixture("examples/rojo-game")).output().unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("How to fix:"), "{s}");
+    assert!(s.contains("RL005 missing-rate-limit"), "{s}");
+    assert!(s.contains("remotelint --explain RL002"), "{s}");
+    assert!(
+        !s.contains(esc),
+        "piped output must not contain ANSI escapes: {s}"
+    );
+    let out = bin()
+        .args(["--color", "always"])
+        .arg(fixture("examples/rojo-game"))
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains(esc));
+}
+
+#[test]
+fn explain_prints_the_rule_page() {
+    let out = bin()
+        .args(["--explain", "missing-rate-limit"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.starts_with("# RL005 `missing-rate-limit`"), "{s}");
+    assert!(s.contains("## How to fix"), "{s}");
+    let out = bin().args(["--explain", "RL999"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn rojo_project_file_as_path_scans_its_folder() {
+    let out = bin()
+        .arg(fixture("examples/rojo-game/default.project.json"))
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{s}");
+    assert!(s.contains("3 findings in 1 script"), "{s}");
+    assert!(!s.contains("parse error"), "{s}");
 }
 
 fn json_of(args: &[&str]) -> serde_json::Value {
@@ -355,7 +405,10 @@ fn files_that_cannot_be_analysed_fail_the_run_unless_allowed() {
     let out = bin().args(["--fail-on", "never", &d]).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("3 parse error(s)"), "{text}");
+    assert!(
+        text.contains("3 scripts not analysed (see above)"),
+        "{text}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

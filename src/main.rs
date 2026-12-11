@@ -17,6 +17,13 @@ enum Format {
     Sarif,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum ColorWhen {
+    Auto,
+    Always,
+    Never,
+}
+
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum FailOn {
     Note,
@@ -83,6 +90,16 @@ struct Cli {
     /// Print the rule catalogue and exit.
     #[arg(long)]
     list_rules: bool,
+
+    /// Explain a rule (ID such as RL005 or name such as missing-rate-limit):
+    /// what it reports, why, and how to fix it with a Luau example.
+    #[arg(long, value_name = "RULE")]
+    explain: Option<String>,
+
+    /// Colour the text report: auto (terminal only, honours NO_COLOR),
+    /// always or never.
+    #[arg(long, value_enum, default_value_t = ColorWhen::Auto)]
+    color: ColorWhen,
 
     /// Internal: decode one place/model file and print its scripts as JSON.
     /// The scan runs this in a child process so that a corrupt or crafted
@@ -206,9 +223,28 @@ fn run(cli: Cli) -> Result<bool, String> {
         for r in RULES {
             println!(
                 "{}  {:<28} {:<8} {}",
-                r.id, r.name, r.default_level, r.short
+                r.id,
+                r.name,
+                r.default_level.as_str(),
+                r.short
             );
         }
+        println!("\nDetails and a Luau fix example: remotelint --explain <RULE>");
+        return Ok(false);
+    }
+    if let Some(key) = &cli.explain {
+        let Some(rule) = remotelint::rules::find_rule(key) else {
+            let ids: Vec<&str> = RULES.iter().map(|r| r.id).collect();
+            return Err(format!(
+                "unknown rule `{key}` (known: {}; see --list-rules)",
+                ids.join(", ")
+            ));
+        };
+        write_stdout(&format!(
+            "{}\nOnline: {}\n",
+            rule.doc.trim_end(),
+            rule.help_uri()
+        ))?;
         return Ok(false);
     }
     let mut cfg = match &cli.config {
@@ -248,16 +284,41 @@ fn run(cli: Cli) -> Result<bool, String> {
         };
         remotelint::rojo::RojoProject::load(&file)?;
     }
+    let mut paths = Vec::with_capacity(cli.paths.len());
     for p in &cli.paths {
         if !p.exists() {
             return Err(format!("path not found: {}", p.display()));
         }
+        // `remotelint default.project.json`: scan the project's folder with
+        // that project file, like `rojo build <project>`.
+        if p.is_file() && is_rojo_project_file(p) {
+            if cfg.rojo_project.is_none() && !cfg.ignore_rojo_project {
+                remotelint::rojo::RojoProject::load(p)?;
+                cfg.rojo_project = Some(p.to_string_lossy().into_owned());
+            }
+            let dir = p.parent().filter(|d| !d.as_os_str().is_empty());
+            paths.push(dir.map_or_else(|| PathBuf::from("."), Path::to_path_buf));
+            continue;
+        }
+        paths.push(p.clone());
     }
     let report = match std::env::current_exe() {
-        Ok(exe) => lint_paths_with_decoder(&cli.paths, &cfg, &|f: &Path| decode_in_child(&exe, f)),
-        Err(_) => remotelint::lint_paths(&cli.paths, &cfg),
+        Ok(exe) => lint_paths_with_decoder(&paths, &cfg, &|f: &Path| decode_in_child(&exe, f)),
+        Err(_) => remotelint::lint_paths(&paths, &cfg),
     };
+    // Colours only for the text report on stdout. anstream honours NO_COLOR /
+    // CLICOLOR, turns on ANSI support in Windows consoles, and falls back to
+    // the console API (or plain text) where ANSI is not available.
+    let choice = match cli.color {
+        ColorWhen::Auto => anstream::AutoStream::choice(&std::io::stdout()),
+        ColorWhen::Always => anstream::ColorChoice::Always,
+        ColorWhen::Never => anstream::ColorChoice::Never,
+    };
+    let styled = cli.output.is_none()
+        && matches!(cli.format, Format::Text)
+        && choice != anstream::ColorChoice::Never;
     let text = match cli.format {
+        Format::Text if styled => output::to_text_styled(&report),
         Format::Text => output::to_text(&report),
         Format::Json => serde_json::to_string_pretty(&output::to_json(&report)).unwrap() + "\n",
         Format::Sarif => serde_json::to_string_pretty(&output::to_sarif(&report)).unwrap() + "\n",
@@ -265,6 +326,7 @@ fn run(cli: Cli) -> Result<bool, String> {
     match &cli.output {
         Some(path) => std::fs::write(path, text)
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
+        None if styled => write_stdout_styled(&text, choice)?,
         None => write_stdout(&text)?,
     }
     for w in &report.warnings {
@@ -294,6 +356,24 @@ fn write_stdout(text: &str) -> Result<(), String> {
         Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("cannot write to stdout: {e}")),
         _ => Ok(()),
     }
+}
+
+/// [`write_stdout`] for text with ANSI colours.
+fn write_stdout_styled(text: &str, choice: anstream::ColorChoice) -> Result<(), String> {
+    use std::io::{ErrorKind, Write};
+    let mut out = anstream::AutoStream::new(std::io::stdout().lock(), choice);
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("cannot write to stdout: {e}")),
+        _ => Ok(()),
+    }
+}
+
+/// `default.project.json`, `game.project.json`, `x.project.jsonc`.
+fn is_rojo_project_file(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        let n = n.to_ascii_lowercase();
+        n.ends_with(".project.json") || n.ends_with(".project.jsonc")
+    })
 }
 
 fn main() -> ExitCode {

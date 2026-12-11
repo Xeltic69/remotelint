@@ -3,25 +3,86 @@
 [![CI](https://github.com/Xeltic69/remotelint/actions/workflows/ci.yml/badge.svg)](https://github.com/Xeltic69/remotelint/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Xeltic69/remotelint?sort=semver)](https://github.com/Xeltic69/remotelint/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Language](https://img.shields.io/github/languages/top/Xeltic69/remotelint)
-[![Last commit](https://img.shields.io/github/last-commit/Xeltic69/remotelint)](https://github.com/Xeltic69/remotelint/commits/main)
 
-**Static exploit linter for Roblox RemoteEvent / RemoteFunction server handlers.**
+**Find RemoteEvent and RemoteFunction handlers that trust the client, before exploiters do.**
 
-remotelint parses the Luau code of a Roblox project (a Rojo folder or a
-Studio place/model file such as `MyGame.rbxl`), finds every
-`OnServerEvent` / `OnServerInvoke` handler (also Knit services and the
-server listeners of networking libraries such as Blink, Zap, ByteNet,
-BridgeNet2, Warp and RbxUtil Net/Comm) and reports the classic remote
-exploits before they ship: client arguments used without a type check, numbers
-without a NaN/infinity check, client-supplied Instances modified without an
-ownership check, client values flowing into damage, health, currency,
-DataStore, purchase and position sinks, costly handlers without a rate limit,
-and server-side `InvokeClient`. It is a Rust library and CLI with text, JSON
-and SARIF 2.1.0 output, so findings show up in GitHub code scanning.
+Exploiters can fire any remote with any arguments, as often as they like.
+remotelint reads the server scripts of your Roblox game (a place file saved
+from Studio, or a Rojo project) and points at handlers that use client
+values without checking them: arguments without a type check, numbers
+without a NaN check, Instances changed without an ownership check, client
+values flowing into damage, currency, DataStores or positions, costly
+handlers without a rate limit, and `InvokeClient` on the server. It is one
+small binary: no Studio plugin, nothing runs inside your game, and it works
+in CI.
 
-Status: **alpha** (v0.4.1). Heuristic, syntactic analysis; see
-[Limitations](#limitations) and the [real-world check](#tested-against).
+## Quick start
+
+**1. Install** with [Rokit](https://github.com/rojo-rbx/rokit), run in your project folder:
+
+```sh
+rokit add Xeltic69/remotelint
+```
+
+No Rokit? Download the zip for your system from the
+[latest release](https://github.com/Xeltic69/remotelint/releases/latest)
+(Windows, macOS, Linux), unzip it and run `remotelint` (`remotelint.exe`)
+from a terminal. More options: [Install](#install).
+
+**2. Scan** a place file (Studio: *File > Save to File As...*, `.rbxl` or
+`.rbxlx`) or a Rojo project:
+
+```sh
+remotelint MyGame.rbxl      # a place or model file, no Rojo needed
+remotelint                  # a Rojo project: run it next to default.project.json
+remotelint --explain RL002  # what a rule means and how to fix it, with Luau code
+```
+
+**3. Read the output** ([`examples/rojo-game`](examples/rojo-game)):
+
+```text
+$ remotelint
+src/server/Shop.server.luau:8:1: note[RL005/missing-rate-limit] OnServerEvent handler for `Remotes.Buy` does costly or state-changing work (value change) with no visible rate limit or debounce
+src/server/Shop.server.luau:13:42: warning[RL002/number-not-finite] number argument `amount` is used without a NaN/infinity check (`amount ~= amount` or math.isfinite); NaN passes every range check
+src/server/Shop.server.luau:42:2: warning[RL003/instance-without-ownership] client-supplied Instance `tool` is modified (assignment to `tool.Parent`) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison)
+
+How to fix:
+  RL002 number-not-finite            reject NaN and infinity, e.g. `if not math.isfinite(amount) then return end`
+  RL003 instance-without-ownership   check that the Instance belongs to the sender, e.g. `if not tool:IsDescendantOf(player.Character) then return end`
+  RL005 missing-rate-limit           keep a per-player timestamp and return early when the last call was too recent (`os.clock()`)
+  Examples: `remotelint --explain RL002` or https://github.com/Xeltic69/remotelint/blob/main/docs/rules/RL002.md
+
+3 findings in 1 script (2 warnings, 1 note)
+Scanned 2 scripts: 3 server handlers analysed, 1 client script skipped
+Client/server folders from Rojo project: default.project.json
+```
+
+* Each line is `script:line:column: level[rule] message`. In a place file
+  the script is its path in the game tree:
+  `MyGame.rbxl:ServerScriptService.Shop:12:5`.
+* **error**: a client value reaches damage, health or currency directly.
+  **warning**: a missing check that an exploiter can use. **note**: a
+  missing rate limit, the least precise rule; review it rather than trusting
+  it blindly.
+* *How to fix* gives one line per rule; `remotelint --explain <rule>` (or the
+  [rule pages](docs/rules)) shows a complete Luau example.
+* Exit code `0`: nothing found, `1`: findings (or scripts that could not be
+  parsed), `2`: wrong arguments or config. Colours are used in a terminal
+  only (`--color never`, or set `NO_COLOR`, to turn them off).
+* LocalScripts and client folders are skipped: exploiters control the
+  client anyway, so only server code is checked.
+* A wrong finding? Add `-- remotelint-ignore: RL005` above the line, or see
+  [Suppression and configuration](#suppression-and-configuration).
+
+## How accurate is it?
+
+Every finding on 11 public open-source Roblox games was checked by hand
+([full table](docs/real-world-check.md)). After the 0.5.0 rate-limit
+changes, 31 of 33 findings (94%) are factually correct and 22 (67%) point
+at a handler that is really abusable; the two unclear ones are rate-limit
+notes. It is a heuristic, syntactic check: it misses validation done in
+other functions, and recall (how many real bugs it misses) was not measured.
+See [Limitations](#limitations). Status: **alpha** (v0.5.0).
 
 ## Why this exists / what exists already
 
@@ -39,7 +100,11 @@ but the existing tools do not check it statically:
   and are not usable as a CI gate with SARIF.
 
 remotelint fills the gap with a small CI-friendly static check. It complements
-(not replaces) a runtime guard layer and code review.
+(not replaces) a runtime guard layer and code review. It finds every
+`OnServerEvent` / `OnServerInvoke` handler, Knit service methods and the
+server listeners of Blink, Zap, ByteNet, Packet, Red, BridgeNet2, Warp and
+RbxUtil Net/Comm, and writes text, JSON or SARIF 2.1.0 (GitHub code
+scanning).
 
 ## Install
 
@@ -73,7 +138,7 @@ unzip it and put `remotelint` (`remotelint.exe` on Windows) on your `PATH`.
 edition 2024):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.4.1 --locked
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.5.0 --locked
 ```
 
 As a library:
@@ -82,29 +147,24 @@ As a library:
 cargo add --git https://github.com/Xeltic69/remotelint remotelint
 ```
 
-## Quickstart
+## Usage
 
 ```sh
 remotelint                      # scan the current directory
 remotelint src                  # scan a Rojo src folder
-remotelint src -f sarif -o remotelint.sarif
+remotelint default.project.json # scan a Rojo project's folder with that project file
 remotelint MyGame.rbxl          # a Studio place file, no Rojo needed
+remotelint src -f sarif -o remotelint.sarif
 remotelint --list-rules
-```
-
-Output for [`examples/rojo-game`](examples/rojo-game):
-
-```text
-src/server/Shop.server.luau:8:1: note[RL005/missing-rate-limit] OnServerEvent handler for `Remotes.Buy` does costly or state-changing work (value change) with no visible rate limit or debounce
-src/server/Shop.server.luau:13:42: warning[RL002/number-not-finite] number argument `amount` is used without a NaN/infinity check (`amount ~= amount` or math.isfinite); NaN passes every range check
-src/server/Shop.server.luau:42:2: warning[RL003/instance-without-ownership] client-supplied Instance `tool` is modified (assignment to `tool.Parent`) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison)
-3 finding(s) in 1 file(s) (2 scanned); 3 handler(s) analysed, 0 unresolved; 1 client file(s) skipped; 0 parse error(s)
-client/server folders from Rojo project: default.project.json
+remotelint --explain missing-rate-limit
 ```
 
 Exit codes: `0` no findings at or above `--fail-on` (default `note`, i.e. any
 finding), `1` findings or files that could not be analysed, `2` usage/config/I-O
 error. `--fail-on never` always exits 0 on success.
+
+The text report is meant for people and may change between versions; use
+`--format json` or `--format sarif` in scripts and CI.
 
 A file that cannot be parsed or read is reported (text output, JSON
 `parse_failures`, SARIF `toolExecutionNotifications`) and makes the exit code
@@ -393,14 +453,14 @@ for the runner (Linux, macOS or Windows; x86_64 or arm64), checks it against
 the release checksums and puts it on `PATH`:
 
 ```yaml
-- uses: Xeltic69/remotelint@v0.4.1
+- uses: Xeltic69/remotelint@v0.5.0
   with:
     # optional: run remotelint right away; omit to only install it
     args: src --format sarif --output remotelint.sarif --fail-on never
 ```
 
-Inputs: `version` (default: the version of the ref you use, `0.4.1` for
-`@v0.4.1`) and `args`. Output: `version`. Pin a release tag; there is no
+Inputs: `version` (default: the version of the ref you use, `0.5.0` for
+`@v0.5.0`) and `args`. Output: `version`. Pin a release tag; there is no
 moving `v0` tag.
 
 ## Supported specs and formats
@@ -418,22 +478,28 @@ moving `v0` tag.
 
 ## Tested against
 
-Real-world check on 2026-12-10: 11 public open-source Roblox game repositories
-(1126 server-side files, 184 handlers), all 35 findings reviewed by hand. Full
+Real-world check: 11 public open-source Roblox game repositories (1126
+server-side files, 184 handlers), every finding reviewed by hand. Full
 table: [docs/real-world-check.md](docs/real-world-check.md).
 
-| | Findings | True positive | Correct, low impact | FP / unclear |
+| v0.5.0 | Findings | True positive | Correct, low impact | FP / unclear |
 |---|---|---|---|---|
-| All rules | 35 | 21 (60%) | 8 (23%) | 6 (17%) |
+| All rules | 33 | 22 (67%) | 9 (27%) | 2 (6%) |
 | Without RL005 | 24 | 16 | 8 | 0 |
-| Holdout repos only (not used for tuning) | 8 | 4 | 3 | 1 |
+| RL005 (note) | 9 | 6 | 1 | 2 |
 
-* 83% of findings are factually correct (29/35); 60% point at a genuinely
+* 94% of findings are factually correct (31/33); 67% point at a genuinely
   abusable handler (stalled InvokeClient, spoofable table-as-Player,
   client-chosen inventory keys, unbounded spawning, client-placed deployables).
-* All FPs come from RL005 (note level), which cannot see state guards or caps.
-* 8 of the 11 repositories were used to tune heuristics; 3 were held out.
-  Recall was not measured.
+* v0.1.0 to v0.4.1 gave 35 findings with 6 FP/unclear, all RL005. v0.5.0
+  recognises idempotent `FindFirstChild` creation, one-shot flags,
+  per-player caps and admin gates (3 FPs gone), and now sees
+  `Instance.new(...).Parent = x` and `x:Clone().Parent = x` (1 new finding,
+  correct, low impact). Re-reviewing showed that one former "FP" is a true
+  positive: the one-shot flag covers only part of the handler.
+* 8 of the 11 repositories were used to tune heuristics; 3 were held out
+  until v0.4.1. The 0.5.0 RL005 changes were checked against all 11, so
+  there is no untouched holdout set any more. Recall was not measured.
 
 After the 0.2.0 changes (wrapped handlers, varargs) the same repositories were
 rescanned: 10 of 11 give identical findings; `tommyscholly/wave` gains three

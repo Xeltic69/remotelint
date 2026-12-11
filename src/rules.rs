@@ -49,6 +49,11 @@ pub struct Rule {
     pub full: &'static str,
     /// GitHub code scanning `security-severity` (0.0 - 10.0).
     pub security_severity: &'static str,
+    /// One-line fix hint for the text report.
+    pub fix: &'static str,
+    /// The rule's documentation page (`docs/rules/<id>.md`), printed by
+    /// `--explain`.
+    pub doc: &'static str,
 }
 
 impl Rule {
@@ -68,6 +73,8 @@ pub const RULES: &[Rule] = &[
         short: "Client argument used without a type check",
         full: "A value received from the client in a RemoteEvent/RemoteFunction server handler is used directly (arithmetic, comparison, indexing, method call, iteration) but the handler never checks its type with typeof/type/tonumber/assert, the t library, or a configured validator.",
         security_severity: "5.0",
+        fix: "check the type first, e.g. `if typeof(amount) ~= \"number\" then return end`",
+        doc: include_str!("../docs/rules/RL001.md"),
     },
     Rule {
         id: "RL002",
@@ -76,6 +83,8 @@ pub const RULES: &[Rule] = &[
         short: "Client number used without a NaN/infinity check",
         full: "A client argument is type-checked as a number and then used in arithmetic or comparisons, but the handler never rejects NaN or infinity (x ~= x, math.isfinite, comparison with math.huge). NaN passes every range check because all comparisons with NaN are false.",
         security_severity: "6.0",
+        fix: "reject NaN and infinity, e.g. `if not math.isfinite(amount) then return end`",
+        doc: include_str!("../docs/rules/RL002.md"),
     },
     Rule {
         id: "RL003",
@@ -84,6 +93,8 @@ pub const RULES: &[Rule] = &[
         short: "Client-supplied Instance modified without an ownership check",
         full: "A client argument is used as an Instance and modified (Destroy, Clone, SetAttribute, property assignment, TakeDamage, PivotTo ...) without an ownership or location check such as IsDescendantOf, IsAncestorOf, FindFirstAncestor*, GetPlayerFromCharacter or a comparison against a server-side value.",
         security_severity: "7.0",
+        fix: "check that the Instance belongs to the sender, e.g. `if not tool:IsDescendantOf(player.Character) then return end`",
+        doc: include_str!("../docs/rules/RL003.md"),
     },
     Rule {
         id: "RL004",
@@ -92,6 +103,8 @@ pub const RULES: &[Rule] = &[
         short: "Client-controlled value reaches a sensitive sink",
         full: "A client argument flows directly into a sensitive operation: Humanoid:TakeDamage, Health/MaxHealth, leaderstats or incremented .Value objects, DataStore SetAsync/UpdateAsync/IncrementAsync/RemoveAsync, MarketplaceService calls, :Destroy on an instance looked up by a client value, or CFrame/Position/velocity/WalkSpeed sets. Damage, health and currency increments are always reported; the others only when no bounds or membership check is visible.",
         security_severity: "8.0",
+        fix: "let the server decide the value, or clamp / look it up first (`math.clamp`, a table of allowed values)",
+        doc: include_str!("../docs/rules/RL004.md"),
     },
     Rule {
         id: "RL005",
@@ -100,6 +113,8 @@ pub const RULES: &[Rule] = &[
         short: "Costly or state-changing handler without a rate limit",
         full: "The handler performs costly or state-changing work (DataStore or HTTP calls, Instance.new, Clone, raycasts, pathfinding, damage, currency changes) but contains no visible rate limit or debounce (cooldown/debounce/throttle names, time calls such as os.clock or tick, or a configured rate-limiter function).",
         security_severity: "4.0",
+        fix: "keep a per-player timestamp and return early when the last call was too recent (`os.clock()`)",
+        doc: include_str!("../docs/rules/RL005.md"),
     },
     Rule {
         id: "RL006",
@@ -108,6 +123,8 @@ pub const RULES: &[Rule] = &[
         short: "RemoteFunction:InvokeClient called on the server",
         full: "The server calls RemoteFunction:InvokeClient. A client can delay its answer indefinitely (yielding the server thread forever), disconnect, or throw an error that propagates to the server. Prefer RemoteEvents for server-to-client messages.",
         security_severity: "5.0",
+        fix: "send server-to-client messages with a RemoteEvent (`FireClient`) instead of waiting on `InvokeClient`",
+        doc: include_str!("../docs/rules/RL006.md"),
     },
 ];
 

@@ -138,7 +138,7 @@ fn cli_text_json_sarif() {
         "{text}"
     );
     assert!(text.contains("place_runcontext.rbxlx:ServerScriptService.Broken: parse error:"));
-    assert!(text.contains("1 place/model file(s) decoded"));
+    assert!(text.contains("Place/model files: 1 decoded"));
 
     let out = bin()
         .arg(place_fixture())
