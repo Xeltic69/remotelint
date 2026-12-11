@@ -11,11 +11,11 @@ jobs:
   remotelint:
     runs-on: ubuntu-latest
     env:
-      REMOTELINT_VERSION: 0.5.1
+      REMOTELINT_VERSION: 0.4.1
     steps:
       - uses: actions/checkout@v4
       # Prebuilt static Linux binary from the GitHub release: no Rust toolchain,
-      # no compile step. Alternative: `uses: Xeltic69/remotelint@v0.5.1`
+      # no compile step. Alternative: `uses: Xeltic69/remotelint@v0.4.1`
       # (see the README), which also verifies the release checksum.
       - name: Install remotelint
         run: |

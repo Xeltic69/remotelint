@@ -38,6 +38,10 @@ remotelint                  # a Rojo project: run it next to default.project.jso
 remotelint --explain RL002  # what a rule means and how to fix it, with Luau code
 ```
 
+Place files and `--explain` are new in 0.5.1, which is not released yet
+(the latest release is 0.4.1). Until it is, build `main` from source:
+`cargo install --git https://github.com/Xeltic69/remotelint --locked`.
+
 **3. Read the output** ([`examples/rojo-game`](examples/rojo-game)):
 
 ```text
@@ -82,7 +86,7 @@ changes, 31 of 33 findings (94%) are factually correct and 22 (67%) point
 at a handler that is really abusable; the two unclear ones are rate-limit
 notes. It is a heuristic, syntactic check: it misses validation done in
 other functions, and recall (how many real bugs it misses) was not measured.
-See [Limitations](#limitations). Status: **alpha** (v0.5.1).
+See [Limitations](#limitations). Status: **alpha** (latest release v0.4.1; 0.5.1 on `main` is not released yet).
 
 ## Why this exists / what exists already
 
@@ -138,7 +142,7 @@ unzip it and put `remotelint` (`remotelint.exe` on Windows) on your `PATH`.
 edition 2024):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.5.1 --locked
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.4.1 --locked
 ```
 
 As a library:
@@ -456,14 +460,14 @@ for the runner (Linux, macOS or Windows; x86_64 or arm64), checks it against
 the release checksums and puts it on `PATH`:
 
 ```yaml
-- uses: Xeltic69/remotelint@v0.5.1
+- uses: Xeltic69/remotelint@v0.4.1
   with:
     # optional: run remotelint right away; omit to only install it
     args: src --format sarif --output remotelint.sarif --fail-on never
 ```
 
-Inputs: `version` (default: the version of the ref you use, `0.5.1` for
-`@v0.5.1`) and `args`. Output: `version`. Pin a release tag; there is no
+Inputs: `version` (default: the version of the ref you use, `0.4.1` for
+`@v0.4.1`) and `args`. Output: `version`. Pin a release tag; there is no
 moving `v0` tag.
 
 ## Supported specs and formats

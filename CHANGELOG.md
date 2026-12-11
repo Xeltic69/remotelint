@@ -6,9 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.5.1] - 2026-12-11
-
-0.5.0 was never tagged or released; its changes below ship with 0.5.1.
+To be released as 0.5.1 (the version in `Cargo.toml`). 0.5.0 was never
+tagged or released; its changes below ship with 0.5.1. The README, the
+action example and `examples/github-actions-sarif.yml` keep pointing to
+v0.4.1 until the v0.5.1 release exists.
 
 ### Fixed
 - RL005: `if isAdmin(player) then return end` (admins leave, every other
@@ -34,7 +35,7 @@ All notable changes to this project are documented here. The format follows
 - `lint_roots_with_decoder` (library API): scan roots with a project file
   each.
 
-## [0.5.0] - 2026-12-11 (not released)
+## [0.5.0] - not released
 
 ### Added
 - `--explain <RULE>` prints a rule's page (what it reports, why, how to fix
