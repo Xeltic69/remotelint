@@ -39,7 +39,7 @@ remotelint                  # a Rojo project: run it next to default.project.jso
 remotelint --explain RL002  # what a rule means and how to fix it, with Luau code
 ```
 
-Place files, `--explain` and the desktop app need 0.6.2 or later (0.4.1
+Place files, `--explain` and the desktop app need 0.7.0 or later (0.4.1
 and older read a place file as Luau and report a parse error).
 
 **3. Read the output** ([`examples/rojo-game`](examples/rojo-game)):
@@ -80,12 +80,16 @@ Client/server folders from Rojo project: default.project.json
 
 ## How accurate is it?
 
-Every finding on 11 public open-source Roblox games was checked by hand
-([full table](docs/real-world-check.md)). With 0.6.2, 37 of 39 findings
-(95%) are factually correct and 26 (67%) point at a handler that is really
-abusable; the two unclear ones are rate-limit notes. It is a heuristic, syntactic check: it misses validation done in
-other functions, and recall (how many real bugs it misses) was not measured.
-See [Limitations](#limitations). Status: **alpha** (latest release v0.6.2).
+Every finding on 41 public open-source Roblox games was labelled by hand
+([full table](docs/real-world-check.md)). With 0.7.0, none of the 159
+findings was a false positive (0.6.2: 9 of 132); 85 (53%) point at a handler
+that is really abusable and 74 are correct but low impact (often "a wrong
+type only makes the handler throw"). On the 11 original repositories: 46
+findings, 27 true positives, 0 false positives. It is a heuristic, syntactic
+check and misses real bugs: of about 12 abusable handlers that 0.6.2 left
+silent in a hand-read sample, 0.7.0 reports 4. One reviewer labelled
+everything; a held-out set of 11 more repositories has not been measured yet.
+See [Limitations](#limitations). Status: **alpha** (latest release v0.7.0).
 
 ## Why this exists / what exists already
 
@@ -142,7 +146,7 @@ unzip it and put `remotelint` (`remotelint.exe` on Windows) on your `PATH`.
 edition 2024):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.6.2 --locked remotelint
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.7.0 --locked remotelint
 ```
 
 As a library:
@@ -534,14 +538,14 @@ for the runner (Linux, macOS or Windows; x86_64 or arm64), checks it against
 the release checksums and puts it on `PATH`:
 
 ```yaml
-- uses: Xeltic69/remotelint@v0.6.2
+- uses: Xeltic69/remotelint@v0.7.0
   with:
     # optional: run remotelint right away; omit to only install it
     args: src --format sarif --output remotelint.sarif --fail-on never
 ```
 
-Inputs: `version` (default: the version of the ref you use, `0.6.2` for
-`@v0.6.2`) and `args`. Output: `version`. Pin a release tag; there is no
+Inputs: `version` (default: the version of the ref you use, `0.7.0` for
+`@v0.7.0`) and `args`. Output: `version`. Pin a release tag; there is no
 moving `v0` tag.
 
 ## Supported specs and formats
@@ -563,14 +567,25 @@ Real-world check: 11 public open-source Roblox game repositories (1126
 server-side files, 184 handlers), every finding reviewed by hand. Full
 table: [docs/real-world-check.md](docs/real-world-check.md).
 
-| v0.6.2 | Findings | True positive | Correct, low impact | FP / unclear |
+| v0.7.0 | Findings | True positive | Correct, low impact | FP / unclear |
 |---|---|---|---|---|
-| All rules | 39 | 26 (67%) | 11 (28%) | 2 (5%) |
-| Without RL005 | 27 | 19 | 8 | 0 |
-| RL005 (note) | 12 | 7 | 3 | 2 |
+| All rules | 46 | 27 (59%) | 19 (41%) | 0 |
+| Without RL005 | 36 | 20 | 16 | 0 |
+| RL005 (note) | 10 | 7 | 3 | 0 |
 
-* 95% of findings are factually correct (37/39); 67% point at a genuinely
-  abusable handler (stalled InvokeClient, spoofable table-as-Player,
+* v0.7.0 on the 11 repositories: the 2 unclear RL005 notes are gone (state
+  flags); 11 findings are new: 3 true positives (client data stored in a
+  global table, an unbounded client number reaching a projectile velocity
+  through a helper, and a client CFrame table that 0.6.2 reported as RL001
+  and 0.7.0 as RL004) and 8 correct but low impact (6 of them notes); one
+  RL001 is folded into the RL004 on the same line. v0.6.2: 39 findings,
+  26 TP, 11 low impact, 2 unclear.
+* Wider corpus (v0.7.0): 41 repositories (these 11, 7 more used earlier and
+  23 new ones): 159 findings, 85 TP, 74 low impact, 0 FP; v0.6.2 gave 132
+  findings with 9 FP. Details and the per-rule table:
+  [real-world check](docs/real-world-check.md#v070-detection-accuracy-2026-12-11).
+* 0.6.2: 95% of findings were factually correct (37/39); 67% pointed at a
+  genuinely abusable handler (stalled InvokeClient, spoofable table-as-Player,
   client-chosen inventory keys, unbounded spawning, client-placed deployables).
 * v0.1.0 to v0.4.1 gave 35 findings with 6 FP/unclear, all RL005. v0.5.0
   recognises idempotent `FindFirstChild` creation, one-shot flags,
@@ -620,12 +635,15 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
 
 ## Limitations
 
-* Syntactic and flow-insensitive within a handler: a check anywhere in the
-  handler counts, regardless of order or branch. Only `tonumber` aliases are
-  tracked (`local n = tonumber(a)`); plain copies (`local n = a`) and fields
-  (`local id = data.id`) are not analysed.
+* Syntactic and mostly flow-insensitive within a handler: an RL001 type
+  check must come before the use, but other checks count anywhere in the
+  handler, regardless of branch. RL004 follows local copies, arithmetic,
+  fields of client tables, loop variables and one level of same-file helper
+  functions; deeper call chains and other modules are not followed.
 * Validation done in another function is invisible; arguments that are only
-  forwarded are therefore not reported (fewer false positives, more misses).
+  forwarded to another module are therefore not reported (fewer false
+  positives, more misses). Damage or currency changed through custom helper
+  APIs (`stats:updateProperty("health", ...)`) is not seen as a sink.
 * Varargs are only tracked through `local a, b = ...` and
   `local a, b = select(n, ...)` (literal `n`); `{...}` and `table.unpack` are not. Wrappers are not modelled: any wrapper
   is assumed to rate-limit, and a schema-like argument (table, call or

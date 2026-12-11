@@ -1,10 +1,13 @@
-# Real-world check (2026-12-10, remotelint v0.1.0; updated for v0.6.2)
+# Real-world check (2026-12-10, remotelint v0.1.0; updated for v0.7.0)
 
-**Current numbers (v0.6.2, 11 original repositories): 39 findings, 26 TP
-(67%), 11 correct but low impact, 2 unclear; 37/39 (95%) factually correct.**
-The tables in the first sections are the v0.1.0 baseline; each later section
-lists what changed. The [v0.6.2 section](#v062-rl005-state-changes-without-a-client-argument-2026-12-11)
-recounts all findings.
+**Current numbers (v0.7.0, 11 original repositories): 46 findings, 27 TP
+(59%), 19 correct but low impact, 0 false positives. On 41 repositories:
+159 findings, 85 TP, 74 low impact, 0 false positives (v0.6.2: 132
+findings, 9 false positives).** The tables in the first sections are the
+v0.1.0 baseline; each later section lists what changed. The
+[v0.7.0 section](#v070-detection-accuracy-2026-12-11) has the current
+counts; the [v0.6.2 section](#v062-rl005-state-changes-without-a-client-argument-2026-12-11)
+recounts the 0.6.2 findings.
 
 Public open-source Roblox game repositories were shallow-cloned and scanned
 with default settings (no config). Every finding was reviewed by hand in its
@@ -420,3 +423,70 @@ Factually correct: 37/39 = 95%. Strict precision: 26/39 = 67%. Per
 repository: zombie-strike 5, Evostrike 10, Operation-Scorpion 5, ruinex 2,
 brick 1, wave 6, district 0, roblox-code 0, Throw 5, Roblux 3, banana-arc 2.
 With the 6 Knit repositories: 40 findings on 17 corpora (0.6.1: 38).
+
+## v0.7.0: detection accuracy (2026-12-11)
+
+**Corpus.** 41 public repositories, shallow clones at their HEAD of
+2026-12-11: the 11 original ones above, 7 more from the earlier Knit and
+networking-library checks and 23 new public game
+repositories found through GitHub code search (`OnServerEvent`,
+`OnServerInvoke`, Knit, BridgeNet2, ByteNet, Warp, Red). 11 further new
+repositories were set aside as a held-out set before any change and have not
+been scanned with 0.7.0 by the person tuning the rules. Run as
+`cd <corpus> && remotelint --format json --fail-on never .` (default
+options). Every 0.6.2 finding was labelled TP (really abusable), LOW
+(correct, low impact) or FP; every finding that is new in 0.7.0 was read and
+labelled the same way. One reviewer did all labelling.
+
+| Rule | 0.6.2 findings (TP/LOW/FP) | 0.7.0 findings (TP/LOW/FP) | FP removed | TP removed | New TP | New LOW |
+|---|---|---|---|---|---|---|
+| RL001 | 70 (28/40/2) | 93 (36/57/0) | 2 | 2 (folded into RL004) | 10 | 19 |
+| RL002 | 5 (0/4/1) | 4 (0/4/0) | 1 | 0 | 0 | 0 |
+| RL003 | 3 (3/0/0) | 7 (7/0/0) | 0 | 1 (moved) | 5 | 0 |
+| RL004 | 14 (12/1/1) | 15 (14/1/0) | 1 | 1 (duplicate) | 3 | 0 |
+| RL005 | 33 (19/9/5) | 33 (22/11/0) | 5 | 0 | 3 | 2 |
+| RL006 | 7 (6/1/0) | 7 (6/1/0) | 0 | 0 | 0 | 0 |
+| **All** | **132 (68/55/9)** | **159 (85/74/0)** | **9** | **4** | **21** | **21** |
+
+The four removed TP reports are not lost bugs: two RL001 reports
+(`wave STAS3N:50`, `Roblux TAS_Server:64`) are folded into an RL004 for the
+same argument on the same line (one of them is new in 0.7.0), the RL003 in
+`blox-dutty Lobby2` moved from the `:Destroy()` line to the `:TakeDamage()`
+line with a hit-check message, and a second RL004 for the same client
+position written to another part of the same effect is merged into the
+first (one report per argument and movement property).
+
+False positives removed: RL005 state flags (`Collected.Value`, an
+`ActiveRange` attribute, `epicFails.CreateLobby`, "already in a lobby"; 5),
+RL001 in a vendored `Knit-main/test` script (2), RL004 on a `.Unit`
+direction times a fixed distance (1), RL002 on a number used only as a
+table key (1).
+
+New true positives, for example: a function-form `OnServerInvoke` that
+clones any gun model per call (`blox-dutty EventHandler:9`), a free-model
+gun kit that lets the client set any property of any Instance
+(`Joint[Prop] = ...`) or destroy any value object, `not typeof(x) == "T"`
+guards that never reject anything (6 in `JDMEDIA-Blade-Ball`, labelled low
+impact), an equality on one element that hid an unchecked client table
+(`call-to-arms WeaponService:57`), damage to any humanoid at any distance
+behind a self-exclusion check (`Last-Ember DamageServer:31`), and a
+negative amount that adds bows (`UltimateArrowSimulator Bows:48`, an upper
+bound only).
+
+**Missed bugs.** About 80 handlers that 0.6.2 left silent were read in the
+23 new repositories; about 12 had a real problem. 0.7.0 reports 4 of them
+(the function-form handler, the two broken guards, the one-element
+equality). Still missed: damage and currency changed through custom helper
+APIs (4), client choices stored without an unlock or ownership check (3),
+logic bugs inside delegated Knit server functions (2). Relays to all
+clients have no rule (2, low impact). This is a rough sample, not a
+measured recall.
+
+**Notes.** 7 RL001 reports are notes because the value never leaves the
+handler. The plan expected more of the 40 "errors only" RL001 reports of
+0.6.2 to become notes; none did, because their values are passed to other
+functions, stored or used as keys, which the rule treats as leaving the
+handler.
+
+**Benchmark.** Every pattern above has a minimal reproduction in
+`tests/bench/*.luau` (`cargo test --test bench`).
