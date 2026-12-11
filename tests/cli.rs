@@ -465,7 +465,8 @@ fn library_messages_name_the_library_and_chained_object() {
     );
     // A plain RemoteEvent next to a Packet object keeps the plain label.
     assert!(
-        packet.contains("of the OnServerEvent handler for `Remotes.Sell`"),
+        packet.contains("OnServerEvent handler for `Remotes.Sell`")
+            && !packet.contains("Packet OnServerEvent handler for `Remotes.Sell`"),
         "{packet}"
     );
     let bridge = text("tests/vectors/lib_bridgenet2_ratelimit.luau");
@@ -478,4 +479,65 @@ fn library_messages_name_the_library_and_chained_object() {
         warp.contains("Warp handler for `Warp.Server(\"Chained\")`"),
         "{warp}"
     );
+}
+
+#[test]
+fn text_report_escapes_control_characters_in_messages() {
+    // A parse error echoes the offending character; before 0.6.2 a NUL or
+    // ESC byte in a .luau file reached stdout raw (the JSON escaped it).
+    let dir = std::env::temp_dir().join(format!("rl-ctrl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("bad.luau");
+    std::fs::write(&file, b"local a = 1\n\x00\x1b[31m\n").unwrap();
+    let out = bin()
+        .args(["--color", "never"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(s.contains("parse error"), "{s}");
+    assert!(
+        !s.chars().any(|c| c.is_control() && c != '\n'),
+        "raw control character in {s:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--init` writes a commented config that parses and changes nothing, and
+/// never overwrites an existing one.
+#[test]
+fn init_writes_a_commented_config_once() {
+    let dir = std::env::temp_dir().join(format!("rl-init-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = bin().arg("--init").current_dir(&dir).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let text = std::fs::read_to_string(dir.join("remotelint.toml")).unwrap();
+    assert!(text.contains("# rate_limiters"));
+    remotelint::Config::from_toml_str(&text).unwrap();
+    let out = bin().arg("--init").current_dir(&dir).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A typo in a suppression comment is reported and hides nothing.
+#[test]
+fn malformed_suppression_is_reported() {
+    let dir = std::env::temp_dir().join(format!("rl-sup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("h.server.luau");
+    std::fs::write(
+        &file,
+        "local R = game.ReplicatedStorage.Remote\nR.OnServerEvent:Connect(function(player, amount)\n\t-- remotelint-ignore: RL05\n\tplayer.leaderstats.Coins.Value += amount\nend)\n",
+    )
+    .unwrap();
+    let out = bin().arg(&file).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("RL004"), "{stdout}");
+    assert!(stderr.contains("unknown rule `RL05`"), "{stderr}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

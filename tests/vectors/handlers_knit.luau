@@ -28,7 +28,7 @@ function ShopService.Client.GetPrice(self, player, itemId)
 	return self.Server.Prices[itemId]
 end
 
--- Assigned function: explicit self. RL001 on `target`.
+-- Assigned function: explicit self. RL003: kicks a client-chosen player.
 ShopService.Client.Kick = function(self, player, target)
 	target:Kick("bye")
 end
@@ -39,7 +39,7 @@ function ShopService:GiveCoins(player, amount)
 end
 
 function ShopService:KnitStart()
-	-- RemoteSignal handler: RL004 (client value to Health).
+	-- RemoteSignal handler: RL004 (client value to Health), RL003 (no range check).
 	self.Client.Bought:Connect(function(player, target, damage)
 		if typeof(target) ~= "Instance" or typeof(damage) ~= "number" or damage ~= damage then
 			return

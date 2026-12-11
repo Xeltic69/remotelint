@@ -1,4 +1,13 @@
-# Real-world check (2026-12-10, remotelint v0.1.0; updated for v0.5.1)
+# Real-world check (2026-12-10, remotelint v0.1.0; updated for v0.7.0)
+
+**Current numbers (v0.7.0, 11 original repositories): 46 findings, 27 TP
+(59%), 19 correct but low impact, 0 false positives. On 41 repositories:
+159 findings, 85 TP, 74 low impact, 0 false positives (v0.6.2: 132
+findings, 9 false positives).** The tables in the first sections are the
+v0.1.0 baseline; each later section lists what changed. The
+[v0.7.0 section](#v070-detection-accuracy-2026-12-11) has the current
+counts; the [v0.6.2 section](#v062-rl005-state-changes-without-a-client-argument-2026-12-11)
+recounts the 0.6.2 findings.
 
 Public open-source Roblox game repositories were shallow-cloned and scanned
 with default settings (no config). Every finding was reviewed by hand in its
@@ -6,20 +15,20 @@ source context. Nothing from these repositories was executed.
 
 ## Repositories
 
-| Repository | Commit | Files scanned | Handlers | Findings | Set |
-|---|---|---|---|---|---|
-| [Kampfkarren/zombie-strike](https://github.com/Kampfkarren/zombie-strike) | 9a3497e | 309 (191 client skipped) | 55 | 6 | tuning |
-| [beters02/Evostrike](https://github.com/beters02/Evostrike) | 221a3a2 | 220 (100 client skipped) | 63 (+2 unresolved) | 10 | tuning |
-| [l0exy1h/Operation-Scorpion](https://github.com/l0exy1h/Operation-Scorpion) | 1be1c9f | 187 (5 parse errors) | 21 | 5 | tuning |
-| [jll123567/ruinexGameScripts](https://github.com/jll123567/ruinexGameScripts) | 933efc1 | 5 | 6 | 1 | tuning |
-| [voximity/brick-building-game](https://github.com/voximity/brick-building-game) | a354fd5 | 9 | 2 | 1 | tuning |
-| [tommyscholly/wave](https://github.com/tommyscholly/wave) | fbe573e | 240 | 15 (+1 unresolved) | 4 | tuning |
-| [FajarFnyaFerrary/district](https://github.com/FajarFnyaFerrary/district) | c651f02 | 73 | 3 | 0 | tuning |
-| [yan3321/roblox-code](https://github.com/yan3321/roblox-code) | 39c9652 | 8 | 2 | 0 | tuning |
-| [icodewithmaplesyrup/Throw](https://github.com/icodewithmaplesyrup/Throw) | c6875c1 | 31 | 14 | 3 | holdout |
-| [wallwpcab/Roblux_sample_game](https://github.com/wallwpcab/Roblux_sample_game) | 86bce91 | 4 | 2 | 3 | holdout |
-| [u-train/banana-arc](https://github.com/u-train/banana-arc) | 6d5faf9 | 40 | 1 | 2 | holdout |
-| **Total** | | **1126** | **184 (+3)** | **35** | |
+| Repository | Commit | Files scanned | Handlers | Findings (v0.1.0) | Findings (v0.6.2) | Set |
+|---|---|---|---|---|---|---|
+| [Kampfkarren/zombie-strike](https://github.com/Kampfkarren/zombie-strike) | 9a3497e | 309 (191 client skipped) | 55 | 6 | 5 | tuning |
+| [beters02/Evostrike](https://github.com/beters02/Evostrike) | 221a3a2 | 220 (100 client skipped) | 63 (+2 unresolved) | 10 | 10 | tuning |
+| [l0exy1h/Operation-Scorpion](https://github.com/l0exy1h/Operation-Scorpion) | 1be1c9f | 187 (5 parse errors) | 21 | 5 | 5 | tuning |
+| [jll123567/ruinexGameScripts](https://github.com/jll123567/ruinexGameScripts) | 933efc1 | 5 | 6 | 1 | 2 | tuning |
+| [voximity/brick-building-game](https://github.com/voximity/brick-building-game) | a354fd5 | 9 | 2 | 1 | 1 | tuning |
+| [tommyscholly/wave](https://github.com/tommyscholly/wave) | fbe573e | 240 | 15 (+1 unresolved) | 4 | 6 | tuning |
+| [FajarFnyaFerrary/district](https://github.com/FajarFnyaFerrary/district) | c651f02 | 73 | 3 | 0 | 0 | tuning |
+| [yan3321/roblox-code](https://github.com/yan3321/roblox-code) | 39c9652 | 8 | 2 | 0 | 0 | tuning |
+| [icodewithmaplesyrup/Throw](https://github.com/icodewithmaplesyrup/Throw) | c6875c1 | 31 | 14 | 3 | 5 | holdout |
+| [wallwpcab/Roblux_sample_game](https://github.com/wallwpcab/Roblux_sample_game) | 86bce91 | 4 | 2 | 3 | 3 | holdout |
+| [u-train/banana-arc](https://github.com/u-train/banana-arc) | 6d5faf9 | 40 | 1 | 2 | 2 | holdout |
+| **Total** | | **1126** | **184 (+3)** | **35** | **39** | |
 
 "Tuning" repositories were used to fix false positives during development
 (lowercase `:connect` support was added after the first scan; the first
@@ -28,7 +37,7 @@ for RL005, lookups like `GetPlayerByUserId(id)` no longer count as sink flow
 for RL004, `seen[player] = true` counts as a debounce). The "holdout" repositories were scanned once after the last rule
 change and not used for tuning.
 
-## Verdicts
+## Verdicts (v0.1.0)
 
 * **TP**: the claim is correct and the handler is abusable (spoofed data,
   unbounded spawning, stalled server thread, ...).
@@ -55,8 +64,10 @@ All six FP/unclear findings are RL005 (the note-level rule; v0.5.0 removes three
 24 findings, 16 TP, 8 low impact, 0 FP.
 
 Recall was not measured (there is no labelled ground truth); the rules are
-deliberately conservative and miss, for example, vararg arguments (`...`),
-validation in called functions, and handlers wrapped in other calls.
+deliberately conservative and miss, for example, validation in called
+functions and fields of struct arguments (`data.amount` into a sink). Vararg
+arguments (`...`) and handlers wrapped in other calls were missed by v0.1.0;
+both are analysed since v0.2.0.
 
 ## Per-finding notes
 
@@ -355,3 +366,183 @@ it looks for, wave `DeployableEngine` writes the count back with
 and Throw uses `if not isDeveloper(player) then return end`. The
 networking-library and place-file repositories were not available locally
 and were not rescanned; none of the changed guards is library-specific.
+
+## v0.6.0: desktop app, no analysis change (2026-12-11)
+
+0.6.0 adds the desktop app and a progress/cancel entry point to the scan
+loop (files are now collected for all roots before linting, in the same
+order). **Rescan** (default options, `--format json`, compared with the
+0.5.1 build of `main`): all 34 local data folders, including the 17 Roblox
+corpora (212 handlers, 38 findings). The JSON is identical apart from the
+`version` field.
+
+## v0.6.1: desktop app fixes, no analysis change (2026-12-11)
+
+0.6.1 only changes the desktop app and adds `rojo::with_display_dir`, which
+the CLI does not call (without it, Rojo project paths are still shown
+relative to the current directory). The rule logic and the CLI's report are
+unchanged, so the corpora were not rescanned; the golden vectors and the
+CLI tests pass unchanged.
+
+## v0.6.2: RL005 state changes without a client argument (2026-12-11)
+
+A review found that RL005 counted `Health` changes and `.Value` increments
+only when a client argument reached the right-hand side, so
+`player.leaderstats.Coins.Value += 1000` in an unlimited handler (free
+currency) gave no finding at all. 0.6.2 counts them as documented in
+[RL005](rules/RL005.md) (lowering the sender's own health excepted).
+
+**Rescan** (default options, `cd <corpus> && remotelint . --format json`,
+compared with the 0.6.1 build): the 17 local corpora (11 original + 6
+Knit). Handler counts, parse failures and all other findings are identical;
+16 corpora give identical JSON apart from `version`. `icodewithmaplesyrup/Throw`
+gains two findings, and `CheckMoney:11` RL005 now names the first unlimited
+work as "value change" instead of the clone:
+
+| Finding | Verdict | Note |
+|---|---|---|
+| Throw CarryUpgrade:38 RL005 | correct, low impact | `moneyRaw.Value = moneyRaw.Value - upgradeCost` and the capacity attribute; paid and capped at 10, so the money bounds it |
+| Throw Rebirth:29 RL005 | correct, low impact | `rebirths.Value = rebirths.Value + 1` after a price check; the money resets to 0, so it is bounded |
+
+The networking-library and place-file repositories were not available
+locally and were not rescanned.
+
+**Recount** for the 11 original repositories. The v0.5.0 table (33) was
+derived from the v0.1.0 baseline and missed the three `wave STAS3N`
+findings added in v0.2.0 (all TP) and the `ruinex` place-file copy of
+`ruinexMgnt:4` RL005 (TP, scanned since place files are read). With those
+and the two new findings:
+
+| Rule | Findings | TP | Correct, low impact | FP / unclear |
+|---|---|---|---|---|
+| RL001-RL004, RL006 | 27 | 19 | 8 | 0 |
+| RL005 missing-rate-limit | 12 | 7 | 3 | 2 |
+| **All** | **39** | **26 (67%)** | **11 (28%)** | **2 (5%)** |
+
+Factually correct: 37/39 = 95%. Strict precision: 26/39 = 67%. Per
+repository: zombie-strike 5, Evostrike 10, Operation-Scorpion 5, ruinex 2,
+brick 1, wave 6, district 0, roblox-code 0, Throw 5, Roblux 3, banana-arc 2.
+With the 6 Knit repositories: 40 findings on 17 corpora (0.6.1: 38).
+
+## v0.7.0: detection accuracy (2026-12-11)
+
+**Corpus.** 41 public repositories, shallow clones at their HEAD of
+2026-12-11: the 11 original ones above, 7 more from the earlier Knit and
+networking-library checks and 23 new public game
+repositories found through GitHub code search (`OnServerEvent`,
+`OnServerInvoke`, Knit, BridgeNet2, ByteNet, Warp, Red). 11 further new
+repositories were set aside as a held-out set before any change and have not
+been scanned with 0.7.0 by the person tuning the rules. Run as
+`cd <corpus> && remotelint --format json --fail-on never .` (default
+options). Every 0.6.2 finding was labelled TP (really abusable), LOW
+(correct, low impact) or FP; every finding that is new in 0.7.0 was read and
+labelled the same way. One reviewer did all labelling.
+
+| Rule | 0.6.2 findings (TP/LOW/FP) | 0.7.0 findings (TP/LOW/FP) | FP removed | TP removed | New TP | New LOW |
+|---|---|---|---|---|---|---|
+| RL001 | 70 (28/40/2) | 93 (36/57/0) | 2 | 2 (folded into RL004) | 10 | 19 |
+| RL002 | 5 (0/4/1) | 4 (0/4/0) | 1 | 0 | 0 | 0 |
+| RL003 | 3 (3/0/0) | 7 (7/0/0) | 0 | 1 (moved) | 5 | 0 |
+| RL004 | 14 (12/1/1) | 15 (14/1/0) | 1 | 1 (duplicate) | 3 | 0 |
+| RL005 | 33 (19/9/5) | 33 (22/11/0) | 5 | 0 | 3 | 2 |
+| RL006 | 7 (6/1/0) | 7 (6/1/0) | 0 | 0 | 0 | 0 |
+| **All** | **132 (68/55/9)** | **159 (85/74/0)** | **9** | **4** | **21** | **21** |
+
+The four removed TP reports are not lost bugs: two RL001 reports
+(`wave STAS3N:50`, `Roblux TAS_Server:64`) are folded into an RL004 for the
+same argument on the same line (one of them is new in 0.7.0), the RL003 in
+`blox-dutty Lobby2` moved from the `:Destroy()` line to the `:TakeDamage()`
+line with a hit-check message, and a second RL004 for the same client
+position written to another part of the same effect is merged into the
+first (one report per argument and movement property).
+
+False positives removed: RL005 state flags (`Collected.Value`, an
+`ActiveRange` attribute, `epicFails.CreateLobby`, "already in a lobby"; 5),
+RL001 in a vendored `Knit-main/test` script (2), RL004 on a `.Unit`
+direction times a fixed distance (1), RL002 on a number used only as a
+table key (1).
+
+New true positives, for example: a function-form `OnServerInvoke` that
+clones any gun model per call (`blox-dutty EventHandler:9`), a free-model
+gun kit that lets the client set any property of any Instance
+(`Joint[Prop] = ...`) or destroy any value object, `not typeof(x) == "T"`
+guards that never reject anything (6 in `JDMEDIA-Blade-Ball`, labelled low
+impact), an equality on one element that hid an unchecked client table
+(`call-to-arms WeaponService:57`), damage to any humanoid at any distance
+behind a self-exclusion check (`Last-Ember DamageServer:31`), and a
+negative amount that adds bows (`UltimateArrowSimulator Bows:48`, an upper
+bound only).
+
+**Missed bugs.** About 80 handlers that 0.6.2 left silent were read in the
+23 new repositories; about 12 had a real problem. 0.7.0 reports 4 of them
+(the function-form handler, the two broken guards, the one-element
+equality). Still missed: damage and currency changed through custom helper
+APIs (4), client choices stored without an unlock or ownership check (3),
+logic bugs inside delegated Knit server functions (2). Relays to all
+clients have no rule (2, low impact). This is a rough sample, not a
+measured recall.
+
+**Notes.** 7 RL001 reports are notes because the value never leaves the
+handler. The plan expected more of the 40 "errors only" RL001 reports of
+0.6.2 to become notes; none did, because their values are passed to other
+functions, stored or used as keys, which the rule treats as leaving the
+handler.
+
+**Benchmark.** Every pattern above has a minimal reproduction in
+`tests/bench/*.luau` (`cargo test --test bench`).
+
+## Held-out check of 0.7.0 and fixes (2026-12-11)
+
+**Method.** The 11 held-out repositories (ArmouredTycoon, blockgamev2,
+Chess2021, Crazy-Float-2, hex-game, liarstable, Pioneers,
+roblox-farming-game, Samurai-Rampage, Super-Nostalgia-Zone, Traitor; 331
+handlers) were split off before any 0.7.0 change: new repositories sorted
+case-insensitively by folder name, every third one held out. A reviewer who
+did not write the detection changes built 0.7.0 from a fresh clone, ran
+`remotelint --format json --fail-on never .` in each repository (and 0.6.2
+for comparison) and read every finding in the source. Labels as above
+(TP / LOW / FP; no finding was left unclear).
+
+| Build | Findings | TP | LOW | FP | Factually correct (TP+LOW) | Strict (TP) |
+|---|---|---|---|---|---|---|
+| 0.7.0 | 41 | 15 | 21 | 5 | 87.8% | 36.6% |
+| 0.6.2 | 36 | 14 | 17 | 5 | 86.1% | 38.9% |
+| 0.7.0 without Pioneers | 22 | 4 | 13 | 5 | 77% | 18% |
+| 0.6.2 without Pioneers | 17 | 3 | 9 | 5 | 71% | 18% |
+
+Pioneers gives 11 of the 15 TP (near-identical RL005 notes on handlers that
+call `HttpService:PostAsync` without a limit; one client can use up the
+server's HTTP budget). On unseen code 0.7.0 is about as precise as 0.6.2;
+the "0 FP" of the tuning set does not carry over.
+
+**The 5 false positives:** an RL001 where a server-made `local key =
+HttpService:GenerateGUID()` was taken for the client vararg `local key =
+...` of a sibling branch; an RL002 on `x % 1 ~= 0`, which rejects NaN and
+infinity; three RL005 notes on work bounded by state (accessories consumed
+by the first call, `LoadCharacter` behind `if not player.Character`, an
+ammo drop that sets the ammo to 0).
+
+**Missed serious bugs** (both builds): a client price used as a fallback for
+unknown items and spent through a custom currency helper (infinite money);
+moves sent to an object returned by a lookup (`GetRound(id):MakeMove(...)`)
+with no turn, membership or legality check; writes to an entity picked by a
+client id; a client radius as the bound of a nested loop in another module
+(server hang); unlimited `:Clone()` into workspace whose only debounce is in
+a sibling branch.
+
+**Fixes after the check.** Each pattern was fixed in general form with a
+self-written reproduction (`tests/bench/rl_generalization.luau`, plus the
+reviewer's own tricky cases): vararg locals are scoped to their block;
+`x % 1 ~= 0` is a finite check; RL005 needs a written timestamp for a time
+call to count, does not let evidence in one branch cover a sibling branch,
+and accepts consumed loop items, "no character yet" and a spent stock as
+bounds; RL004 reports a client number as a `for` bound without an upper
+limit. Rescan with the fixed build:
+
+* Held-out repositories: 36 findings, the 5 FPs are gone, no finding added
+  or lost otherwise. The fixes were made after seeing these FPs, so this is
+  not an independent measurement any more; the 0.7.0 numbers above are the
+  honest estimate for unseen code. The missed bugs above are still missed.
+* Tuning repositories (41): 156 findings; 3 low-impact RL005 notes on
+  purchases bounded by the money they spend (`Throw` CarryUpgrade,
+  CheckMoney, Rebirth) are gone, nothing else changed.

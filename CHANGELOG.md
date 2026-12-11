@@ -6,10 +6,283 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-To be released as 0.5.1 (the version in `Cargo.toml`). 0.5.0 was never
-tagged or released; its changes below ship with 0.5.1. The README, the
-action example and `examples/github-actions-sarif.yml` keep pointing to
-v0.4.1 until the v0.5.1 release exists.
+## [0.7.0] - 2026-12-11
+
+First release since 0.4.1 (0.5.0 to 0.6.2 were never tagged). This entry
+is self-contained; the sections of the untagged versions below have the
+details of everything except detection.
+
+New since 0.4.1, in short:
+
+- **Place and model files:** `remotelint MyGame.rbxl` scans `.rbxl`,
+  `.rbxlx`, `.rbxm` and `.rbxmx` saved from Studio, no Rojo needed;
+  findings name the instance path (`ServerScriptService.Shop.Handler`).
+- **Desktop app `remotelint-gui`** for Windows, macOS and Linux
+  (`remotelint-gui-<version>-<platform>.zip`): open or drop a place file,
+  script or project folder, filter the findings, read the code and the fix,
+  export JSON or SARIF.
+- **`--explain <RULE>`** prints what a rule means and how to fix it, with
+  Luau code and further reading.
+- **Networking libraries:** server listeners of ByteNet, Blink, Zap,
+  Packet, Red, BridgeNet2, Warp, Comm and Net are analysed as handlers.
+- **More accurate detection** (below): on the 41 public game repositories
+  used for tuning, the findings labelled false positive by hand went from 9
+  to 0. On 11 held-out repositories 0.7.0 as first measured was about as
+  precise as 0.6.2 (41 findings, 5 FP, 88% factually correct vs 86%); the
+  fixes listed under "Fixes from the held-out check" remove those 5 FPs.
+
+### Fixes from the held-out check
+
+Each fix generalises a pattern found on the held-out repositories and has a
+self-written reproduction in `tests/bench/rl_generalization.luau`.
+
+- **RL001 scope:** a vararg argument (`local key = ...`) is only tracked
+  from its declaration to the end of its block. A server-made `local key =
+  HttpService:GenerateGUID()` in a sibling branch is another variable and
+  is no longer reported.
+- **RL002:** the integer check `x % 1 ~= 0` (or `== 0`) counts as a
+  NaN/infinity check (NaN % 1 and inf % 1 are NaN).
+- **RL005, fake limits:** a time call (`os.clock()`, `tick()`) only counts
+  as a rate limit when a timestamp is written somewhere in the file to a
+  name the handler reads; a timestamp table that is compared but never
+  written is reported. Rate-limit evidence in one branch of an `if` no
+  longer covers work in a sibling branch.
+- **RL005, work bounded by state:** a loop that destroys or re-parents the
+  items it iterates, `LoadCharacter` behind `if not player.Character`, and
+  work behind a stock check that the handler spends (`if item.Ammo < n then
+  return end` ... `item.Ammo = 0`, `money.Value -= price`) are no longer
+  reported.
+- **RL004:** a client number used as a numeric `for` bound (`for q =
+  -radius, radius do`, also in a same-file helper) needs an upper bound (a
+  huge value hangs the server). `math.min`/`math.max` only bound a value
+  when one argument is free of client values.
+
+### Usability changes in 0.7.0
+
+- **Suppression typos are reported:** `-- remotelint-ignore: RL05` (unknown
+  rule) used to hide every rule on the line; it now suppresses nothing and
+  prints `warning: <file>:<line>: suppression comment: unknown rule ...`.
+  A missing colon (`-- remotelint-ignore RL005`) is read as the rule list
+  and warned about. Text after the list (`-- reason`) is a free-form reason.
+  The warnings also appear in the JSON `warnings` array and in the desktop
+  app's *Warnings* tab.
+- **`remotelint --init`** writes a commented `remotelint.toml` with every
+  option (never overwrites).
+- **Double-clicked `remotelint.exe`** (Windows) prints how to use it and
+  waits for Enter instead of closing at once; a place file dropped onto the
+  exe is scanned and the window stays open.
+- **Text report:** the *How to fix* block also says how to suppress a wrong
+  finding and, for RL001-RL003 and RL005, where to list your own validator
+  or rate limiter.
+- **Desktop app:** *Copy ignore comment* (the exact comment and the line to
+  paste it above), *Open file* for Luau sources, a three-step *Getting
+  started* on the start screen, and a "no findings" text that says what was
+  checked (or that no handler was found).
+
+### Detection changes in 0.7.0
+
+- **RL001 (unvalidated argument):** a type check only counts when it comes
+  before the use; `local n = item.Name` followed by
+  `if typeof(item) ~= "Instance" then return end` is reported ("before its
+  type check"). Checks inside `print`/`warn`/`error`, `tostring(x)` and the
+  message argument of `assert` no longer count. `if not typeof(x) == "T"`
+  is reported as a broken guard (`not` binds before `==`, so it never
+  rejects anything). An equality on one element (`x[1] == "sword"`) checks
+  that element only. Validator names are matched on whole words
+  (`checkAmount`, `isValidSlot`; not `checkpointReached`, `validity`). A
+  validator called on `...` (`t.tuple(...)`) validates the locals unpacked
+  from `...`. Reports where the value never leaves the handler (a wrong
+  type only makes it throw) are notes marked "low impact". RL001 is not
+  repeated when RL004 reports the same argument on the same line.
+- **RL002 (NaN/infinity):** numbers that are only compared or used as table
+  keys are no longer reported (`Rewards[day]` with a checked result).
+- **RL003 (Instance ownership):** damage to a client-chosen target
+  (`hum:TakeDamage(...)`) needs a distance or hit check; a self-exclusion
+  (`hum.Parent == player.Character`), a team check or
+  `GetPlayerFromCharacter` is not one. An ownership comparison needs one
+  side derived from the sender. `Kick`, `LoadCharacter`, `Teleport*` and
+  `BanAsync` on a client-chosen Player without an admin check are reported.
+- **RL004 (client value to sink):** client values are followed through
+  local aliases and arithmetic, fields of client tables (`data.price`),
+  loop variables over client tables, `{...}`/`select`, one level of
+  same-file helper functions and Knit `Client:X` -> `self.Server:X`. A
+  client value subtracted from player state (or multiplying a server price)
+  needs a check that rejects values <= 0; an upper bound alone lets a
+  negative amount add currency. A normalised vector (`.Unit`, `.unit`)
+  counts as bounded.
+- **RL005 (rate limit):** a state flag checked before the work and set
+  before any yielding call bounds the handler: attributes
+  (`GetAttribute`/`SetAttribute`), `.Value` flags, fields of persistent
+  tables, state objects (`:get()`/`:set(true)`) and "already a member"
+  checks followed by inserting the sender. A flag reset without a wait is a
+  re-entrancy toggle and does not count. A time call that is only logged
+  (`print(os.clock())`) is not a rate limit.
+- **Handlers:** `function remote.OnServerInvoke(player, x) ... end` (the
+  function-declaration form) is recognised.
+- **Vendored library tests:** `test`/`tests`/`spec` folders and
+  `*.spec.lua(u)`/`*.test.lua(u)` files below a library root (a folder with
+  its own `wally.toml` or `default.project.json`, or a `<name>-main` /
+  `<name>-master` download) are skipped and counted in the summary
+  ("N vendored library test scripts skipped") and in the JSON
+  `stats.files_skipped_vendored_tests`.
+- **Benchmark:** `tests/bench/*.luau` holds minimal reproductions of every
+  false-positive and missed-bug pattern found on the real-world corpus,
+  annotated with `--@expect RLxxx` / `--@known-miss RLxxx`;
+  `cargo test --test bench` prints a table and fails on any difference.
+- Rule docs (`--explain`) describe the new behaviour and link the Roblox
+  and DevForum material they are based on.
+
+### Measured (hand-labelled, one reviewer)
+
+On 41 public repositories (18 used in earlier releases, 23 new; another 11
+new ones are kept as a held-out set and were not looked at):
+
+| | Findings | True positive | Correct, low impact | False positive |
+|---|---|---|---|---|
+| 0.6.2 | 132 | 68 | 55 | 9 |
+| 0.7.0 | 159 | 85 | 74 | 0 |
+
+0.7.0 removes all 9 false positives and adds 33 findings (21 true
+positives, 12 correct but low impact). Of about 12 real bugs in handlers
+that 0.6.2 left silent (found by reading about 80 handlers), 0.7.0 reports
+4. Not covered yet: damage or currency changed through custom helper
+functions, client choices stored without an unlock check, logic bugs in
+delegated functions, relays to all clients. The 11 original repositories
+of `docs/real-world-check.md`: 46 findings, 27 true positives, 19 correct
+but low impact, 0 false positives (0.6.2: 39, 26, 11, 2).
+
+### Install
+
+`cargo install --git https://github.com/Xeltic69/remotelint --tag v0.7.0 --locked remotelint`,
+the release zips, or `uses: Xeltic69/remotelint@v0.7.0` in GitHub Actions.
+Place files, `--explain` and the desktop app need 0.7.0 (0.4.1 reads a
+place file as Luau and reports a parse error).
+
+## [0.6.2] - 2026-12-11 (not released)
+
+Never tagged or released; its changes are part of 0.7.0. New since
+0.4.1, in short (details under the versions below):
+
+- **Place and model files:** `remotelint MyGame.rbxl` scans `.rbxl`,
+  `.rbxlx`, `.rbxm` and `.rbxmx` saved from Studio, no Rojo needed;
+  findings name the instance path (`ServerScriptService.Shop.Handler`).
+- **Desktop app `remotelint-gui`** for Windows, macOS and Linux
+  (`remotelint-gui-<version>-<platform>.zip`): open or drop a place file,
+  script or project folder, filter the findings, read the code and the fix,
+  export JSON or SARIF.
+- **`--explain <RULE>`** prints what a rule means and how to fix it, with
+  Luau code; the text report ends with a fix hint per rule, in colour on a
+  terminal.
+- **Networking libraries:** server listeners of ByteNet, Blink, Zap,
+  Packet, Red, BridgeNet2, Warp, Comm and Net are analysed as handlers.
+- **RL005 (rate limit):** guards that bound the work (idempotent creation,
+  one-shot flags, per-player caps, admin gates) are recognised, and
+  `Instance.new(..).Parent = x` is seen. A Rojo project file can be passed
+  as the path (`remotelint default.project.json`).
+
+### Fixed
+- RL005 did not count `Health` changes and `.Value` increments as
+  state-changing unless a client argument reached the right-hand side, as
+  its documentation says it does. `player.leaderstats.Coins.Value += 1000`
+  (free currency for anyone firing the remote in a loop),
+  `coins.Value = coins.Value + 1000` and `hum.Health = hum.MaxHealth` in a
+  handler without a rate limit gave no finding; struct fields such as
+  ByteNet's `+= data.amount` neither. Lowering the sender's own health
+  (`player.Character.Humanoid.Health = 0`) is still not reported. Golden
+  vector `rl005_state.luau`. Real-world rescan: 2 new findings in one
+  repository, both correct (docs/real-world-check.md).
+- The text report escapes control characters (NUL, ESC, ...) in messages:
+  a Luau parse error echoed the offending byte raw to stdout.
+- Minimum Rust version: Cargo.toml and the README said 1.85, but the code
+  needs 1.88 (let-chains) and the locked dependencies 1.89 (`smol_str`).
+  Now 1.89, and CI builds the CLI with that version.
+- Desktop app: with `rojo_project` in `remotelint.toml` naming another
+  project file than the one opened, the exported JSON lacked the CLI's
+  warning that the opened file is scanned with its own project.
+- README: the accuracy figures were recounted for 0.6.2 (37 of 39 findings
+  correct, 26 true positives); the 0.5.x table had left out four findings.
+  The text report's protection against crafted instance names is described
+  precisely (no extra lines, but look-alike text is possible; tools should
+  read JSON or SARIF).
+- `examples/github-actions-sarif.yml` uses `codeql-action/upload-sarif@v4`
+  (GitHub's changelog of 2025-10-28 announced the deprecation of CodeQL
+  Action v3 for December 2026).
+
+### Changed
+- Desktop app zips contain `LICENSE.txt` and `THIRD-PARTY-LICENSES.txt`
+  (every bundled crate with its licence and repository).
+- Install instructions, the action example and the SARIF example point to
+  v0.6.2. Install from git with the package name:
+  `cargo install --git https://github.com/Xeltic69/remotelint --tag v0.6.2 --locked remotelint`.
+
+## [0.6.1] - 2026-12-11 (not released)
+
+Never tagged or released; its changes are part of 0.6.2. No analysis
+change since 0.6.0.
+
+### Added
+- Library: `rojo::with_display_dir` shows Rojo project paths in the report
+  and in warnings relative to a given folder instead of the current
+  directory.
+
+### Fixed
+- Desktop app: the exported JSON (`rojo_projects`, Rojo warnings) has paths
+  relative to the scanned folder, as `cd <folder> && remotelint .` writes
+  them. Before, they were relative to the app's current directory, so an
+  app started from a file manager wrote absolute paths that include the
+  user name.
+- Desktop app: the code of a script in a place file opened by a bare name
+  (`remotelint-gui MyGame.rbxlx` in its folder) is shown in the detail
+  pane; paths given on the command line are made absolute.
+- Desktop app: *Include client scripts* is disabled while a scan runs, and
+  a result scanned with the other setting is scanned again. Opening a path
+  that cannot be scanned (for example with a broken `remotelint.toml`)
+  keeps the previous target, its result and the Recent list. When several
+  files are dropped, the status bar says that only the first is scanned.
+- Desktop app: `--internal-decode-place=<file>` (the child-process place
+  decoder) accepts paths that are not valid Unicode, like the CLI; the flag
+  without `=<file>` or with other text after it is a usage error with a
+  matching message (before: "the path is not valid Unicode").
+- Desktop app on Windows: `remotelint-gui --version` without a redirected
+  output attaches to the parent console instead of writing nowhere.
+- README: macOS Sequoia needs *System Settings > Privacy & Security > Open
+  Anyway* for the non-notarized app (Control-click > *Open* no longer
+  works); Linux file dialogs need the XDG desktop portal or `zenity`; Rokit
+  does see the desktop app zips as compatible and prefers the CLI zip by
+  name (the 0.6.0 entry said the names avoid Rokit's keywords). Install
+  instructions and the action example move from v0.4.1 to v0.6.1 only
+  once the v0.6.1 release exists.
+
+## [0.6.0] - 2026-12-11 (not released)
+
+Never tagged or released; its changes are part of 0.6.1. It also contains
+the changes listed under [0.5.0].
+
+### Added
+- Desktop app `remotelint-gui` (optional, in the new `gui/` workspace
+  member; egui/eframe 0.38, Rust 1.95+): open a place/model file, a Luau
+  script or a Rojo project folder with buttons or drag and drop, scan it on
+  a background thread with progress and cancel, then sort and filter the
+  findings (severity, rule, search), see the code around each finding with
+  the fix hint and the `--explain` text, copy a finding, and export the
+  report as JSON or SARIF (the same bytes as the CLI). `remotelint.toml` in
+  the scanned folder is used. No console window on Windows; light/dark
+  follows the system. Release zips `remotelint-gui-<version>-win-x64.zip`,
+  `-mac-arm64.zip`, `-mac-x64.zip` (app bundle) and `-lin-x64.zip`. Aftman
+  ignores them (no OS keyword it knows); Rokit sees them as compatible but
+  prefers the CLI zip by name, so both still install the CLI (see the
+  comment in `.github/workflows/release.yml`). README:
+  "Desktop app".
+- Library: `lint_roots_with_progress` (progress callback that can stop the
+  scan; same report as `lint_roots_with_decoder`), `ScanProgress`,
+  `Rule::explain` (the `--explain` text) and the `subprocess` module (the
+  child-process place decoder, `decode_in_child`,
+  `decode_in_child_cancellable`, `decode_to_json`), moved out of the CLI.
+
+### Changed
+- The repository is a Cargo workspace. The CLI's dependencies are
+  unchanged; installing from git needs the package name:
+  `cargo install --git https://github.com/Xeltic69/remotelint --tag v0.6.1 --locked remotelint`.
 
 ### Fixed
 - RL005: `if isAdmin(player) then return end` (admins leave, every other

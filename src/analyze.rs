@@ -253,39 +253,6 @@ fn call_chain(fc: &FunctionCall) -> Vec<CallInfo<'_>> {
     out
 }
 
-/// True if the value of `p` flows into `e` directly: as itself, through
-/// arithmetic, a table constructor, or a value constructor/conversion such as
-/// `CFrame.new(p)` or `tonumber(p)`. Lookups like `Players:GetPlayerByUserId(p)`
-/// or `Items[p]` select a server-side value and do not count.
-fn flows_directly(e: &Expression, p: &str) -> bool {
-    match strip(e) {
-        Expression::Var(Var::Name(t)) => ident(t) == Some(p),
-        Expression::BinaryOperator { lhs, rhs, .. } => {
-            flows_directly(lhs, p) || flows_directly(rhs, p)
-        }
-        Expression::UnaryOperator { expression, .. } => flows_directly(expression, p),
-        Expression::TableConstructor(tc) => tc.fields().iter().any(|f| match f {
-            Field::ExpressionKey { value, .. } | Field::NameKey { value, .. } => {
-                flows_directly(value, p)
-            }
-            Field::NoKey(value) => flows_directly(value, p),
-            _ => false,
-        }),
-        Expression::FunctionCall(fc) => {
-            let chain = call_chain(fc);
-            let [call] = chain.as_slice() else {
-                return false;
-            };
-            let constructor = ["CFrame.", "Vector3.", "Vector2.", "math.", "string.format"]
-                .iter()
-                .any(|pre| call.callee.starts_with(pre))
-                || matches!(call.callee.as_str(), "tonumber" | "tostring");
-            constructor && arg_exprs(call.args).iter().any(|a| flows_directly(a, p))
-        }
-        _ => false,
-    }
-}
-
 fn arg_exprs(args: &FunctionArgs) -> Vec<&Expression> {
     match args {
         FunctionArgs::Parentheses { arguments, .. } => arguments.iter().collect(),
@@ -1056,6 +1023,22 @@ impl Visitor for Discovery {
         // Method declarations (`function M:f`) have an implicit `self` and are
         // keyed with `:` so they never match a `.`-style reference.
         let name = compact(fd.name());
+        // `function remote.OnServerInvoke(player, ...)`.
+        if fd.name().method_name().is_none()
+            && let Some(remote) = name.strip_suffix(".OnServerInvoke")
+        {
+            let mut site = HandlerSite::new(
+                remote.to_string(),
+                HandlerKind::Invoke,
+                pos_of(fd),
+                HandlerTarget::Body(Box::new(fd.body().clone())),
+            );
+            if self.packet_remote(remote) {
+                site.typed = true;
+                site.kind = HandlerKind::Library("Packet OnServerInvoke");
+            }
+            self.handlers.push(site);
+        }
         if knit_client_member(&name).is_some() {
             // `function S.Client:M(player, ...)` has an implicit `self`;
             // `function S.Client.M(self, player, ...)` names it.
@@ -1223,6 +1206,9 @@ const TIME_CALLS: &[&str] = &[
 #[derive(Default, Debug)]
 struct Facts {
     typed: bool,
+    /// Earliest position of a type check: RL001 only counts a check that
+    /// comes before the use.
+    typed_at: Option<Pos>,
     number_typed: bool,
     /// Checked to be a number value (`typeof(p) == "number"` or a validator);
     /// unlike `number_typed`, `tonumber(p)` does not set it.
@@ -1234,11 +1220,29 @@ struct Facts {
     /// non-number validator (`t.string(p)`). Only this kind of bound carries
     /// over to `tonumber(p)`.
     value_bounded: bool,
+    /// A check rejects values <= 0 (`p < 1`, `p <= 0`, `p > 0`, a lookup or
+    /// a validator). `p < 0` is not enough: 0 is still allowed.
+    lower_bounded: bool,
     owned: bool,
+    /// Passed to a validator (by name, config, `t` or a wrapper schema).
+    validated: bool,
+    /// Compared through `.Magnitude` / `DistanceFromCharacter` (directly or
+    /// through a local computed from it): a hit-range check.
+    distance_checked: bool,
     instance_evidence: bool,
     direct_use: Option<(Pos, &'static str)>,
     numeric_use: Option<Pos>,
+    /// A numeric use outside a comparison (NaN inside a comparison only
+    /// makes the comparison false).
+    numeric_outside: bool,
+    /// First non-hostile change of a client-chosen Instance.
     mutation: Option<(Pos, String)>,
+    /// First damage or health change of a client-chosen target.
+    hostile: Option<(Pos, String)>,
+    /// First action on a client-chosen Player (kick, respawn, teleport, ban).
+    player_action: Option<(Pos, String)>,
+    /// `not typeof(p) == "T"`, which is always false.
+    broken_guard: Option<(Pos, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1246,18 +1250,34 @@ enum SinkCond {
     Always,
     IfUnbounded,
     IfUnboundedAndUnowned,
+    /// A decrease of player state: needs a check that rejects values <= 0.
+    IfNoLowerBound,
 }
 
 struct SinkHit {
-    param: String,
+    /// Tracked name (a client argument or a local alias of one).
+    name: String,
+    /// The value is read through a field of the client value (`data.price`).
+    via_field: bool,
     sink: String,
     pos: Pos,
     cond: SinkCond,
     level: Option<Level>,
 }
 
+/// A call whose arguments carry client values (or the sender), followed
+/// into a same-file function for RL004.
+struct HelperCall {
+    callee: String,
+    /// Tracked names flowing into each argument.
+    args: Vec<Vec<(String, bool)>>,
+    /// Index of the argument that is the sender itself.
+    sender_arg: Option<usize>,
+}
+
 struct HandlerAnalysis<'c> {
     cfg: &'c Config,
+    /// Client arguments (reported). `facts` also holds their local aliases.
     params: Vec<String>,
     facts: BTreeMap<String, Facts>,
     sinks: Vec<SinkHit>,
@@ -1266,10 +1286,73 @@ struct HandlerAnalysis<'c> {
     costly: Vec<(String, Pos, bool)>,
     /// Name of the first parameter (the sending Player).
     sender: Option<String>,
+    /// Rate-limit evidence for the whole handler (wrapper, library limit).
     rate_evidence: bool,
+    /// Positions of rate-limit evidence inside the handler (sender-keyed
+    /// state writes, limiter calls, rate-limit names). Evidence in one branch
+    /// of an `if` does not cover work in a sibling branch.
+    rate_at: Vec<Pos>,
+    /// Positions of time reads (`tick()`, `os.clock()`): evidence only when
+    /// a timestamp is also written somewhere in the file.
+    time_at: Vec<Pos>,
     /// Positions of `T[p]` reads, and of `T[p] = v` writes (writes are not lookups).
     lookups: Vec<(String, Pos)>,
     key_writes: HashSet<Pos>,
+    /// Local aliases of client values: name -> tracked names its value
+    /// comes from (`local a = amount`, `local cost = price * qty`, loop
+    /// variables over a client table).
+    aliases: HashMap<String, Vec<String>>,
+    /// Aliases read through a field of a client value (`local p = data.price`).
+    alias_via_field: HashSet<String>,
+    /// Locals computed from client values in any way, calls included
+    /// (`local root = hum.Parent:FindFirstChild("HumanoidRootPart")`).
+    derived: HashMap<String, Vec<String>>,
+    /// Locals derived from the sender only (`local char = player.Character`).
+    sender_locals: HashSet<String>,
+    /// Locals declared in the handler.
+    locals: HashSet<String>,
+    /// Client arguments unpacked from `...`.
+    vararg_params: HashSet<String>,
+    /// Byte offsets of the `local x = ...` names declaring them. A vararg
+    /// argument is only tracked after such a declaration and inside its
+    /// block; another `local x` (a sibling branch) is a different variable.
+    vararg_decls: HashSet<usize>,
+    /// Source ranges whose calls are not checks: arguments of
+    /// `print`/`warn`/`error`, the message of `assert`, broken guards.
+    void_ranges: Vec<(Pos, Pos)>,
+    /// Source ranges of comparisons.
+    cmp_ranges: Vec<(Pos, Pos)>,
+    /// Tracked names whose value leaves the handler: stored, passed to a
+    /// function, used as a key, a loop bound or a method receiver.
+    escaped: HashSet<String>,
+    /// Tracked names whose value the server keeps (RL002: NaN in state).
+    stored: HashSet<String>,
+    helper_calls: Vec<HelperCall>,
+    /// Per open block: locals declared in it, with the alias state they
+    /// shadow (restored when the block ends).
+    scopes: Vec<Vec<Shadowed>>,
+    /// Locals of ended blocks: a later use of the name is another variable.
+    dead: HashSet<String>,
+    /// Locals returned by a call that takes a client value as an argument
+    /// (`local stats = getComponent(instance, Stats)`): local -> arguments.
+    call_derived: HashMap<String, Vec<String>>,
+    /// `local left = T - p`: the local, the text of `T` and the subtracted
+    /// client values.
+    decrements: HashMap<String, (String, Vec<(String, bool)>)>,
+    /// `local x = Instance.new(...)`: source range of the declaration.
+    created: Vec<(String, (Pos, Pos))>,
+    /// First `x.Parent = ...` per local.
+    parented: HashMap<String, Pos>,
+}
+
+/// State of a name before a `local` in a nested block shadowed it.
+struct Shadowed {
+    name: String,
+    /// Whether the name was out of scope before (vararg arguments only).
+    was_dead: bool,
+    alias: Option<Vec<String>>,
+    via_field: bool,
+    derived: Option<Vec<String>>,
 }
 
 /// `t` library checks that only pass numbers: `t.number`, `t.integer`,
@@ -1281,23 +1364,223 @@ fn t_checks_number(callee: &str) -> bool {
         .is_some_and(|n| n.starts_with("number") || n.starts_with("integer"))
 }
 
+/// `t` checks with a lower limit (`t.numberPositive`, `t.numberMin(1)`,
+/// `t.numberConstrained(1, 10)`).
+fn t_checks_lower(callee: &str) -> bool {
+    t_checks_number(callee)
+        && ["Positive", "Min", "Constrained", "Range"]
+            .iter()
+            .any(|w| callee.contains(w))
+}
+
+/// First words of validator names: `validate`, `checkAmount`, `verify_id`.
+const VALIDATOR_WORDS: &[&str] = &[
+    "valid",
+    "validate",
+    "validates",
+    "validator",
+    "validation",
+    "validated",
+    "check",
+    "checks",
+    "checker",
+    "checked",
+    "verify",
+    "verifies",
+    "verified",
+    "verifier",
+    "sanitize",
+    "sanitise",
+    "sanitizer",
+    "sanitiser",
+    "sanitized",
+    "sanitised",
+    "assert",
+    "asserts",
+    "ensure",
+    "ensures",
+    "guard",
+    "guards",
+];
+
+/// The first word of a camelCase, PascalCase or snake_case name.
+fn first_word(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c == '_' || c.is_ascii_digit() || (i > 0 && c.is_ascii_uppercase()) {
+            break;
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
 fn validator_by_name(last: &str) -> bool {
-    let l = last.to_ascii_lowercase();
-    if [
-        "valid", "check", "verify", "sanit", "assert", "ensure", "guard",
-    ]
-    .iter()
-    .any(|p| l.starts_with(p))
-    {
-        return true;
+    // A plain `assert(x)` only checks that `x` is truthy (handled apart).
+    if last == "assert" {
+        return false;
     }
     // `isValid`, `is_number`, `IsOwner`: "is" followed by an upper-case letter or `_`.
     let b = last.as_bytes();
-    b.len() > 2
+    if b.len() > 2
         && (b[0] == b'i' || b[0] == b'I')
         && b[1] == b's'
         && (b[2].is_ascii_uppercase() || b[2] == b'_')
-        && !matches!(last, "IsA" | "IsDescendantOf" | "IsAncestorOf")
+    {
+        return !matches!(last, "IsA" | "IsDescendantOf" | "IsAncestorOf");
+    }
+    // The first word must be a validator word on its own: `checkAmount`,
+    // `validate_input`, `Verify`, but not `checkpointReached`.
+    VALIDATOR_WORDS.contains(&first_word(last).as_str())
+}
+
+/// Calls that neither store nor act on their arguments: passing a client
+/// value to them does not let it leave the handler.
+fn pure_call(callee: &str) -> bool {
+    let last = last_segment(callee);
+    matches!(
+        callee,
+        "typeof"
+            | "type"
+            | "tostring"
+            | "tonumber"
+            | "print"
+            | "warn"
+            | "error"
+            | "assert"
+            | "select"
+            | "pairs"
+            | "ipairs"
+            | "next"
+            | "rawequal"
+            | "rawlen"
+            | "rawget"
+            | "table.find"
+            | "table.concat"
+            | "table.unpack"
+            | "unpack"
+    ) || ["math.", "string.", "utf8.", "os.", "bit32.", "buffer.len"]
+        .iter()
+        .any(|p| callee.starts_with(p))
+        || matches!(
+            last,
+            "FindFirstChild"
+                | "FindFirstChildOfClass"
+                | "FindFirstChildWhichIsA"
+                | "FindFirstAncestor"
+                | "FindFirstAncestorOfClass"
+                | "FindFirstAncestorWhichIsA"
+                | "WaitForChild"
+                | "GetAttribute"
+                | "IsA"
+                | "IsDescendantOf"
+                | "IsAncestorOf"
+                | "GetChildren"
+                | "GetDescendants"
+                | "GetPlayerFromCharacter"
+                | "GetPlayerByUserId"
+                | "GetPivot"
+                | "DistanceFromCharacter"
+        )
+}
+
+/// Methods of a client value that only read it (string methods, Instance
+/// queries).
+fn pure_method(m: &str) -> bool {
+    matches!(
+        m,
+        "lower"
+            | "upper"
+            | "sub"
+            | "len"
+            | "match"
+            | "gmatch"
+            | "gsub"
+            | "find"
+            | "rep"
+            | "reverse"
+            | "split"
+            | "format"
+            | "byte"
+    ) || pure_call(m)
+}
+
+/// Player arguments of TeleportService methods (0-based).
+fn teleport_player_arg(m: &str) -> Option<usize> {
+    match m {
+        "Teleport" | "TeleportAsync" | "TeleportPartyAsync" => Some(1),
+        "TeleportToPlaceInstance" | "TeleportToPrivateServer" | "TeleportToSpawnByName" => Some(2),
+        _ => None,
+    }
+}
+
+fn range_of(node: &impl Node) -> (Pos, Pos) {
+    let at = |p: Option<full_moon::tokenizer::Position>| {
+        p.map(|p| (p.line(), p.character())).unwrap_or((0, 0))
+    };
+    (at(node.start_position()), at(node.end_position()))
+}
+
+fn within(pos: Pos, ranges: &[(Pos, Pos)]) -> bool {
+    ranges.iter().any(|(s, e)| *s <= pos && pos <= *e)
+}
+
+/// The name a numeric `for` bound is computed from: `n`, `-n`, `n + 1`,
+/// `n * 2` (one name and number literals).
+fn loop_bound_name(e: &Expression) -> Option<String> {
+    match strip(e) {
+        Expression::UnaryOperator {
+            unop: UnOp::Minus(_),
+            expression,
+        } => loop_bound_name(expression),
+        Expression::BinaryOperator { lhs, binop, rhs }
+            if matches!(binop.token().token().to_string().as_str(), "+" | "-" | "*") =>
+        {
+            match (number_literal(lhs), number_literal(rhs)) {
+                (Some(_), None) => loop_bound_name(rhs),
+                (None, Some(_)) => loop_bound_name(lhs),
+                _ => None,
+            }
+        }
+        other => as_name(other).map(str::to_string),
+    }
+}
+
+/// A numeric literal (also `-1`).
+fn number_literal(e: &Expression) -> Option<f64> {
+    match strip(e) {
+        Expression::Number(t) => t.token().to_string().parse::<f64>().ok(),
+        Expression::UnaryOperator {
+            unop: UnOp::Minus(_),
+            expression,
+        } => number_literal(expression).map(|n| -n),
+        _ => None,
+    }
+}
+
+/// `x < lit` (or the mirrored forms) is a check that rejects values <= 0:
+/// `x < 1`, `x <= 0`, `x > 0`, `x >= 1` with a small literal. Larger
+/// literals are upper bounds; `x < 0` and `x >= 0` still allow 0.
+fn lower_bound_check(op: &str, lit: f64, value_on_left: bool) -> bool {
+    if !(0.0..=1.0).contains(&lit) {
+        return false;
+    }
+    let op = if value_on_left {
+        op
+    } else {
+        match op {
+            "<" => ">",
+            ">" => "<",
+            "<=" => ">=",
+            ">=" => "<=",
+            o => o,
+        }
+    };
+    match op {
+        "<" | ">=" => lit > 0.0,
+        "<=" | ">" => lit >= 0.0,
+        _ => false,
+    }
 }
 
 impl<'c> HandlerAnalysis<'c> {
@@ -1306,6 +1589,7 @@ impl<'c> HandlerAnalysis<'c> {
             .iter()
             .map(|p| (p.clone(), Facts::default()))
             .collect();
+        let locals = params.iter().cloned().chain(sender.clone()).collect();
         HandlerAnalysis {
             cfg,
             params,
@@ -1314,28 +1598,65 @@ impl<'c> HandlerAnalysis<'c> {
             costly: Vec::new(),
             sender,
             rate_evidence: false,
+            rate_at: Vec::new(),
+            time_at: Vec::new(),
             lookups: Vec::new(),
             key_writes: HashSet::new(),
+            aliases: HashMap::new(),
+            alias_via_field: HashSet::new(),
+            derived: HashMap::new(),
+            sender_locals: HashSet::new(),
+            locals,
+            vararg_params: HashSet::new(),
+            vararg_decls: HashSet::new(),
+            void_ranges: Vec::new(),
+            cmp_ranges: Vec::new(),
+            escaped: HashSet::new(),
+            stored: HashSet::new(),
+            helper_calls: Vec::new(),
+            scopes: Vec::new(),
+            dead: HashSet::new(),
+            call_derived: HashMap::new(),
+            decrements: HashMap::new(),
+            created: Vec::new(),
+            parented: HashMap::new(),
         }
     }
 
-    fn param_of(&self, e: &Expression) -> Option<String> {
-        as_name(e)
-            .filter(|n| self.facts.contains_key(*n))
-            .map(str::to_string)
+    /// A client argument or an in-scope local alias of one.
+    fn tracked(&self, n: &str) -> bool {
+        self.facts.contains_key(n) && !self.dead.contains(n)
     }
 
+    /// A tracked name: a client argument or a local alias of one.
+    fn param_of(&self, e: &Expression) -> Option<String> {
+        as_name(e).filter(|n| self.tracked(n)).map(str::to_string)
+    }
+
+    fn is_param(&self, n: &str) -> bool {
+        self.params.iter().any(|p| p == n)
+    }
+
+    /// Tracked names referenced in a node.
     fn params_in(&self, node: &impl Node) -> Vec<String> {
         let names = referenced_names(node);
-        self.params
-            .iter()
-            .filter(|p| names.contains(*p))
+        self.facts
+            .keys()
+            .filter(|p| names.contains(*p) && !self.dead.contains(*p))
             .cloned()
             .collect()
     }
 
     fn f(&mut self, p: &str) -> &mut Facts {
         self.facts.get_mut(p).expect("param")
+    }
+
+    fn mark_typed(&mut self, p: &str, pos: Pos) {
+        let f = self.f(p);
+        f.typed = true;
+        if f.typed_at.is_none_or(|t| pos < t) {
+            f.typed_at = Some(pos);
+        }
     }
 
     fn use_direct(&mut self, p: &str, pos: Pos, kind: &'static str) {
@@ -1346,34 +1667,46 @@ impl<'c> HandlerAnalysis<'c> {
     }
 
     fn use_numeric(&mut self, p: &str, pos: Pos) {
+        let outside = !within(pos, &self.cmp_ranges);
         let f = self.f(p);
         if f.numeric_use.is_none() {
             f.numeric_use = Some(pos);
         }
+        f.numeric_outside |= outside;
     }
 
     fn validate_fully(&mut self, p: &str) {
-        self.validate_as(p, true);
+        self.validate_as(p, true, (0, 0));
+        self.f(p).lower_bounded = true;
     }
 
     /// A passing validator. `number` is false for validators known to check
     /// for a non-number type (`t.string`): the argument itself is then still
     /// considered validated, but nothing carries over to `tonumber(p)`.
-    fn validate_as(&mut self, p: &str, number: bool) {
+    fn validate_as(&mut self, p: &str, number: bool, pos: Pos) {
+        self.mark_typed(p, pos);
         let f = self.f(p);
-        f.typed = true;
         f.finite = true;
         f.bounded = true;
         f.owned = true;
+        f.validated = true;
         if number {
             f.number_checked = true;
             f.value_bounded = true;
         }
     }
 
-    fn sink(&mut self, param: &str, sink: &str, pos: Pos, cond: SinkCond, level: Option<Level>) {
+    fn sink(
+        &mut self,
+        hit: (String, bool),
+        sink: &str,
+        pos: Pos,
+        cond: SinkCond,
+        level: Option<Level>,
+    ) {
         self.sinks.push(SinkHit {
-            param: param.to_string(),
+            name: hit.0,
+            via_field: hit.1,
             sink: sink.to_string(),
             pos,
             cond,
@@ -1383,6 +1716,163 @@ impl<'c> HandlerAnalysis<'c> {
 
     fn mark_costly(&mut self, what: &str, pos: Pos, creation: bool) {
         self.costly.push((what.to_string(), pos, creation));
+    }
+
+    /// Tracked names whose value flows into `e`: as itself, a field of it
+    /// (`data.price`, `args[1]`; not `.Value` of an Instance nor `.Unit`/`.unit`, a
+    /// normalised vector), through arithmetic, `and`/`or`, a table
+    /// constructor, an if-expression, or a value constructor/conversion such
+    /// as `CFrame.new(p)` or `tonumber(p)`. Lookups like `Items[p]` or
+    /// `Players:GetPlayerByUserId(p)` select a server-side value and do not
+    /// count; comparisons and `not` give booleans.
+    fn flows_of(&self, e: &Expression) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        self.flow_into(e, &mut out);
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn flow_into(&self, e: &Expression, out: &mut Vec<(String, bool)>) {
+        match strip(e) {
+            Expression::Var(Var::Name(t)) => {
+                if let Some(n) = ident(t)
+                    && self.tracked(n)
+                {
+                    out.push((n.to_string(), false));
+                }
+            }
+            Expression::Var(Var::Expression(ve)) => {
+                if let Prefix::Name(t) = ve.prefix()
+                    && let Some(n) = ident(t)
+                    && self.tracked(n)
+                {
+                    let suffixes: Vec<&Suffix> = ve.suffixes().collect();
+                    let only_index = suffixes.iter().all(|s| matches!(s, Suffix::Index(_)));
+                    let last = match suffixes.last() {
+                        Some(Suffix::Index(Index::Dot { name, .. })) => name.token().to_string(),
+                        _ => String::new(),
+                    };
+                    if only_index && !matches!(last.as_str(), "Unit" | "unit" | "Value") {
+                        out.push((n.to_string(), true));
+                    }
+                }
+            }
+            Expression::BinaryOperator { lhs, binop, rhs } => {
+                let op = binop.token().token().to_string();
+                if !matches!(op.as_str(), "<" | ">" | "<=" | ">=" | "==" | "~=") {
+                    self.flow_into(lhs, out);
+                    self.flow_into(rhs, out);
+                }
+            }
+            Expression::UnaryOperator { unop, expression } => {
+                if !matches!(unop, UnOp::Not(_)) {
+                    self.flow_into(expression, out);
+                }
+            }
+            Expression::TableConstructor(tc) => {
+                for f in tc.fields() {
+                    match f {
+                        Field::ExpressionKey { value, .. } | Field::NameKey { value, .. } => {
+                            self.flow_into(value, out)
+                        }
+                        Field::NoKey(value) => self.flow_into(value, out),
+                        _ => {}
+                    }
+                }
+            }
+            Expression::IfExpression(ie) => {
+                self.flow_into(ie.if_expression(), out);
+                self.flow_into(ie.else_expression(), out);
+            }
+            Expression::FunctionCall(fc) => {
+                let chain = call_chain(fc);
+                let [call] = chain.as_slice() else {
+                    return;
+                };
+                let constructor = ["CFrame.", "Vector3.", "Vector2.", "math.", "string.format"]
+                    .iter()
+                    .any(|pre| call.callee.starts_with(pre))
+                    || matches!(call.callee.as_str(), "tonumber" | "tostring");
+                if constructor {
+                    for a in arg_exprs(call.args) {
+                        self.flow_into(a, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Client arguments that `name` comes from, each with the tracked names
+    /// on the way (the argument and the aliases in between).
+    fn roots(&self, name: &str) -> Vec<(String, Vec<String>)> {
+        let mut out = Vec::new();
+        let mut path = Vec::new();
+        self.roots_into(name, &mut path, &mut out);
+        out
+    }
+
+    fn roots_into(&self, name: &str, path: &mut Vec<String>, out: &mut Vec<(String, Vec<String>)>) {
+        if path.iter().any(|p| p == name) || path.len() > 16 {
+            return;
+        }
+        path.push(name.to_string());
+        if self.is_param(name) {
+            out.push((name.to_string(), path.clone()));
+        }
+        if let Some(parents) = self.aliases.get(name) {
+            for p in parents.clone() {
+                self.roots_into(&p, path, out);
+            }
+        }
+        path.pop();
+    }
+
+    /// Client arguments a local was computed from in any way (aliases and
+    /// derived locals).
+    fn loose_roots(&self, name: &str, depth: u8, out: &mut HashSet<String>) {
+        if depth > 8 {
+            return;
+        }
+        if self.is_param(name) {
+            out.insert(name.to_string());
+        }
+        for map in [&self.aliases, &self.derived] {
+            if let Some(parents) = map.get(name) {
+                for p in parents {
+                    if p != name {
+                        self.loose_roots(p, depth + 1, out);
+                    }
+                }
+            }
+        }
+    }
+
+    fn escape(&mut self, e: &Expression) {
+        for (n, _) in self.flows_of(e) {
+            self.escaped.insert(n);
+        }
+    }
+
+    /// The value is kept by the server: stored outside the handler or passed
+    /// on (not only sent back to clients).
+    fn store(&mut self, e: &Expression) {
+        for (n, _) in self.flows_of(e) {
+            self.stored.insert(n.clone());
+            self.escaped.insert(n);
+        }
+    }
+
+    /// Derived from the sender and free of client values.
+    fn sender_based(&self, e: &Expression) -> bool {
+        let names = referenced_names(e);
+        let from_sender = self.sender.as_ref().is_some_and(|s| names.contains(s))
+            || self.sender_locals.iter().any(|l| names.contains(l));
+        let client = names
+            .iter()
+            .any(|n| self.tracked(n) || self.derived.contains_key(n));
+        from_sender && !client
     }
 
     /// Costly calls inside an assignment target such as
@@ -1420,7 +1910,7 @@ impl<'c> HandlerAnalysis<'c> {
                 self.f(p).instance_evidence = true;
             }
             if m == "IsA" {
-                self.f(p).typed = true;
+                self.mark_typed(p, pos);
             }
         }
     }
@@ -1432,54 +1922,106 @@ impl<'c> HandlerAnalysis<'c> {
         compound_op: Option<&str>,
     ) {
         let pos = pos_of(var);
+        let mut state_target = false;
         if let Var::Expression(ve) = var {
             let suffixes: Vec<&Suffix> = ve.suffixes().collect();
-            // `p.X = ...`: mutation of a client value.
+            // `p.X = ...`: change of a client value.
             if let Prefix::Name(t) = ve.prefix()
                 && let Some(n) = ident(t)
-                && self.facts.contains_key(n)
+                && self.tracked(n)
             {
                 let n = n.to_string();
                 let prop = compact(ve.as_ref());
+                let last = last_segment(&prop).to_string();
                 let f = self.f(&n);
-                if f.mutation.is_none() {
+                if matches!(last.as_str(), "Health" | "MaxHealth")
+                    && (prop.contains("Humanoid") || prop.contains("Character"))
+                {
+                    if f.hostile.is_none() {
+                        f.hostile = Some((pos, format!("assignment to `{prop}`")));
+                    }
+                } else if f.mutation.is_none() {
                     f.mutation = Some((pos, format!("assignment to `{prop}`")));
                 }
+                self.escaped.insert(n);
+            } else {
+                state_target = true;
             }
             // `T[p] = v`: client-chosen key write.
-            if let Some(Suffix::Index(Index::Brackets { expression, .. })) = suffixes.last()
-                && let Some(p) = self.param_of(expression)
-            {
-                self.key_writes.insert(pos_of(expression.as_ref()));
-                self.use_direct(&p, pos, "used as a table key in a write");
+            if let Some(Suffix::Index(Index::Brackets { expression, .. })) = suffixes.last() {
+                if let Some(p) = self.param_of(expression) {
+                    self.key_writes.insert(pos_of(expression.as_ref()));
+                    self.use_direct(&p, pos, "used as a table key in a write");
+                }
+                self.escape(expression);
             }
         }
         let target = compact(var);
         let prop = last_segment(&target).to_string();
         let Some(rhs) = rhs else { return };
-        let rhs_params: Vec<String> = self
-            .params
-            .iter()
-            .filter(|p| flows_directly(rhs, p))
-            .cloned()
-            .collect();
-        if rhs_params.is_empty() {
-            return;
-        }
         let rhs_op = match strip(rhs) {
             Expression::BinaryOperator { binop, .. } => binop.token().token().to_string(),
             _ => String::new(),
         };
         // Client-controlled gains (`+=`, `x.Value + p`) are always reported;
-        // costs (`-=`, `x.Value - p * price`) only without a bounds check.
+        // decreases (`-=`, `x.Value - p * price`) need a check that rejects
+        // values <= 0 (a negative amount is a gain); other changes need a
+        // bounds check.
         let is_gain = compound_op == Some("+=") || (compound_op.is_none() && rhs_op == "+");
         let is_change = compound_op.is_some() || rhs_op == "+" || rhs_op == "-";
-        for p in rhs_params {
+        let flows = self.flows_of(rhs);
+        let subtracted: Vec<(String, bool)> = if compound_op == Some("-=") {
+            flows.clone()
+        } else if let Expression::BinaryOperator { lhs, binop, rhs: r } = strip(rhs)
+            && binop.token().token().to_string() == "-"
+            && compound_op.is_none()
+            && compact(lhs.as_ref()) == target
+        {
+            self.flows_of(r)
+        } else if compound_op.is_none()
+            && let Some(n) = as_name(rhs)
+            && let Some((from, _)) = self.decrements.get(n)
+            && *from == target
+        {
+            // `local left = stock[id] - amount; stock[id] = left`.
+            flows.clone()
+        } else {
+            Vec::new()
+        };
+        if flows.is_empty() {
+            // RL005 counts `Health` changes and `.Value` increments as
+            // state-changing even when no client argument reaches them:
+            // `leaderstats.Coins.Value += 1000` in a handler without a limit
+            // is free currency for anyone who fires the remote in a loop.
+            match prop.as_str() {
+                "Health" | "MaxHealth" => {
+                    // Like `:TakeDamage()` on the sender: lowering the
+                    // sender's own health (`player.Character.Humanoid.Health
+                    // = 0`, a reset button) is not an abuse vector.
+                    let root = target.split(['.', ':', '[']).next().unwrap_or_default();
+                    let own = self.sender.as_deref() == Some(root);
+                    let lowers = compound_op == Some("-=") || rhs_op == "-" || compact(rhs) == "0";
+                    if !(own && lowers) {
+                        self.mark_costly(&format!("{prop} change"), pos, false);
+                    }
+                }
+                "Value" => {
+                    let self_ref = compact(rhs).contains(target.as_str());
+                    if compound_op.is_some() || (is_change && self_ref) {
+                        self.mark_costly("value change", pos, false);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        for hit in flows {
+            let decrease = subtracted.contains(&hit);
             match prop.as_str() {
                 "Health" | "MaxHealth" => {
                     self.mark_costly(&format!("{prop} change"), pos, false);
                     self.sink(
-                        &p,
+                        hit,
                         &format!("`{target}`"),
                         pos,
                         SinkCond::Always,
@@ -1491,7 +2033,7 @@ impl<'c> HandlerAnalysis<'c> {
                     if is_gain && (compound_op.is_some() || leaderstats) {
                         self.mark_costly("value change", pos, false);
                         self.sink(
-                            &p,
+                            hit,
                             &format!("`{target}` (increment)"),
                             pos,
                             SinkCond::Always,
@@ -1499,33 +2041,194 @@ impl<'c> HandlerAnalysis<'c> {
                         );
                     } else if is_change && (compound_op.is_some() || leaderstats) {
                         self.mark_costly("value change", pos, false);
+                        if decrease {
+                            self.sink(
+                                hit,
+                                &format!("`{target}` (decrease)"),
+                                pos,
+                                SinkCond::IfNoLowerBound,
+                                None,
+                            );
+                        } else {
+                            self.sink(
+                                hit,
+                                &format!("`{target}` (change)"),
+                                pos,
+                                SinkCond::IfUnbounded,
+                                None,
+                            );
+                        }
+                    } else if leaderstats {
                         self.sink(
-                            &p,
-                            &format!("`{target}` (change)"),
+                            hit,
+                            &format!("`{target}`"),
                             pos,
                             SinkCond::IfUnbounded,
                             None,
                         );
-                    } else if leaderstats {
-                        self.sink(&p, &format!("`{target}`"), pos, SinkCond::IfUnbounded, None);
                     }
                 }
                 _ if MOVEMENT_PROPS.contains(&prop.as_str()) => {
-                    self.sink(&p, &format!("`{target}`"), pos, SinkCond::IfUnbounded, None);
+                    self.sink(
+                        hit,
+                        &format!("`{target}`"),
+                        pos,
+                        SinkCond::IfUnbounded,
+                        None,
+                    );
+                }
+                // `stock[id] = stock[id] - amount`, `data.Coins -= cost`:
+                // a decrease of server state (not of a client table).
+                _ if decrease && state_target => {
+                    self.sink(
+                        hit,
+                        &format!("`{target}` (decrease)"),
+                        pos,
+                        SinkCond::IfNoLowerBound,
+                        None,
+                    );
                 }
                 _ => {}
             }
         }
     }
+
+    /// `local x = e` / `x = e` / loop variables: track aliases and derived
+    /// locals of client values.
+    fn bind_local(&mut self, n: &str, e: Option<&Expression>, via_field: bool) {
+        if self.is_param(n) {
+            return;
+        }
+        self.dead.remove(n);
+        let Some(e) = e else {
+            self.aliases.remove(n);
+            self.derived.remove(n);
+            return;
+        };
+        let flows = self.flows_of(e);
+        if flows.is_empty() {
+            self.aliases.remove(n);
+            self.alias_via_field.remove(n);
+        } else {
+            if via_field || flows.iter().any(|(_, f)| *f) {
+                self.alias_via_field.insert(n.to_string());
+            }
+            self.aliases
+                .insert(n.to_string(), flows.into_iter().map(|(p, _)| p).collect());
+            self.facts.entry(n.to_string()).or_default();
+        }
+        self.call_derived.remove(n);
+        self.decrements.remove(n);
+        if let Expression::BinaryOperator { lhs, binop, rhs } = strip(e)
+            && binop.token().token().to_string() == "-"
+        {
+            let sub = self.flows_of(rhs);
+            if !sub.is_empty() && self.flows_of(lhs).is_empty() {
+                self.decrements
+                    .insert(n.to_string(), (compact(lhs.as_ref()), sub));
+            }
+        }
+        if let Expression::FunctionCall(fc) = strip(e)
+            && let Some(call) = call_chain(fc).last()
+            && !pure_call(&call.callee)
+        {
+            let args: Vec<String> = arg_exprs(call.args)
+                .iter()
+                .filter_map(|a| self.param_of(a))
+                .collect();
+            if !args.is_empty() {
+                self.call_derived.insert(n.to_string(), args);
+            }
+        }
+        let refs = referenced_names(e);
+        let parents: Vec<String> = refs
+            .iter()
+            .filter(|r| r.as_str() != n && (self.tracked(r) || self.derived.contains_key(*r)))
+            .cloned()
+            .collect();
+        let from_sender = self.sender.as_ref().is_some_and(|s| refs.contains(s))
+            || self.sender_locals.iter().any(|l| refs.contains(l));
+        if parents.is_empty() {
+            self.derived.remove(n);
+            if from_sender {
+                self.sender_locals.insert(n.to_string());
+            }
+        } else {
+            self.derived.insert(n.to_string(), parents);
+            self.sender_locals.remove(n);
+        }
+    }
+
+    /// A comparison through `.Magnitude` (or `DistanceFromCharacter`) is a
+    /// hit-range check of every client value it is computed from.
+    fn distance_check(&mut self, side: &Expression) {
+        let text = compact(side);
+        if !(text.contains(".Magnitude")
+            || text.contains(".magnitude")
+            || text.contains("DistanceFromCharacter"))
+        {
+            return;
+        }
+        let mut roots = HashSet::new();
+        for n in referenced_names(side) {
+            self.loose_roots(&n, 0, &mut roots);
+        }
+        for p in roots {
+            self.f(&p).distance_checked = true;
+        }
+    }
 }
 
 impl Visitor for HandlerAnalysis<'_> {
+    fn visit_block(&mut self, _: &Block) {
+        self.scopes.push(Vec::new());
+    }
+
+    fn visit_block_end(&mut self, _: &Block) {
+        // Locals of the block go out of scope: a later use of the name is
+        // another variable (or a global).
+        // Aliases are kept for reporting (sinks resolve them later); the name
+        // itself stops being tracked unless it shadowed an outer alias.
+        let Some(scope) = self.scopes.pop() else {
+            return;
+        };
+        if self.scopes.is_empty() {
+            return;
+        }
+        for sh in scope.into_iter().rev() {
+            match sh.alias {
+                Some(a) => {
+                    self.aliases.insert(sh.name.clone(), a);
+                    self.dead.remove(&sh.name);
+                }
+                None => {
+                    if self.vararg_params.contains(&sh.name) {
+                        // Back to the state before the block's declaration.
+                        if sh.was_dead {
+                            self.dead.insert(sh.name.clone());
+                        } else {
+                            self.dead.remove(&sh.name);
+                        }
+                    } else if !self.is_param(&sh.name) {
+                        self.dead.insert(sh.name.clone());
+                    }
+                }
+            }
+            if let Some(d) = sh.derived {
+                self.derived.insert(sh.name.clone(), d);
+            }
+            if sh.via_field {
+                self.alias_via_field.insert(sh.name);
+            }
+        }
+    }
+
     fn visit_function_call(&mut self, fc: &FunctionCall) {
         let suffixes: Vec<&Suffix> = fc.suffixes().collect();
-        // Uses rooted at a parameter: `p:Method()`, `p.Child:Method()`.
+        // Uses rooted at a client value: `p:Method()`, `p.Child:Method()`.
         if let Prefix::Name(t) = fc.prefix()
             && let Some(n) = ident(t)
-            && self.facts.contains_key(n)
+            && self.tracked(n)
             && !suffixes.is_empty()
         {
             let n = n.to_string();
@@ -1533,12 +2236,28 @@ impl Visitor for HandlerAnalysis<'_> {
             for s in &suffixes {
                 if let Suffix::Call(Call::MethodCall(mc)) = s {
                     let m = mc.name().token().to_string();
-                    if MUTATING_METHODS.contains(&m.as_str()) {
+                    let pos = pos_of(*s);
+                    if !pure_method(&m) {
+                        self.escaped.insert(n.clone());
+                    }
+                    if matches!(m.as_str(), "TakeDamage" | "BreakJoints") {
+                        let f = self.f(&n);
+                        f.instance_evidence = true;
+                        if f.hostile.is_none() {
+                            f.hostile = Some((pos, format!("`:{m}()`")));
+                        }
+                    } else if matches!(m.as_str(), "Kick" | "LoadCharacter") {
+                        let f = self.f(&n);
+                        f.instance_evidence = true;
+                        if f.player_action.is_none() {
+                            f.player_action = Some((pos, format!("`:{m}()`")));
+                        }
+                    } else if MUTATING_METHODS.contains(&m.as_str()) {
                         let f = self.f(&n);
                         // Only Instances have these methods.
                         f.instance_evidence = true;
                         if f.mutation.is_none() {
-                            f.mutation = Some((pos_of(*s), format!("`:{m}()`")));
+                            f.mutation = Some((pos, format!("`:{m}()`")));
                         }
                     }
                     if OWNERSHIP_METHODS.contains(&m.as_str()) {
@@ -1549,20 +2268,34 @@ impl Visitor for HandlerAnalysis<'_> {
         }
         // Lookups `Items[p]` inside a call chain.
         for s in &suffixes {
-            if let Suffix::Index(Index::Brackets { expression, .. }) = s
-                && let Some(p) = self.param_of(expression)
-            {
-                self.lookups.push((p, pos_of(expression.as_ref())));
+            if let Suffix::Index(Index::Brackets { expression, .. }) = s {
+                if let Some(p) = self.param_of(expression) {
+                    self.lookups.push((p, pos_of(expression.as_ref())));
+                } else {
+                    // A key computed from a client value (`self["Get" ..
+                    // action]`) picks any member: not a membership check.
+                    self.escape(expression);
+                }
             }
         }
 
         for call in call_chain(fc) {
             let last = last_segment(&call.callee).to_string();
+            let args = arg_exprs(call.args);
+            // Checks inside `print(...)`, an `assert` message or a broken
+            // guard do not count.
+            let void = within(call.pos, &self.void_ranges);
+            match call.callee.as_str() {
+                "print" | "warn" | "error" => self.void_ranges.push(range_of(call.args)),
+                "assert" => {
+                    for a in args.iter().skip(1) {
+                        self.void_ranges.push(range_of(*a));
+                    }
+                }
+                _ => {}
+            }
             let arg_params = self.params_in(call.args);
-            let direct_args: Vec<String> = arg_exprs(call.args)
-                .iter()
-                .filter_map(|e| self.param_of(e))
-                .collect();
+            let direct_args: Vec<String> = args.iter().filter_map(|e| self.param_of(e)).collect();
 
             // Damage applied to the sender's own character is not an abuse vector.
             let hits_sender = last == "TakeDamage"
@@ -1575,12 +2308,13 @@ impl Visitor for HandlerAnalysis<'_> {
                 let creation = call.callee == "Instance.new" || last == "Clone";
                 self.mark_costly(&format!("{}()", call.callee), call.pos, creation);
             }
-            if TIME_CALLS.contains(&call.callee.as_str()) || self.cfg.is_rate_limiter(&call.callee)
+            // A time call only counts when it is not merely logged.
+            if !void && self.cfg.is_rate_limiter(&call.callee) {
+                self.rate_at.push(call.pos);
+            } else if !void
+                && (TIME_CALLS.contains(&call.callee.as_str()) || last == "GetServerTimeNow")
             {
-                self.rate_evidence = true;
-            }
-            if last == "GetServerTimeNow" {
-                self.rate_evidence = true;
+                self.time_at.push(call.pos);
             }
 
             // Validation-like calls.
@@ -1589,32 +2323,65 @@ impl Visitor for HandlerAnalysis<'_> {
                 || (call.method.is_none() || !call.receiver_is_root)
                     && validator_by_name(&last)
                     && !is_t_lib;
-            for p in &arg_params {
-                match call.callee.as_str() {
-                    "typeof" | "type" | "tostring" | "assert" => self.f(p).typed = true,
-                    "tonumber" => {
-                        let f = self.f(p);
-                        f.typed = true;
-                        f.number_typed = true;
+            if !void {
+                let first_arg = args.first().map(|a| self.params_in(*a)).unwrap_or_default();
+                for p in &arg_params {
+                    match call.callee.as_str() {
+                        "typeof" | "type" => self.mark_typed(p, call.pos),
+                        "assert" if first_arg.contains(p) => self.mark_typed(p, call.pos),
+                        "tonumber" => {
+                            self.mark_typed(p, call.pos);
+                            self.f(p).number_typed = true;
+                        }
+                        "math.isfinite" => self.f(p).finite = true,
+                        // `math.min(r, -q + r)` limits nothing: a bound needs
+                        // an argument free of client values.
+                        "math.min" | "math.max"
+                            if args.iter().all(|a| !self.params_in(*a).is_empty()) => {}
+                        "math.clamp" | "math.min" | "math.max" => {
+                            let direct = direct_args.contains(p);
+                            let lower = match call.callee.as_str() {
+                                "math.clamp" => args
+                                    .get(1)
+                                    .and_then(|a| number_literal(a))
+                                    .is_some_and(|l| l > 0.0),
+                                "math.max" => args
+                                    .iter()
+                                    .filter_map(|a| number_literal(a))
+                                    .any(|l| l > 0.0),
+                                _ => false,
+                            };
+                            let f = self.f(p);
+                            f.bounded = true;
+                            f.value_bounded |= direct;
+                            f.lower_bounded |= lower;
+                        }
+                        _ => {}
                     }
-                    "math.isfinite" => self.f(p).finite = true,
-                    "math.clamp" | "math.min" | "math.max" => {
-                        let direct = direct_args.contains(p);
-                        let f = self.f(p);
-                        f.bounded = true;
-                        f.value_bounded |= direct;
+                    if is_t_lib || is_validator {
+                        self.validate_as(
+                            p,
+                            is_validator || t_checks_number(&call.callee),
+                            call.pos,
+                        );
+                        if is_validator || t_checks_lower(&call.callee) {
+                            self.f(p).lower_bounded = true;
+                        }
                     }
-                    _ => {}
+                    if OWNERSHIP_METHODS.contains(&last.as_str()) {
+                        self.f(p).owned = true;
+                    }
                 }
-                if is_t_lib || is_validator {
-                    self.validate_as(p, is_validator || t_checks_number(&call.callee));
-                }
-                if OWNERSHIP_METHODS.contains(&last.as_str()) {
-                    self.f(p).owned = true;
+                // `check(...)`: the locals unpacked from `...` are validated.
+                if (is_t_lib || is_validator) && args.iter().any(|a| is_varargs(a)) {
+                    for p in self.vararg_params.clone() {
+                        self.validate_as(&p, true, call.pos);
+                        self.f(&p).lower_bounded = true;
+                    }
                 }
             }
             if OWNERSHIP_METHODS.contains(&last.as_str()) {
-                for p in self.params.clone() {
+                for p in self.facts.keys().cloned().collect::<Vec<_>>() {
                     if call.receiver_names.contains(&p) {
                         self.f(&p).owned = true;
                     }
@@ -1627,18 +2394,30 @@ impl Visitor for HandlerAnalysis<'_> {
                 }
             }
 
-            // Sinks: only values that flow directly (not via lookups) count.
+            // Sinks: only values that flow (not lookups) count.
             let method = call.method.as_deref().unwrap_or("");
-            let flow_params: Vec<String> = self
-                .params
-                .iter()
-                .filter(|p| arg_exprs(call.args).iter().any(|e| flows_directly(e, p)))
-                .cloned()
-                .collect();
-            for p in &flow_params {
+            let flows: Vec<(String, bool)> = {
+                let mut v: Vec<(String, bool)> =
+                    args.iter().flat_map(|e| self.flows_of(e)).collect();
+                v.sort();
+                v.dedup();
+                v
+            };
+            if !pure_call(&call.callee) && !(call.method.is_some() && pure_method(method)) {
+                // Sending a value back to clients (`:FireClient`) does not
+                // keep it on the server.
+                let to_clients = method.starts_with("Fire");
+                for (n, _) in &flows {
+                    self.escaped.insert(n.clone());
+                    if !to_clients {
+                        self.stored.insert(n.clone());
+                    }
+                }
+            }
+            for hit in flows.iter().cloned() {
                 if method == "TakeDamage" {
                     self.sink(
-                        p,
+                        hit,
                         "`:TakeDamage()`",
                         call.pos,
                         SinkCond::Always,
@@ -1646,7 +2425,7 @@ impl Visitor for HandlerAnalysis<'_> {
                     );
                 } else if DATASTORE_WRITES.contains(&method) {
                     self.sink(
-                        p,
+                        hit,
                         &format!("DataStore `:{method}()`"),
                         call.pos,
                         SinkCond::IfUnbounded,
@@ -1659,7 +2438,7 @@ impl Visitor for HandlerAnalysis<'_> {
                         .any(|n| n.contains("Marketplace"))
                 {
                     self.sink(
-                        p,
+                        hit,
                         &format!("`MarketplaceService:{method}()`"),
                         call.pos,
                         SinkCond::IfUnbounded,
@@ -1667,7 +2446,7 @@ impl Visitor for HandlerAnalysis<'_> {
                     );
                 } else if MOVEMENT_METHODS.contains(&method) {
                     self.sink(
-                        p,
+                        hit,
                         &format!("`:{method}()`"),
                         call.pos,
                         SinkCond::IfUnbounded,
@@ -1680,13 +2459,50 @@ impl Visitor for HandlerAnalysis<'_> {
                     if call.receiver_names.contains(&p) && call.root.as_deref() != Some(p.as_str())
                     {
                         self.sink(
-                            &p,
+                            (p, false),
                             "`:Destroy()` on an instance chosen by the client",
                             call.pos,
                             SinkCond::IfUnboundedAndUnowned,
                             None,
                         );
                     }
+                }
+            }
+            // Actions on another player chosen by the client.
+            let player_arg = match method {
+                "BanAsync" => Some(None),
+                m => teleport_player_arg(m).map(Some),
+            };
+            if let Some(at) = player_arg {
+                let names: HashSet<String> = match at {
+                    Some(i) => args
+                        .get(i)
+                        .map(|a| referenced_names(*a))
+                        .unwrap_or_default(),
+                    None => referenced_names(call.args),
+                };
+                for p in self.params.clone() {
+                    if names.contains(&p) {
+                        let f = self.f(&p);
+                        if f.player_action.is_none() {
+                            f.player_action = Some((call.pos, format!("`:{method}()`")));
+                        }
+                    }
+                }
+            }
+            // Calls that may be same-file helpers (followed for RL004).
+            if !pure_call(&call.callee) && !call.callee.contains(['(', '[']) {
+                let per_arg: Vec<Vec<(String, bool)>> =
+                    args.iter().map(|a| self.flows_of(a)).collect();
+                let sender_arg = args
+                    .iter()
+                    .position(|a| as_name(a).is_some_and(|n| self.sender.as_deref() == Some(n)));
+                if per_arg.iter().any(|a| !a.is_empty()) {
+                    self.helper_calls.push(HelperCall {
+                        callee: call.callee.clone(),
+                        args: per_arg,
+                        sender_arg,
+                    });
                 }
             }
         }
@@ -1698,9 +2514,16 @@ impl Visitor for HandlerAnalysis<'_> {
                 let op = binop.token().token().to_string();
                 let pos = pos_of(binop.token());
                 let sides = [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())];
-                let deep_operands = matches!(op.as_str(), "<" | ">" | "<=" | ">=" | "==" | "~=")
+                let comparison = matches!(op.as_str(), "<" | ">" | "<=" | ">=" | "==" | "~=");
+                let deep_operands = comparison
                     && (operator_depth_exceeds(lhs, COMPARISON_OPERAND_DEPTH)
                         || operator_depth_exceeds(rhs, COMPARISON_OPERAND_DEPTH));
+                if comparison {
+                    self.cmp_ranges.push(range_of(e));
+                }
+                // Checks only count where they are not void (logged).
+                let check_pos = pos_of(e);
+                let void = within(check_pos, &self.void_ranges);
                 match op.as_str() {
                     "+" | "-" | "*" | "/" | "//" | "%" | "^" => {
                         for (side, _) in sides {
@@ -1718,9 +2541,12 @@ impl Visitor for HandlerAnalysis<'_> {
                         }
                     }
                     "<" | ">" | "<=" | ">=" => {
-                        for (side, other) in sides {
+                        for (i, (side, other)) in sides.into_iter().enumerate() {
+                            if !void {
+                                self.distance_check(side);
+                            }
                             let direct = self.param_of(side);
-                            let checked = if deep_operands {
+                            let checked = if deep_operands || void {
                                 Vec::new()
                             } else {
                                 self.params_in(side)
@@ -1729,6 +2555,11 @@ impl Visitor for HandlerAnalysis<'_> {
                                 self.f(&p).bounded = true;
                                 if direct.as_deref() == Some(p.as_str()) {
                                     self.f(&p).value_bounded = true;
+                                    if let Some(l) = number_literal(other)
+                                        && lower_bound_check(&op, l, i == 0)
+                                    {
+                                        self.f(&p).lower_bounded = true;
+                                    }
                                 }
                                 if compact(other).contains("math.huge") {
                                     self.f(&p).finite = true;
@@ -1747,8 +2578,47 @@ impl Visitor for HandlerAnalysis<'_> {
                             self.f(&a).finite = true;
                             return;
                         }
-                        if deep_operands {
+                        if deep_operands || void {
                             return;
+                        }
+                        // `x % 1 ~= 0` (integer check): NaN % 1 and inf % 1
+                        // are NaN, so the comparison also rejects both.
+                        for (side, other) in sides {
+                            if number_literal(other) == Some(0.0)
+                                && let Expression::BinaryOperator {
+                                    lhs: m_lhs,
+                                    binop: m_op,
+                                    rhs: m_rhs,
+                                } = strip(side)
+                                && m_op.token().token().to_string() == "%"
+                                && number_literal(m_rhs) == Some(1.0)
+                                && let Some(p) = self.param_of(m_lhs)
+                            {
+                                self.f(&p).finite = true;
+                            }
+                        }
+                        // `not typeof(x) == "T"` is `(not typeof(x)) == "T"`:
+                        // always false, it checks nothing.
+                        for (side, other) in sides {
+                            if let Some(inner) = negated(side)
+                                && let Expression::FunctionCall(fc) = inner
+                                && matches!(compact(fc.prefix()).as_str(), "typeof" | "type")
+                                && string_literal(other).is_some()
+                            {
+                                self.void_ranges.push(range_of(side));
+                                let text = e
+                                    .to_string()
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                for p in self.params_in(inner) {
+                                    let f = self.f(&p);
+                                    if f.broken_guard.is_none() {
+                                        f.broken_guard = Some((check_pos, text.clone()));
+                                    }
+                                }
+                                return;
+                            }
                         }
                         for (side, other) in sides {
                             let ps = self.params_in(side);
@@ -1759,41 +2629,61 @@ impl Visitor for HandlerAnalysis<'_> {
                             let side_is_type_call = matches!(strip(side), Expression::FunctionCall(fc)
                                 if matches!(compact(fc.prefix()).as_str(), "typeof" | "type"));
                             let direct = self.param_of(side);
+                            let other_client = !self.params_in(other).is_empty();
+                            let other_sender = self.sender_based(other);
                             for p in ps {
                                 let is_direct = direct.as_deref() == Some(p.as_str());
                                 match literal(other) {
                                     Some(Literal::Nil) => {}
                                     Some(Literal::Str(s)) => {
-                                        let f = self.f(&p);
-                                        f.typed = true;
                                         if side_is_type_call {
+                                            self.mark_typed(&p, check_pos);
+                                            let f = self.f(&p);
                                             if s == "number" {
                                                 f.number_typed = true;
                                                 f.number_checked = true;
                                             } else if s == "Instance" {
                                                 f.instance_evidence = true;
                                             }
-                                        } else {
+                                        } else if is_direct {
+                                            self.mark_typed(&p, check_pos);
+                                            let f = self.f(&p);
                                             f.bounded = true;
-                                            f.value_bounded |= is_direct;
+                                            f.value_bounded = true;
+                                            // `if p ~= 1 then return end`; `p == 0`
+                                            // in a branch says nothing about the rest.
+                                            f.lower_bounded |= op == "~=";
                                         }
                                     }
                                     Some(Literal::Other) => {
-                                        let f = self.f(&p);
-                                        f.typed = true;
-                                        f.bounded = true;
-                                        f.value_bounded |= is_direct;
+                                        if is_direct {
+                                            self.mark_typed(&p, check_pos);
+                                            let f = self.f(&p);
+                                            f.bounded = true;
+                                            f.value_bounded = true;
+                                            // `if p ~= 1 then return end`; `p == 0`
+                                            // in a branch says nothing about the rest.
+                                            f.lower_bounded |= op == "~=";
+                                        }
                                     }
                                     None => {
-                                        let f = self.f(&p);
                                         if other_text.contains("math.huge") {
-                                            f.finite = true;
+                                            self.f(&p).finite = true;
                                         } else if side_is_type_call {
-                                            f.typed = true;
-                                        } else {
-                                            f.owned = true;
+                                            self.mark_typed(&p, check_pos);
+                                        } else if is_direct {
+                                            // Equal to a server value (or the
+                                            // sender's): limited to that value.
+                                            let f = self.f(&p);
                                             f.bounded = true;
-                                            f.value_bounded |= is_direct;
+                                            f.value_bounded = true;
+                                            if !other_client {
+                                                f.owned = true;
+                                            }
+                                        } else if other_sender {
+                                            // `part.Owner.Value == player`:
+                                            // ownership needs a sender side.
+                                            self.f(&p).owned = true;
                                         }
                                     }
                                 }
@@ -1824,17 +2714,94 @@ impl Visitor for HandlerAnalysis<'_> {
             let suffixes: Vec<&Suffix> = ve.suffixes().collect();
             if let Prefix::Name(t) = ve.prefix()
                 && let Some(n) = ident(t)
-                && self.facts.contains_key(n)
+                && self.tracked(n)
                 && !suffixes.is_empty()
             {
                 let n = n.to_string();
                 self.rooted_use(&n, suffixes.first().copied(), pos_of(var));
             }
             for s in &suffixes {
-                if let Suffix::Index(Index::Brackets { expression, .. }) = s
-                    && let Some(p) = self.param_of(expression)
+                if let Suffix::Index(Index::Brackets { expression, .. }) = s {
+                    if let Some(p) = self.param_of(expression) {
+                        self.lookups.push((p, pos_of(expression.as_ref())));
+                    } else {
+                        self.escape(expression);
+                    }
+                }
+            }
+        }
+    }
+
+    fn visit_local_assignment(&mut self, la: &LocalAssignment) {
+        let exprs: Vec<&Expression> = la.expressions().iter().collect();
+        let names: Vec<&TokenReference> = la.names().iter().collect();
+        for (i, name) in names.iter().enumerate() {
+            let Some(n) = ident(name) else { continue };
+            self.locals.insert(n.to_string());
+            let was_dead = self.dead.contains(n);
+            if self.vararg_params.contains(n) {
+                if self
+                    .vararg_decls
+                    .contains(&name.token().start_position().bytes())
                 {
-                    self.lookups.push((p, pos_of(expression.as_ref())));
+                    self.dead.remove(n);
+                } else {
+                    self.dead.insert(n.to_string());
+                }
+            }
+            let shadowed = Shadowed {
+                was_dead,
+                name: n.to_string(),
+                alias: self.aliases.get(n).cloned(),
+                via_field: self.alias_via_field.contains(n),
+                derived: self.derived.get(n).cloned(),
+            };
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.push(shadowed);
+            }
+            // `local a, b = f()`: only the first name gets the call's value.
+            let e = exprs.get(i).copied();
+            if let Some(Expression::FunctionCall(fc)) = e.map(strip)
+                && let [c] = call_chain(fc).as_slice()
+                && c.callee == "Instance.new"
+                && arg_exprs(c.args).len() == 1
+            {
+                self.created.push((n.to_string(), range_of(la)));
+            }
+            self.bind_local(n, e, false);
+        }
+    }
+
+    fn visit_local_function(&mut self, lf: &LocalFunction) {
+        if let Some(n) = ident(lf.name()) {
+            self.locals.insert(n.to_string());
+        }
+    }
+
+    fn visit_if(&mut self, node: &If) {
+        // `local stats = getComponent(instance, Stats)` then `if not stats
+        // then return end`: the client value is one the server registered.
+        if node.else_if().is_some()
+            || node.else_token().is_some()
+            || !matches!(node.block().last_stmt(), Some(LastStmt::Return(_)))
+        {
+            return;
+        }
+        let mut conds = Vec::new();
+        split_op(node.condition(), "or", &mut conds);
+        for c in conds {
+            let tested = match negated(c) {
+                Some(inner) => as_name(inner),
+                None => match binop_text(c) {
+                    Some((op, l, r)) if op == "==" && is_symbol(r, "nil") => as_name(l),
+                    _ => None,
+                },
+            };
+            if let Some(args) = tested.and_then(|n| self.call_derived.get(n)).cloned() {
+                for p in args {
+                    if self.tracked(&p) {
+                        self.f(&p).owned = true;
+                    }
                 }
             }
         }
@@ -1850,6 +2817,16 @@ impl Visitor for HandlerAnalysis<'_> {
                 self.costly_target_calls(ve);
             }
         }
+        for var in &vars {
+            // `x.Parent = ...`: when a created Instance takes effect.
+            if let Some((root, "Parent")) = compact(*var).split_once('.')
+                && !root.contains(['.', ':', '['])
+            {
+                self.parented
+                    .entry(root.to_string())
+                    .or_insert_with(|| pos_of(*var));
+            }
+        }
         for (i, var) in vars.iter().enumerate() {
             // `seen[player] = true`: per-player state written by the handler is
             // treated as a debounce (precision over recall).
@@ -1858,9 +2835,45 @@ impl Visitor for HandlerAnalysis<'_> {
                     ve.suffixes().last()
                 && as_name(expression).is_some_and(|n| self.sender.as_deref() == Some(n))
             {
-                self.rate_evidence = true;
+                self.rate_at.push(pos_of(var));
             }
             let rhs = exprs.get(i).copied().or_else(|| exprs.last().copied());
+            if let Var::Name(t) = var
+                && let Some(n) = ident(t)
+            {
+                let n = n.to_string();
+                if self.is_param(&n) {
+                    // `dir = Vector3.new(dir.X, 0, dir.Z).Unit`: a unit vector.
+                    if let Some(Expression::Var(Var::Expression(ve))) = rhs.map(strip)
+                        && matches!(ve.suffixes().last(),
+                            Some(Suffix::Index(Index::Dot { name, .. })) if matches!(name.token().to_string().as_str(), "Unit" | "unit"))
+                    {
+                        let f = self.f(&n);
+                        f.bounded = true;
+                        f.value_bounded = true;
+                    }
+                } else if self.locals.contains(&n) {
+                    if let Some(r) = rhs
+                        && !self.flows_of(r).is_empty()
+                    {
+                        // Re-assigned from a client value: extend the alias.
+                        let mut parents = self.aliases.remove(&n).unwrap_or_default();
+                        parents.extend(self.flows_of(r).into_iter().map(|(p, _)| p));
+                        parents.retain(|p| *p != n);
+                        parents.sort();
+                        parents.dedup();
+                        if !parents.is_empty() {
+                            self.aliases.insert(n.clone(), parents);
+                            self.facts.entry(n.clone()).or_default();
+                        }
+                    }
+                } else if let Some(r) = rhs {
+                    // A global or upvalue: the value is stored.
+                    self.store(r);
+                }
+            } else if let Some(r) = rhs {
+                self.store(r);
+            }
             self.assignment_target(var, rhs, None);
         }
     }
@@ -1876,10 +2889,18 @@ impl Visitor for HandlerAnalysis<'_> {
                 self.use_numeric(&p, pos);
             }
         }
+        let local =
+            matches!(c.lhs(), Var::Name(t) if ident(t).is_some_and(|n| self.locals.contains(n)));
+        if !local {
+            self.store(c.rhs());
+        }
         self.assignment_target(c.lhs(), Some(c.rhs()), Some(&op));
     }
 
     fn visit_numeric_for(&mut self, nf: &NumericFor) {
+        if let Some(n) = ident(nf.index_variable()) {
+            self.locals.insert(n.to_string());
+        }
         for e in [Some(nf.start()), Some(nf.end()), nf.step()]
             .into_iter()
             .flatten()
@@ -1889,23 +2910,58 @@ impl Visitor for HandlerAnalysis<'_> {
                 self.use_direct(&p, pos, "used as a loop bound");
                 self.use_numeric(&p, pos);
             }
+            // `for i = -r, r do`: a client number sets the iteration count;
+            // a huge value hangs the server unless it is range-checked.
+            if let Some(p) = loop_bound_name(e).filter(|n| self.tracked(n)) {
+                let via = self.alias_via_field.contains(&p);
+                self.sink(
+                    (p, via),
+                    "a `for` loop bound (a huge value hangs the server)",
+                    pos_of(e),
+                    SinkCond::IfUnbounded,
+                    None,
+                );
+            }
+            self.store(e);
         }
     }
 
     fn visit_generic_for(&mut self, gf: &GenericFor) {
+        let mut flows = Vec::new();
         for e in gf.expressions().iter() {
-            let target = match strip(e) {
+            let source = match strip(e) {
                 Expression::FunctionCall(fc)
                     if matches!(compact(fc.prefix()).as_str(), "pairs" | "ipairs") =>
                 {
                     call_chain(fc)
                         .first()
-                        .and_then(|c| arg_exprs(c.args).first().and_then(|a| self.param_of(a)))
+                        .and_then(|c| arg_exprs(c.args).first().copied())
                 }
-                other => self.param_of(other),
+                other => Some(other),
             };
-            if let Some(p) = target {
-                self.use_direct(&p, pos_of(e), "iterated");
+            if let Some(src) = source {
+                if let Some(p) = self.param_of(src) {
+                    self.use_direct(&p, pos_of(e), "iterated");
+                }
+                flows.extend(self.flows_of(src));
+            }
+        }
+        // Loop variables over a client table are client values.
+        for name in gf.names().iter() {
+            let Some(n) = ident(name) else { continue };
+            self.locals.insert(n.to_string());
+            if self.is_param(n) {
+                continue;
+            }
+            if flows.is_empty() {
+                self.aliases.remove(n);
+            } else {
+                self.aliases.insert(
+                    n.to_string(),
+                    flows.iter().map(|(p, _)| p.clone()).collect(),
+                );
+                self.alias_via_field.insert(n.to_string());
+                self.facts.entry(n.to_string()).or_default();
             }
         }
     }
@@ -2114,7 +3170,10 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
 
     let mut report = FileReport::default();
     let mut findings = Vec::new();
-    let file_resets = reset_names(ast.nodes());
+    let file_facts = FileFacts {
+        resets: reset_names(ast.nodes()),
+        time_roots: time_written_roots(ast.nodes()),
+    };
 
     for site in &disc.handlers {
         let mut wrap = Wrap::default();
@@ -2138,7 +3197,16 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
             }
         }
         report.handlers += 1;
-        analyze_handler(site, body, wrap, cfg, path, &file_resets, &mut findings);
+        analyze_handler(
+            site,
+            body,
+            wrap,
+            cfg,
+            path,
+            &file_facts,
+            &disc.functions,
+            &mut findings,
+        );
     }
 
     for (pos, path_text) in &disc.invoke_client {
@@ -2229,6 +3297,11 @@ fn resolve_target<'d>(
 #[derive(Default)]
 struct VarargLocals {
     found: Vec<(String, usize)>,
+    /// `local args = {...}`: a table of the varargs.
+    tables: Vec<String>,
+    /// Byte offsets of the declaring name tokens of `found` and `tables`: a
+    /// `local` of the same name elsewhere is another variable.
+    decls: HashSet<usize>,
     /// `local alias = tonumber(source)` (optionally followed by `or default`).
     tonumber_aliases: Vec<TonumberAlias>,
     depth: usize,
@@ -2353,6 +3426,17 @@ impl Visitor for VarargLocals {
                 });
                 continue;
             }
+            if let Expression::TableConstructor(tc) = strip(e)
+                && let [Field::NoKey(v)] = tc.fields().iter().collect::<Vec<_>>().as_slice()
+                && is_varargs(v)
+                && let Some(Some(n)) = names.get(i)
+            {
+                self.tables.push(n.to_string());
+                if let Some(t) = la.names().iter().nth(i) {
+                    self.decls.insert(t.token().start_position().bytes());
+                }
+                continue;
+            }
             let start = if is_varargs(e) {
                 0
             } else if let Some(n) = select_varargs(e) {
@@ -2365,19 +3449,123 @@ impl Visitor for VarargLocals {
             for (k, name) in names.iter().enumerate().take(last).skip(i) {
                 if let Some(n) = name {
                     self.found.push((n.to_string(), start + k - i));
+                    if let Some(t) = la.names().iter().nth(k) {
+                        self.decls.insert(t.token().start_position().bytes());
+                    }
                 }
             }
         }
     }
 }
 
+/// Function declarations of a file by name: (line, body).
+type Functions = HashMap<String, Vec<(usize, FunctionBody)>>;
+
+/// A same-file function called as `callee`: `give(...)` -> `local function
+/// give`, `Shop:Add(...)` -> `function Shop:Add`, and `self:Add(...)` /
+/// `self.Server:Add(...)` (Knit client method delegating to its service)
+/// -> the only `function X:Add` of the file outside `X.Client`.
+fn resolve_helper<'f>(functions: &'f Functions, callee: &str) -> Option<&'f FunctionBody> {
+    let pick = |c: &'f Vec<(usize, FunctionBody)>| c.first().map(|(_, b)| b);
+    if let Some(c) = functions.get(callee) {
+        return pick(c);
+    }
+    let (recv, m) = callee.rsplit_once(':')?;
+    if recv != "self" && recv != "self.Server" {
+        return None;
+    }
+    let suffix = format!(":{m}");
+    let found: Vec<&Vec<(usize, FunctionBody)>> = functions
+        .iter()
+        .filter(|(k, _)| k.ends_with(&suffix) && !k.contains(".Client"))
+        .map(|(_, v)| v)
+        .collect();
+    match found.as_slice() {
+        [only] => pick(only),
+        _ => None,
+    }
+}
+
+/// Facts of the tracked names on a path (an argument and its aliases).
+fn path_facts<'a>(
+    ha: &'a HandlerAnalysis<'_>,
+    path: &'a [String],
+) -> impl Iterator<Item = &'a Facts> + Clone {
+    path.iter().filter_map(|n| ha.facts.get(n))
+}
+
+fn sink_fires<'a>(cond: SinkCond, facts: impl Iterator<Item = &'a Facts> + Clone) -> bool {
+    match cond {
+        SinkCond::Always => true,
+        SinkCond::IfUnbounded => !facts.clone().any(|f| f.bounded),
+        SinkCond::IfUnboundedAndUnowned => !facts.clone().any(|f| f.bounded || f.owned),
+        SinkCond::IfNoLowerBound => !facts.clone().any(|f| f.lower_bounded),
+    }
+}
+
+fn sink_message(
+    param: &str,
+    via: &str,
+    origin: &str,
+    hit: &SinkHit,
+    helper: Option<&str>,
+) -> String {
+    let through = if via.is_empty() || via == param {
+        String::new()
+    } else {
+        format!(" (through `{via}`)")
+    };
+    let place = helper
+        .map(|h| format!(" in `{h}()`, called by the handler,"))
+        .unwrap_or_default();
+    let tail = match hit.cond {
+        SinkCond::Always => "; the server should decide this value",
+        SinkCond::IfNoLowerBound => {
+            " without a check that rejects values <= 0 (a negative amount increases it, 0 makes it free)"
+        }
+        _ => " without a bounds or membership check",
+    };
+    format!(
+        "client-controlled argument `{param}`{origin}{through} reaches {}{place}{tail}",
+        hit.sink
+    )
+}
+
+/// Identifier fragments of an admin or permission check anywhere in a
+/// handler (`isAdmin(player)`, `Admins[player.UserId]`, `game.CreatorId`,
+/// `player:GetRankInGroup(id)`).
+fn admin_evidence(block: &Block) -> bool {
+    const WORDS: &[&str] = &[
+        "admin",
+        "moderator",
+        "staff",
+        "whitelist",
+        "permission",
+        "authori",
+        "creatorid",
+        "rankingroup",
+        "roleingroup",
+        "isingroup",
+        "developer",
+        "isdev",
+        "isowner",
+        "ismod",
+    ];
+    any_ident(block, |n| {
+        let l = n.to_ascii_lowercase();
+        WORDS.iter().any(|w| l.contains(w))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn analyze_handler(
     site: &HandlerSite,
     body: &FunctionBody,
     wrap: Wrap,
     cfg: &Config,
     path: &str,
-    file_resets: &HashSet<String>,
+    file: &FileFacts,
+    functions: &Functions,
     out: &mut Vec<Finding>,
 ) {
     // The sending Player is injected by the engine or library: the first
@@ -2416,6 +3604,7 @@ fn analyze_handler(
         .iter()
         .take_while(|p| matches!(p, Parameter::Name(_)))
         .count();
+    let mut vararg_params = HashSet::new();
     for (n, idx) in varargs.found {
         let at = named + idx;
         if no_named_sender && at == sender_at {
@@ -2425,7 +3614,19 @@ fn analyze_handler(
             && !params.contains(&n)
             && sender.as_deref() != Some(&n)
         {
+            vararg_params.insert(n.clone());
             params.push(n);
+        }
+    }
+    // `local args = {...}` after a named sender: a table of client values.
+    let mut vararg_tables = Vec::new();
+    if client_at(named) && named > sender_at {
+        for n in varargs.tables {
+            if !n.starts_with('_') && !params.contains(&n) && sender.as_deref() != Some(&n) {
+                vararg_params.insert(n.clone());
+                vararg_tables.push(n.clone());
+                params.push(n);
+            }
         }
     }
 
@@ -2450,11 +3651,20 @@ fn analyze_handler(
     }
 
     let mut ha = HandlerAnalysis::new(cfg, sender, params);
+    // Vararg arguments come into scope at their `local x = ...` declaration.
+    ha.dead.extend(vararg_params.iter().cloned());
+    ha.vararg_params = vararg_params;
+    ha.vararg_decls = varargs.decls;
     for a in &aliases {
         let f = ha.f(&a.alias);
         f.typed = true;
+        f.typed_at = Some((0, 0));
         f.number_typed = true;
         f.finite |= a.finite;
+    }
+    for t in &vararg_tables {
+        // Built by the handler itself: always a table.
+        ha.mark_typed(t, (0, 0));
     }
     body.visit(&mut ha);
     let origin = |p: &str| -> String {
@@ -2474,7 +3684,7 @@ fn analyze_handler(
         // NaN/infinity and Instance ownership are not assumed (docs/libraries.md).
         let names: Vec<String> = ha.params.clone();
         for p in names {
-            ha.f(&p).typed = true;
+            ha.mark_typed(&p, (0, 0));
         }
     }
     if wrap.has_schema {
@@ -2485,19 +3695,39 @@ fn analyze_handler(
     }
 
     // Rate-limit evidence from identifier names.
-    for name in referenced_names(body.block()) {
-        let l = name.to_ascii_lowercase();
-        if RATE_WORDS.iter().any(|w| l.contains(w)) {
-            ha.rate_evidence = true;
+    let mut prev_is_access = false;
+    for t in body.block().tokens() {
+        if let Some(name) = ident(t)
+            && !prev_is_access
+        {
+            let l = name.to_ascii_lowercase();
+            if RATE_WORDS.iter().any(|w| l.contains(w)) {
+                ha.rate_at.push(pos_of(t));
+            }
         }
+        let text = t.token().to_string();
+        prev_is_access = text == "." || text == ":";
+    }
+    // A time read is a rate limit only if a timestamp is stored somewhere
+    // in the file under a name this handler reads (`last[player] = now`).
+    // A timestamp table that is compared but never written limits nothing.
+    if !ha.time_at.is_empty()
+        && (file.time_roots.contains("*")
+            || referenced_names(body.block())
+                .iter()
+                .any(|n| file.time_roots.contains(n)))
+    {
+        let t = std::mem::take(&mut ha.time_at);
+        ha.rate_at.extend(t);
     }
     // Lookups `T[p]` (reads only) count as membership validation.
     for (p, pos) in std::mem::take(&mut ha.lookups) {
         if !ha.key_writes.contains(&pos) {
+            ha.mark_typed(&p, pos);
             let f = ha.f(&p);
-            f.typed = true;
             f.bounded = true;
             f.value_bounded = true;
+            f.lower_bounded = true;
         }
     }
     // A bound on the source value makes the alias bounded too (comparing a
@@ -2508,87 +3738,235 @@ fn analyze_handler(
     // "1e999", which `tonumber` (strtod) turns into NaN or infinity.
     for a in &aliases {
         let s = &ha.facts[&a.source];
-        let (finite, bounded) = (s.finite && s.number_checked, s.value_bounded);
+        let (finite, bounded, lower) = (
+            s.finite && s.number_checked,
+            s.value_bounded,
+            s.value_bounded && s.lower_bounded,
+        );
         let f = ha.f(&a.alias);
         f.finite |= finite;
         f.bounded |= bounded;
+        f.lower_bounded |= lower;
     }
+    // Client arguments whose value leaves the handler.
+    let escaped: HashSet<String> = ha
+        .escaped
+        .iter()
+        .flat_map(|n| ha.roots(n).into_iter().map(|(p, _)| p))
+        .collect();
+    let stored: HashSet<String> = ha
+        .stored
+        .iter()
+        .flat_map(|n| ha.roots(n).into_iter().map(|(p, _)| p))
+        .collect();
 
     let remote = Some(site.remote.clone());
     let label = site.kind.label();
+    let mut found: Vec<Finding> = Vec::new();
     let mut rl003_params = HashSet::new();
     let mut reported_sinks = HashSet::new();
 
-    for hit in &ha.sinks {
-        let f = &ha.facts[&hit.param];
-        let fire = match hit.cond {
-            SinkCond::Always => true,
-            SinkCond::IfUnbounded => !f.bounded,
-            SinkCond::IfUnboundedAndUnowned => !f.bounded && !f.owned,
+    let mut report_sink = |found: &mut Vec<Finding>, param: &str, hit: &SinkHit, msg: String| {
+        // One report per argument and movement property: a client CFrame
+        // written to every limb is one problem.
+        let prop = last_segment(hit.sink.trim_matches('`')).to_string();
+        let key = if MOVEMENT_PROPS.contains(&prop.as_str()) {
+            prop
+        } else {
+            hit.sink.clone()
         };
-        if !fire || !reported_sinks.insert((hit.param.clone(), hit.sink.clone())) {
-            continue;
+        if !reported_sinks.insert((param.to_string(), key)) {
+            return;
         }
         let mut fd = make_finding(
             "RL004",
-            format!(
-                "client-controlled argument `{}`{} reaches {}{}",
-                hit.param,
-                origin(&hit.param),
-                hit.sink,
-                if hit.cond == SinkCond::Always {
-                    "; the server should decide this value"
-                } else {
-                    " without a bounds or membership check"
-                }
-            ),
+            msg,
             path,
             hit.pos,
-            Some(hit.param.clone()),
+            Some(param.to_string()),
             remote.clone(),
         );
         if let Some(l) = hit.level {
             fd.level = l;
         }
-        out.push(fd);
-    }
+        found.push(fd);
+    };
 
-    for (p, f) in &ha.facts {
-        if f.instance_evidence
-            && !f.owned
-            && let Some((pos, what)) = &f.mutation
-        {
-            rl003_params.insert(p.clone());
-            out.push(make_finding(
-                "RL003",
-                format!("client-supplied Instance `{p}` is modified ({what}) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison)"),
-                path,
-                *pos,
-                Some(p.clone()),
-                remote.clone(),
-            ));
+    for hit in &ha.sinks {
+        for (p, names) in ha.roots(&hit.name) {
+            let facts = path_facts(&ha, &names);
+            // A property of a client-chosen Instance is a server value.
+            let via_field = hit.via_field || names.iter().any(|n| ha.alias_via_field.contains(n));
+            if via_field && facts.clone().any(|f| f.instance_evidence) {
+                continue;
+            }
+            if !sink_fires(hit.cond, facts) {
+                continue;
+            }
+            let msg = sink_message(&p, &hit.name, &origin(&p), hit, None);
+            report_sink(&mut found, &p, hit, msg);
         }
     }
-    for (p, f) in &ha.facts {
-        if let Some((pos, kind)) = f.direct_use
-            && !f.typed
-            && !f.owned
-            && !rl003_params.contains(p)
+
+    // One level of same-file helpers that receive client values.
+    for call in &ha.helper_calls {
+        let Some(hb) = resolve_helper(functions, &call.callee) else {
+            continue;
+        };
+        if hb.start_position() == body.start_position() {
+            continue;
+        }
+        let hp: Vec<Option<String>> = hb
+            .parameters()
+            .iter()
+            .map(|p| match p {
+                Parameter::Name(t) => ident(t).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        let h_sender = call.sender_arg.and_then(|i| hp.get(i).cloned().flatten());
+        let mut h_params = Vec::new();
+        let mut sources: HashMap<String, &Vec<(String, bool)>> = HashMap::new();
+        for (i, flows) in call.args.iter().enumerate() {
+            if let Some(Some(n)) = hp.get(i)
+                && !flows.is_empty()
+                && h_sender.as_deref() != Some(n.as_str())
+            {
+                h_params.push(n.clone());
+                sources.insert(n.clone(), flows);
+            }
+        }
+        if h_params.is_empty() {
+            continue;
+        }
+        let mut h = HandlerAnalysis::new(cfg, h_sender, h_params);
+        hb.visit(&mut h);
+        let helper_name = last_segment(&call.callee).to_string();
+        for hit in &h.sinks {
+            for (hp_name, h_names) in h.roots(&hit.name) {
+                let h_facts: Vec<&Facts> = path_facts(&h, &h_names).collect();
+                let h_field =
+                    hit.via_field || h_names.iter().any(|n| h.alias_via_field.contains(n));
+                for (src, src_field) in sources[&hp_name] {
+                    for (p, names) in ha.roots(src) {
+                        let facts: Vec<&Facts> = path_facts(&ha, &names)
+                            .chain(h_facts.iter().copied())
+                            .collect();
+                        let via_field = h_field
+                            || *src_field
+                            || names.iter().any(|n| ha.alias_via_field.contains(n));
+                        if via_field && facts.iter().any(|f| f.instance_evidence) {
+                            continue;
+                        }
+                        if !sink_fires(hit.cond, facts.iter().copied()) {
+                            continue;
+                        }
+                        let msg = sink_message(&p, "", &origin(&p), hit, Some(&helper_name));
+                        report_sink(&mut found, &p, hit, msg);
+                    }
+                }
+            }
+        }
+    }
+
+    let admin = admin_evidence(body.block());
+    for p in &ha.params {
+        let f = &ha.facts[p];
+        let finding = if let Some((pos, what)) = &f.player_action
+            && !admin
         {
-            out.push(make_finding(
-                "RL001",
-                format!("argument `{p}` of the {label} handler for `{}` is {kind} without a type check (typeof/type/tonumber/assert/t/validator)", site.remote),
+            Some((
+                *pos,
+                format!(
+                    "client-chosen Player `{p}` is the target of {what} without an admin or permission check: any player can do this to any other player"
+                ),
+            ))
+        } else if let Some((pos, what)) = &f.hostile
+            && !(f.distance_checked || f.validated)
+        {
+            Some((
+                *pos,
+                format!(
+                    "client-chosen target `{p}` is damaged ({what}) without a distance or hit check: an exploiter can hit any target anywhere (a team or self check is not a hit check)"
+                ),
+            ))
+        } else if f.instance_evidence
+            && !(f.owned || f.distance_checked)
+            && let Some((pos, what)) = &f.mutation
+        {
+            Some((
+                *pos,
+                format!(
+                    "client-supplied Instance `{p}` is modified ({what}) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison with the sender)"
+                ),
+            ))
+        } else {
+            None
+        };
+        if let Some((pos, msg)) = finding {
+            rl003_params.insert(p.clone());
+            found.push(make_finding(
+                "RL003",
+                msg,
                 path,
                 pos,
                 Some(p.clone()),
                 remote.clone(),
             ));
         }
+    }
+    for p in &ha.params {
+        let f = &ha.facts[p];
+        let escapes = escaped.contains(p);
+        if !f.owned && !rl003_params.contains(p) {
+            if let Some((pos, text)) = &f.broken_guard
+                && f.typed_at.is_none()
+            {
+                found.push(make_finding(
+                    "RL001",
+                    format!("`{text}` is always false (`not` applies before `==`), so argument `{p}` of the {label} handler for `{}` is never type-checked; write `typeof({p}) ~= ...`", site.remote),
+                    path,
+                    *pos,
+                    Some(p.clone()),
+                    remote.clone(),
+                ));
+            } else if let Some((pos, kind)) = f.direct_use
+                && f.typed_at.is_none_or(|t| t > pos)
+            {
+                let check = if f.typed_at.is_some() {
+                    "before its type check (move the check before the first use)"
+                } else {
+                    "without a type check (typeof/type/tonumber/assert/t/validator)"
+                };
+                let mut fd = make_finding(
+                    "RL001",
+                    format!(
+                        "argument `{p}` of the {label} handler for `{}` is {kind} {check}",
+                        site.remote
+                    ),
+                    path,
+                    pos,
+                    Some(p.clone()),
+                    remote.clone(),
+                );
+                if !escapes
+                    && !matches!(
+                        kind,
+                        "used as a table key in a write" | "used as a loop bound"
+                    )
+                {
+                    fd.level = Level::Note;
+                    fd.message.push_str("; the value does not leave the handler, so a wrong type only makes it throw (low impact)");
+                }
+                found.push(fd);
+            }
+        }
         if f.number_typed
             && !f.finite
             && let Some(pos) = f.numeric_use
+            && (f.numeric_outside || stored.contains(p))
         {
-            out.push(make_finding(
+            found.push(make_finding(
                 "RL002",
                 format!("number argument `{p}`{} is used without a NaN/infinity check (`{p} ~= {p}` or math.isfinite); NaN passes every range check", origin(p)),
                 path,
@@ -2596,6 +3974,26 @@ fn analyze_handler(
                 Some(p.clone()),
                 remote.clone(),
             ));
+        }
+    }
+    // RL004 already reports the argument on that line.
+    let rl004: HashSet<(Option<String>, usize)> = found
+        .iter()
+        .filter(|f| f.rule_id == "RL004")
+        .map(|f| (f.param.clone(), f.line))
+        .collect();
+    found.retain(|f| f.rule_id != "RL001" || !rl004.contains(&(f.param.clone(), f.line)));
+    out.extend(found);
+
+    // An Instance created into a local takes effect when it is parented: an
+    // unparented one is garbage. Its cost counts at the `x.Parent =` line.
+    for (n, range) in &ha.created {
+        if let Some(at) = ha.parented.get(n) {
+            for c in ha.costly.iter_mut() {
+                if c.2 && within(c.1, std::slice::from_ref(range)) {
+                    c.1 = c.1.max(*at);
+                }
+            }
         }
     }
     // Arguments limited to known values (`Stats[name]` lookups, range
@@ -2606,15 +4004,25 @@ fn analyze_handler(
         .filter(|p| !ha.facts[*p].value_bounded)
         .cloned()
         .collect();
-    let guards = cost_guards(body.block(), ha.sender.as_deref(), &free, file_resets);
+    let guards = cost_guards(
+        body.block(),
+        ha.sender.as_deref(),
+        &free,
+        &ha.params,
+        &file.resets,
+    );
+    let branches = if_branches(body.block());
     let unguarded = ha.costly.iter().find(|(_, pos, creation)| {
         !guards
             .iter()
             .any(|g| (g.all_work || *creation) && g.from <= *pos && *pos <= g.to)
+            && !ha.rate_evidence
+            && !ha
+                .rate_at
+                .iter()
+                .any(|e| !in_sibling_branches(&branches, *e, *pos))
     });
-    if let Some((what, _, _)) = unguarded
-        && !ha.rate_evidence
-    {
+    if let Some((what, _, _)) = unguarded {
         out.push(make_finding(
             "RL005",
             format!("{label} handler for `{}` does costly or state-changing work ({what}) with no visible rate limit or debounce", site.remote),
@@ -2624,6 +4032,127 @@ fn analyze_handler(
             remote,
         ));
     }
+}
+
+/// File-wide facts the per-handler analysis depends on.
+struct FileFacts {
+    /// Names reset to `false`/`nil` anywhere in the file ([`reset_names`]).
+    resets: HashSet<String>,
+    /// Root names of variables a timestamp is written to (`last` for
+    /// `last[player] = tick()`); `"*"` for writes that cannot be traced
+    /// (`x:SetAttribute("Last", now)`).
+    time_roots: HashSet<String>,
+}
+
+/// Whether an expression reads the clock (`tick()`, `os.clock()`, ...).
+fn reads_time(node: &impl Visit) -> bool {
+    struct T(bool);
+    impl Visitor for T {
+        fn visit_function_call(&mut self, fc: &FunctionCall) {
+            if call_chain(fc).iter().any(|c| {
+                TIME_CALLS.contains(&c.callee.as_str())
+                    || last_segment(&c.callee) == "GetServerTimeNow"
+            }) {
+                self.0 = true;
+            }
+        }
+    }
+    let mut t = T(false);
+    node.visit(&mut t);
+    t.0
+}
+
+/// Root names of variables that a timestamp is written to anywhere in the
+/// file (see [`FileFacts::time_roots`]).
+fn time_written_roots(node: &impl Visit) -> HashSet<String> {
+    #[derive(Default)]
+    struct W {
+        /// Locals holding a time value (`local now = tick()`).
+        time_locals: HashSet<String>,
+        roots: HashSet<String>,
+    }
+    impl W {
+        fn timed(&self, e: &Expression) -> bool {
+            reads_time(e)
+                || referenced_names(e)
+                    .iter()
+                    .any(|n| self.time_locals.contains(n))
+        }
+    }
+    impl Visitor for W {
+        fn visit_local_assignment(&mut self, la: &LocalAssignment) {
+            let exprs: Vec<&Expression> = la.expressions().iter().collect();
+            for (i, n) in la.names().iter().enumerate() {
+                if let (Some(n), Some(e)) = (ident(n), exprs.get(i))
+                    && self.timed(e)
+                {
+                    self.time_locals.insert(n.to_string());
+                }
+            }
+        }
+        fn visit_assignment(&mut self, a: &Assignment) {
+            let exprs: Vec<&Expression> = a.expressions().iter().collect();
+            for (i, var) in a.variables().iter().enumerate() {
+                let Some(e) = exprs.get(i).or(exprs.last()) else {
+                    continue;
+                };
+                if !self.timed(e) {
+                    continue;
+                }
+                if let Some(root) = var.tokens().find_map(ident) {
+                    self.roots.insert(root.to_string());
+                    if matches!(var, Var::Name(_)) {
+                        self.time_locals.insert(root.to_string());
+                    }
+                }
+            }
+        }
+        fn visit_function_call(&mut self, fc: &FunctionCall) {
+            for c in call_chain(fc) {
+                let stores = matches!(
+                    c.method.as_deref(),
+                    Some("SetAttribute" | "Set" | "set" | "SetAsync" | "UpdateAsync")
+                ) || matches!(c.callee.as_str(), "table.insert" | "rawset");
+                if stores && arg_exprs(c.args).iter().any(|a| self.timed(a)) {
+                    self.roots.insert("*".to_string());
+                }
+            }
+        }
+    }
+    let mut w = W::default();
+    node.visit(&mut w);
+    w.roots
+}
+
+/// For every `if` statement in a handler, the source range of each branch:
+/// the `then` block, each `elseif` (condition included) and the `else` block.
+fn if_branches(block: &Block) -> Vec<Vec<(Pos, Pos)>> {
+    struct B(Vec<Vec<(Pos, Pos)>>);
+    impl Visitor for B {
+        fn visit_if(&mut self, node: &If) {
+            let mut starts = vec![pos_of(node.then_token())];
+            if let Some(ei) = node.else_if() {
+                starts.extend(ei.iter().map(|e| pos_of(e.else_if_token())));
+            }
+            if let Some(e) = node.else_token() {
+                starts.push(pos_of(e));
+            }
+            starts.push(pos_of(node.end_token()));
+            let ranges = starts.windows(2).map(|w| (w[0], w[1])).collect();
+            self.0.push(ranges);
+        }
+    }
+    let mut b = B(Vec::new());
+    block.visit(&mut b);
+    b.0
+}
+
+/// `a` and `b` lie in different branches of the same `if` statement.
+fn in_sibling_branches(branches: &[Vec<(Pos, Pos)>], a: Pos, b: Pos) -> bool {
+    branches.iter().any(|rs| {
+        let find = |p: Pos| rs.iter().position(|(s, e)| s <= &p && p < *e);
+        matches!((find(a), find(b)), (Some(x), Some(y)) if x != y)
+    })
 }
 
 /// A source range in which costly work is bounded by a visible guard (RL005).
@@ -2703,6 +4232,8 @@ struct GuardCollector<'a> {
     sender: Option<&'a str>,
     /// Client arguments that are not limited to known values.
     params: &'a [String],
+    /// All client arguments.
+    all_params: &'a [String],
     /// Locals whose value comes from the sender
     /// (`local n = player:GetAttribute("Placed")`).
     sender_locals: HashSet<String>,
@@ -2710,6 +4241,8 @@ struct GuardCollector<'a> {
     /// Names assigned `false` or `nil` somewhere in the handler.
     reset: HashSet<String>,
     writes: Writes,
+    /// The handler calls `LoadCharacter`.
+    loads_character: bool,
     guards: Vec<CostGuard>,
 }
 
@@ -2875,6 +4408,39 @@ impl GuardCollector<'_> {
         })
     }
 
+    /// `player.Character` of the sender, in a handler that calls
+    /// `LoadCharacter`: "the player has no character" bounds the respawns.
+    fn sender_character(&self, e: &Expression) -> bool {
+        self.loads_character
+            && self
+                .sender
+                .is_some_and(|s| compact(strip(e)) == format!("{s}.Character"))
+    }
+
+    /// A server-side stock (`item.Ammo`, `(item.Ammo or 0)`) that the handler
+    /// spends (`item.Ammo = 0`, `item.Ammo -= n`): work that requires a
+    /// minimum stock runs a bounded number of times.
+    fn spent_stock(&self, e: &Expression) -> bool {
+        let e = match strip(e) {
+            Expression::BinaryOperator { lhs, binop, .. } if compact(binop) == "or" => strip(lhs),
+            other => other,
+        };
+        if !matches!(e, Expression::Var(Var::Expression(_))) || self.has_client_value(e) {
+            return false;
+        }
+        let text = compact(e);
+        self.normalize(&text).is_some() && self.writes.spent.contains(&text)
+    }
+
+    /// `stock >= need` (the branch runs while a spent stock suffices).
+    fn stock_suffices(&self, op: &str, lhs: &Expression, rhs: &Expression) -> bool {
+        match op {
+            ">=" | ">" => self.spent_stock(lhs) && !self.has_client_value(rhs),
+            "<=" | "<" => self.spent_stock(rhs) && !self.has_client_value(lhs),
+            _ => false,
+        }
+    }
+
     /// `count < max` (the branch runs while the per-player count is below a limit).
     fn below_cap(&self, op: &str, lhs: &Expression, rhs: &Expression) -> bool {
         let (count, limit) = match op {
@@ -2885,29 +4451,271 @@ impl GuardCollector<'_> {
         self.sender_based(count) && self.limit_like(limit) && self.count_changes(count, 0)
     }
 
-    /// A flag name that is not a handler argument.
-    fn flag_name<'e>(&self, e: &'e Expression) -> Option<&'e str> {
-        as_name(e).filter(|n| self.sender != Some(*n) && !self.params.iter().any(|p| p == n))
+    /// The text of a path with leading locals replaced by their initial
+    /// values (`item.Collected.Value` with `local item =
+    /// workspace.Collect:FindFirstChild(name)`). `None` when the root is a
+    /// client argument or a table/Instance the handler creates itself: a
+    /// flag on it is fresh on every call.
+    fn normalize(&self, text: &str) -> Option<String> {
+        let mut text = text.to_string();
+        for _ in 0..4 {
+            let root_len = text
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(text.len());
+            let root = &text[..root_len];
+            if self.all_params.iter().any(|p| p == root) {
+                return None;
+            }
+            let Some(init) = self.writes.local_inits.get(root) else {
+                break;
+            };
+            let fresh = match strip(init) {
+                Expression::TableConstructor(_) => true,
+                Expression::FunctionCall(fc) => call_chain(fc).last().is_some_and(|c| {
+                    c.callee == "Instance.new" || c.method.as_deref() == Some("Clone")
+                }),
+                _ => false,
+            };
+            if fresh {
+                return None;
+            }
+            text = format!("{}{}", compact(strip(init)), &text[root_len..]);
+        }
+        Some(text)
+    }
+
+    /// The flag an early-exit or `if not` condition operand tests, if any.
+    fn flag_of(&self, e: &Expression, depth: u8) -> Option<Flag> {
+        let e = strip(e);
+        match e {
+            Expression::Var(Var::Name(t)) => {
+                let n = ident(t)?;
+                if self.sender == Some(n) || self.params.iter().any(|p| p == n) {
+                    return None;
+                }
+                // `local collected = item.Collected.Value`: a copy of a flag.
+                if depth < 3
+                    && let Some(init) = self.writes.local_inits.get(n)
+                    && let Some(f) = self.flag_of(init, depth + 1)
+                    && !matches!(f, Flag::Name(_) | Flag::Member)
+                {
+                    return Some(f);
+                }
+                Some(Flag::Name(n.to_string()))
+            }
+            Expression::Var(Var::Expression(ve)) => {
+                if !matches!(ve.suffixes().last(), Some(Suffix::Index(_))) {
+                    return None;
+                }
+                self.normalize(&compact(e)).map(Flag::Path)
+            }
+            Expression::FunctionCall(fc) => {
+                let chain = call_chain(fc);
+                let c = chain.last()?;
+                let args = arg_exprs(c.args);
+                let last = last_segment(&c.callee);
+                if last.eq_ignore_ascii_case("GetAttribute") {
+                    let (target, key) = match c.method {
+                        Some(_) => (c.callee.rsplit_once(':')?.0.to_string(), args.first()?),
+                        None => (compact(*args.first()?), args.get(1)?),
+                    };
+                    return Some(Flag::Attr(self.normalize(&target)?, string_literal(key)?));
+                }
+                if matches!(
+                    c.method.as_deref(),
+                    Some("get" | "Get" | "getValue" | "GetValue")
+                ) && args.is_empty()
+                {
+                    let recv = c.callee.rsplit_once(':')?.0;
+                    return self.normalize(recv).map(Flag::State);
+                }
+                // `getPlayerLobby(player)`, `table.find(list, player)`.
+                let sender = self.sender?;
+                (referenced_names(c.args).contains(sender) && !self.has_client_value(c.args))
+                    .then_some(Flag::Member)
+            }
+            _ => None,
+        }
+    }
+
+    /// `s` (a top-level statement) sets `flag`: `done = true`, `item.Flag.Value
+    /// = true`, `x:SetAttribute("K", v)`, `state:set(true)` or
+    /// `table.insert(list, player)` for a membership check.
+    fn sets_flag(&self, s: &Stmt, flag: &Flag) -> bool {
+        let truthy = |e: &Expression| {
+            !is_symbol(e, "false") && !is_symbol(e, "nil") && !compact(e).ends_with(".Nil")
+        };
+        match flag {
+            Flag::Name(n) => assigns_true(s, n),
+            Flag::Path(p) => {
+                let Stmt::Assignment(a) = s else {
+                    return false;
+                };
+                let vars: Vec<&Var> = a.variables().iter().collect();
+                let exprs: Vec<&Expression> = a.expressions().iter().collect();
+                matches!((vars.as_slice(), exprs.as_slice()), ([v], [e])
+                    if self.normalize(&compact(*v)).as_ref() == Some(p) && truthy(e))
+            }
+            Flag::Attr(..) | Flag::State(_) | Flag::Member => {
+                let Stmt::FunctionCall(fc) = s else {
+                    return false;
+                };
+                let chain = call_chain(fc);
+                let Some(c) = chain.last() else {
+                    return false;
+                };
+                let args = arg_exprs(c.args);
+                let recv = c.callee.rsplit_once(':').map(|(r, _)| r);
+                match flag {
+                    Flag::Attr(target, key) => {
+                        if !last_segment(&c.callee).eq_ignore_ascii_case("SetAttribute") {
+                            return false;
+                        }
+                        let (t, rest) = match (c.method.as_ref(), recv) {
+                            (Some(_), Some(r)) => (r.to_string(), &args[..]),
+                            _ => match args.split_first() {
+                                Some((t, rest)) => (compact(*t), rest),
+                                None => return false,
+                            },
+                        };
+                        self.normalize(&t).as_ref() == Some(target)
+                            && rest.first().and_then(|k| string_literal(k)).as_ref() == Some(key)
+                            && rest.get(1).is_some_and(|v| truthy(v))
+                    }
+                    Flag::State(r) => {
+                        matches!(
+                            c.method.as_deref(),
+                            Some("set" | "Set" | "setValue" | "SetValue")
+                        ) && recv.and_then(|x| self.normalize(x)).as_ref() == Some(r)
+                            && args.first().is_some_and(|v| truthy(v))
+                    }
+                    _ => {
+                        // `table.insert(list, player)` or a record of the
+                        // sender (`local lobby = { Players = { player } }`).
+                        c.callee == "table.insert"
+                            && args.last().and_then(|a| as_name(a)).is_some_and(|n| {
+                                self.sender == Some(n)
+                                    || self.writes.local_inits.get(n).is_some_and(|init| {
+                                        matches!(strip(init), Expression::TableConstructor(_))
+                                            && self
+                                                .sender
+                                                .is_some_and(|s| referenced_names(init).contains(s))
+                                    })
+                            })
+                    }
+                }
+            }
+        }
+    }
+
+    /// `flag` is set by a top-level statement of `stmts` before any call
+    /// that may yield: the position of that statement.
+    fn set_before_yield(&self, stmts: &[&Stmt], flag: &Flag) -> Option<Pos> {
+        for s in stmts {
+            if self.sets_flag(s, flag) {
+                return Some(pos_of(*s));
+            }
+            if may_yield(*s) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// A path, attribute or state flag is reset (`= false`, `nil`) in the
+    /// handler after `set` without a wait in between: a re-entrancy toggle,
+    /// not a limit. A reset after `task.wait(n)` / in `task.delay` is a
+    /// cooldown and keeps the guard.
+    fn reset_without_wait(&self, block: &Block, flag: &Flag, set: Pos) -> bool {
+        struct Scan<'g, 'a> {
+            gc: &'g GuardCollector<'a>,
+            flag: &'g Flag,
+            resets: Vec<Pos>,
+            waits: Vec<Pos>,
+        }
+        impl Visitor for Scan<'_, '_> {
+            fn visit_assignment(&mut self, a: &Assignment) {
+                if let Flag::Path(p) = self.flag {
+                    for (v, e) in a.variables().iter().zip(a.expressions().iter()) {
+                        if (is_symbol(e, "false") || is_symbol(e, "nil"))
+                            && self.gc.normalize(&compact(v)).as_ref() == Some(p)
+                        {
+                            self.resets.push(pos_of(v));
+                        }
+                    }
+                }
+            }
+            fn visit_function_call(&mut self, fc: &FunctionCall) {
+                for c in call_chain(fc) {
+                    let last = last_segment(&c.callee).to_ascii_lowercase();
+                    if matches!(last.as_str(), "wait" | "delay") {
+                        self.waits.push(c.pos);
+                    }
+                    let args = arg_exprs(c.args);
+                    let falsy = |e: Option<&&Expression>| {
+                        e.is_some_and(|e| {
+                            is_symbol(e, "false")
+                                || is_symbol(e, "nil")
+                                || compact(*e).ends_with(".Nil")
+                        })
+                    };
+                    let reset = match self.flag {
+                        Flag::Attr(..) if last == "setattribute" => {
+                            let v = if c.method.is_some() {
+                                args.get(1)
+                            } else {
+                                args.get(2)
+                            };
+                            falsy(v)
+                        }
+                        Flag::State(_) if last == "set" || last == "setvalue" => {
+                            falsy(args.first())
+                        }
+                        _ => false,
+                    };
+                    if reset {
+                        self.resets.push(c.pos);
+                    }
+                }
+            }
+        }
+        let mut scan = Scan {
+            gc: self,
+            flag,
+            resets: Vec::new(),
+            waits: Vec::new(),
+        };
+        block.visit(&mut scan);
+        scan.resets
+            .iter()
+            .any(|r| *r > set && !scan.waits.iter().any(|w| set < *w && w < r))
     }
 
     /// Guard for the `then` branch of an `if` with condition operand `c`:
-    /// `Some((all_work, one-shot flag))`.
+    /// `Some((all_work, one-shot name flag))`.
     fn then_guard(
         &self,
         c: &Expression,
-        block: &Block,
+        node: &If,
         (from, to): (Pos, Pos),
     ) -> Option<(bool, Option<String>)> {
+        let block = node.block();
+        let flag_guard = |f: Flag| -> Option<(bool, Option<String>)> {
+            let stmts: Vec<&Stmt> = block.stmts().collect();
+            let set = self.set_before_yield(&stmts, &f)?;
+            match f {
+                Flag::Name(n) => Some((true, Some(n))),
+                f => (!self.reset_without_wait(block, &f, set)).then_some((true, None)),
+            }
+        };
         if let Some(inner) = negated(c) {
             if self.find_first_child(inner, from, to) {
                 return Some((false, None));
             }
-            if let Some(f) = self.flag_name(inner)
-                && sets_true(block, f)
-            {
-                return Some((true, Some(f.to_string())));
+            if self.sender_character(inner) {
+                return Some((true, None));
             }
-            return None;
+            return self.flag_of(inner, 0).and_then(flag_guard);
         }
         if self.admin_check(c, "==") {
             return Some((true, None));
@@ -2920,18 +4728,24 @@ impl GuardCollector<'_> {
                 return Some((false, None));
             }
             if (is_symbol(rhs, "false") || is_symbol(rhs, "nil"))
-                && let Some(f) = self.flag_name(lhs)
-                && sets_true(block, f)
+                && let Some(f) = self.flag_of(lhs, 0)
+                && !matches!(f, Flag::Member)
             {
-                return Some((true, Some(f.to_string())));
+                return flag_guard(f);
             }
+        }
+        if op == "==" && is_symbol(rhs, "nil") && self.sender_character(lhs) {
+            return Some((true, None));
+        }
+        if self.stock_suffices(&op, lhs, rhs) {
+            return Some((true, None));
         }
         self.below_cap(&op, lhs, rhs).then_some((false, None))
     }
 
     /// Guard after `if c then return end` at the top level of the handler:
     /// `Some((all_work, flag that must be set later))`.
-    fn exit_guard(&self, c: &Expression, from: Pos) -> Option<(bool, Option<String>)> {
+    fn exit_guard(&self, c: &Expression, from: Pos) -> Option<(bool, Option<Flag>)> {
         let to = (usize::MAX, usize::MAX);
         if let Some(inner) = negated(c) {
             return self.admin_check(inner, "==").then_some((true, None));
@@ -2942,8 +4756,11 @@ impl GuardCollector<'_> {
         if self.find_first_child(c, from, to) {
             return Some((false, None));
         }
-        if let Some(f) = self.flag_name(c) {
-            return Some((true, Some(f.to_string())));
+        if self.sender_character(c) {
+            return Some((true, None));
+        }
+        if let Some(f) = self.flag_of(c, 0) {
+            return Some((true, Some(f)));
         }
         let (op, lhs, rhs) = binop_text(c)?;
         if op == "~="
@@ -2952,8 +4769,14 @@ impl GuardCollector<'_> {
         {
             return Some((false, None));
         }
+        if op == "~=" && is_symbol(rhs, "nil") && self.sender_character(lhs) {
+            return Some((true, None));
+        }
         if op == "==" && is_symbol(rhs, "true") {
-            return self.flag_name(lhs).map(|f| (true, Some(f.to_string())));
+            return self
+                .flag_of(lhs, 0)
+                .filter(|f| !matches!(f, Flag::Member))
+                .map(|f| (true, Some(f)));
         }
         // `count >= max`: the opposite of `below_cap`.
         let flipped = match op.as_str() {
@@ -2963,31 +4786,66 @@ impl GuardCollector<'_> {
             "<" => ">=",
             _ => return None,
         };
+        if self.stock_suffices(flipped, lhs, rhs) {
+            return Some((true, None));
+        }
         self.below_cap(flipped, lhs, rhs).then_some((false, None))
     }
 }
 
-/// `flag = true` as a top-level statement of `block`, before any call. A
-/// call before it can yield (`DataStore:SetAsync`, `task.wait`), and every
-/// event queued meanwhile still sees the flag unset.
-fn sets_true(block: &Block, flag: &str) -> bool {
-    for s in block.stmts() {
-        if assigns_true(s, flag) {
-            return true;
-        }
-        if has_call(s) {
-            return false;
-        }
-    }
-    false
+/// A state flag tested by an RL005 guard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Flag {
+    /// `done`: a name that is not a handler argument.
+    Name(String),
+    /// `item.Collected.Value`, `fails.CreateLobby` (normalized text).
+    Path(String),
+    /// `x:GetAttribute("K")` or `Utils.GetAttribute(x, "K")`: target and key.
+    Attr(String, String),
+    /// `state:get()` (a state object, set with `:set(true)`).
+    State(String),
+    /// A membership test of the sender (`getPlayerLobby(player)`), set by
+    /// `table.insert(list, player)`.
+    Member,
 }
 
-/// True if the node contains a function call (which may yield).
+/// True if the node contains a function call.
 fn has_call(node: &impl Visit) -> bool {
     struct Calls(bool);
     impl Visitor for Calls {
         fn visit_function_call(&mut self, _: &FunctionCall) {
             self.0 = true;
+        }
+    }
+    let mut c = Calls(false);
+    node.visit(&mut c);
+    c.0
+}
+
+/// True if the node contains a call that may yield (`task.wait`, `wait`,
+/// `*Async`, `WaitForChild`, `InvokeClient`, promise `await`/`expect`):
+/// events queued meanwhile still see a flag unset. Other calls do not yield.
+fn may_yield(node: &impl Visit) -> bool {
+    struct Calls(bool);
+    impl Visitor for Calls {
+        fn visit_function_call(&mut self, fc: &FunctionCall) {
+            for c in call_chain(fc) {
+                let last = last_segment(&c.callee).to_ascii_lowercase();
+                if last.ends_with("async")
+                    || matches!(
+                        last.as_str(),
+                        "wait"
+                            | "waitforchild"
+                            | "invokeclient"
+                            | "invokeserver"
+                            | "yield"
+                            | "await"
+                            | "expect"
+                    )
+                {
+                    self.0 = true;
+                }
+            }
         }
     }
     let mut c = Calls(false);
@@ -3003,6 +4861,8 @@ struct Writes {
     set_attrs: HashSet<String>,
     /// Targets of `x = x + n` / `x += n`.
     incremented: HashSet<String>,
+    /// Targets of `x = 0`, `x = x - n` and `x -= n`.
+    spent: HashSet<String>,
     /// First arguments of `table.insert(t, ..)`.
     inserted: HashSet<String>,
     /// Tables written with `t[k] = ..`.
@@ -3065,6 +4925,15 @@ impl Visitor for Writes {
             {
                 self.indexed.insert(target[..open].to_string());
             }
+            if number_literal(rhs) == Some(0.0) {
+                self.spent.insert(target.clone());
+            }
+            if let Some((op, l, _)) = binop_text(rhs)
+                && op == "-"
+                && compact(l) == target
+            {
+                self.spent.insert(target.clone());
+            }
             if let Some((op, _, _)) = binop_text(rhs)
                 && op == "+"
                 && compact(*rhs).contains(&target)
@@ -3075,8 +4944,14 @@ impl Visitor for Writes {
     }
 
     fn visit_compound_assignment(&mut self, c: &full_moon::ast::CompoundAssignment) {
-        if c.compound_operator().token().token().to_string() == "+=" {
-            self.incremented.insert(compact(c.lhs()));
+        match c.compound_operator().token().token().to_string().as_str() {
+            "+=" => {
+                self.incremented.insert(compact(c.lhs()));
+            }
+            "-=" => {
+                self.spent.insert(compact(c.lhs()));
+            }
+            _ => {}
         }
     }
 
@@ -3170,6 +5045,17 @@ impl Visitor for GuardCollector<'_> {
         }
     }
 
+    fn visit_generic_for(&mut self, gf: &GenericFor) {
+        if consumes_loop_items(gf) {
+            self.guards.push(CostGuard {
+                from: pos_of(gf.do_token()),
+                to: pos_of(gf.end_token()),
+                all_work: true,
+                flag: None,
+            });
+        }
+    }
+
     fn visit_if(&mut self, node: &If) {
         let from = pos_of(node.then_token());
         let to = node
@@ -3181,7 +5067,7 @@ impl Visitor for GuardCollector<'_> {
         let mut conds = Vec::new();
         split_op(node.condition(), "and", &mut conds);
         for c in conds {
-            if let Some((all_work, flag)) = self.then_guard(c, node.block(), (from, to)) {
+            if let Some((all_work, flag)) = self.then_guard(c, node, (from, to)) {
                 self.guards.push(CostGuard {
                     from,
                     to,
@@ -3191,6 +5077,71 @@ impl Visitor for GuardCollector<'_> {
             }
         }
     }
+}
+
+/// A loop that consumes the items it iterates: its body destroys or
+/// re-parents the loop variable (or a part of it, `local h =
+/// item:FindFirstChild("Handle")`). The work per item runs once, a later call
+/// finds the items gone (`for _, hat in humanoid:GetAccessories() do ...
+/// hat:Destroy() end`). Copies (`item:Clone()`) are not the item.
+fn consumes_loop_items(gf: &GenericFor) -> bool {
+    let mut items: HashSet<String> = gf
+        .names()
+        .iter()
+        .filter_map(ident)
+        .map(str::to_string)
+        .collect();
+    for st in gf.block().stmts() {
+        let Stmt::LocalAssignment(la) = st else {
+            continue;
+        };
+        for (n, e) in la.names().iter().zip(la.expressions().iter()) {
+            let copy = matches!(strip(e), Expression::FunctionCall(fc)
+            if call_chain(fc).last().is_some_and(|c| {
+                c.callee == "Instance.new" || c.method.as_deref() == Some("Clone")
+            }));
+            if let Some(n) = ident(n)
+                && !copy
+                && referenced_names(e).iter().any(|r| items.contains(r))
+            {
+                items.insert(n.to_string());
+            }
+        }
+    }
+    struct C<'a> {
+        items: &'a HashSet<String>,
+        found: bool,
+    }
+    impl Visitor for C<'_> {
+        fn visit_function_call(&mut self, fc: &FunctionCall) {
+            for c in call_chain(fc) {
+                if matches!(c.method.as_deref(), Some("Destroy" | "Remove"))
+                    && c.receiver_is_root
+                    && c.root.as_ref().is_some_and(|r| self.items.contains(r))
+                {
+                    self.found = true;
+                }
+            }
+        }
+        fn visit_assignment(&mut self, a: &Assignment) {
+            for v in a.variables().iter() {
+                if let Var::Expression(ve) = v
+                    && let Prefix::Name(t) = ve.prefix()
+                    && ident(t).is_some_and(|r| self.items.contains(r))
+                    && ve.suffixes().count() == 1
+                    && compact(v).ends_with(".Parent")
+                {
+                    self.found = true;
+                }
+            }
+        }
+    }
+    let mut c = C {
+        items: &items,
+        found: false,
+    };
+    gf.block().visit(&mut c);
+    c.found
 }
 
 /// Guards that bound how often the handler's costly work can run (RL005,
@@ -3205,6 +5156,7 @@ fn cost_guards(
     block: &Block,
     sender: Option<&str>,
     params: &[String],
+    all_params: &[String],
     file_resets: &HashSet<String>,
 ) -> Vec<CostGuard> {
     let mut writes = Writes::default();
@@ -3212,10 +5164,12 @@ fn cost_guards(
     let mut gc = GuardCollector {
         sender,
         params,
+        all_params,
         sender_locals: HashSet::new(),
         locals: HashSet::new(),
         reset: HashSet::new(),
         writes,
+        loads_character: block.tokens().any(|t| ident(t) == Some("LoadCharacter")),
         guards: Vec::new(),
     };
     block.visit(&mut gc);
@@ -3235,32 +5189,34 @@ fn cost_guards(
             let Some((all_work, flag)) = gc.exit_guard(c, end) else {
                 continue;
             };
-            // `if done then return end` only guards from a later `done = true`,
-            // set before any call that could yield.
-            let from = match &flag {
-                Some(f) => {
-                    let mut set = None;
-                    for s in &stmts[i + 1..] {
-                        if assigns_true(s, f) {
-                            set = Some(pos_of(*s));
-                            break;
-                        }
-                        if has_call(*s) {
-                            break;
-                        }
-                    }
-                    match set {
-                        Some(p) => p,
-                        None => continue,
-                    }
-                }
+            // `if done then return end` only guards from a later `done = true`
+            // (or another way of setting the flag), set before any call that
+            // could yield.
+            // Nothing between the check and the set can yield, so the work
+            // from the check on runs once per flag.
+            let set = match &flag {
+                Some(f) => match gc.set_before_yield(&stmts[i + 1..], f) {
+                    Some(p) => p,
+                    None => continue,
+                },
                 None => end,
+            };
+            let from = end;
+            let name_flag = match flag {
+                Some(Flag::Name(n)) => Some(n),
+                Some(f) => {
+                    if gc.reset_without_wait(block, &f, set) {
+                        continue;
+                    }
+                    None
+                }
+                None => None,
             };
             gc.guards.push(CostGuard {
                 from,
                 to: (usize::MAX, usize::MAX),
                 all_work,
-                flag,
+                flag: name_flag,
             });
         }
     }
@@ -3405,9 +5361,14 @@ end)";
             alias_rules(&ALIAS_SINK.replace("CHECK", "if not t.string(amount) then return end"));
         assert!(r.contains(&"RL002".to_string()), "{r:?}");
         assert!(r.contains(&"RL004".to_string()), "{r:?}");
-        // A number validator does carry over.
+        // A number validator does carry over (a decrease still needs a
+        // lower bound: `t.number` passes -1e9).
         let r =
             alias_rules(&ALIAS_SINK.replace("CHECK", "if not t.number(amount) then return end"));
+        assert_eq!(r, vec!["RL004".to_string()]);
+        let r = alias_rules(
+            &ALIAS_SINK.replace("CHECK", "if not t.numberPositive(amount) then return end"),
+        );
         assert!(r.is_empty(), "{r:?}");
     }
 
@@ -3470,8 +5431,10 @@ end)";
 	local n = 5
 	player.leaderstats.Coins.Value -= n
 end)";
+        // No RL004 (`n` is the literal 5). The unlimited `-=` is still a
+        // state change for RL005 (since 0.6.2).
         let r = rules_of(src);
-        assert!(r.is_empty(), "{r:?}");
+        assert_eq!(r, [("RL005".to_string(), 1)], "{r:?}");
     }
 
     #[test]
@@ -3536,8 +5499,11 @@ b:Connect(function(player, item) print(item.Name) end)";
 
     #[test]
     fn typeof_check_silences_rl001_but_not_rl002() {
-        let src = "r.OnServerEvent:Connect(function(player, n)\n\tif typeof(n) ~= \"number\" then return end\n\tif n > 10 then return end\nend)\n";
+        let src = "r.OnServerEvent:Connect(function(player, n)\n\tif typeof(n) ~= \"number\" then return end\n\tif n > 10 then return end\n\tgive(player, n)\nend)\n";
         assert_eq!(rules_of(src), vec![("RL002".into(), 3)]);
+        // Only compared, never passed on: NaN just makes the comparison false.
+        let compared = src.replace("\tgive(player, n)\n", "");
+        assert!(rules_of(&compared).is_empty());
     }
 
     #[test]
@@ -3580,5 +5546,188 @@ b:Connect(function(player, item) print(item.Name) end)";
         assert!(!validator_by_name("IsA"));
         assert!(!validator_by_name("island"));
         assert!(!validator_by_name("print"));
+    }
+
+    fn rules_and_levels(src: &str) -> Vec<(String, usize, Level)> {
+        lint_source(src, "t.server.luau", &Config::default())
+            .unwrap()
+            .findings
+            .into_iter()
+            .map(|f| (f.rule_id, f.line, f.level))
+            .collect()
+    }
+
+    #[test]
+    fn validator_names_match_whole_words() {
+        assert!(validator_by_name("checkAmount"));
+        assert!(validator_by_name("validate_input"));
+        assert!(validator_by_name("Verify"));
+        assert!(!validator_by_name("checkpointReached"));
+        assert!(!validator_by_name("validity"));
+        // A plain `assert(x)` only checks truthiness.
+        assert!(!validator_by_name("assert"));
+    }
+
+    #[test]
+    fn type_check_after_use_does_not_count() {
+        let src = "r.OnServerEvent:Connect(function(player, item)\n\tlocal n = item.Name\n\tif typeof(item) ~= \"Instance\" then return end\n\tgive(player, n)\nend)\n";
+        assert_eq!(rules_of(src), vec![("RL001".into(), 2)]);
+        let before = "r.OnServerEvent:Connect(function(player, item)\n\tif typeof(item) ~= \"Instance\" then return end\n\tlocal n = item.Name\n\tgive(player, n)\nend)\n";
+        assert!(rules_of(before).is_empty());
+    }
+
+    #[test]
+    fn broken_not_typeof_guard_is_reported() {
+        let src = "r.OnServerEvent:Connect(function(player, list)\n\tif not typeof(list) == \"table\" then return end\n\tgive(player, list[1])\nend)\n";
+        assert_eq!(rules_of(src), vec![("RL001".into(), 2)]);
+        let ok = src.replace("not typeof(list) == \"table\"", "typeof(list) ~= \"table\"");
+        assert!(rules_of(&ok).is_empty());
+    }
+
+    #[test]
+    fn logged_values_and_assert_messages_are_not_checks() {
+        // `tostring` in a print checks nothing; the use stays unchecked.
+        let src = "r.OnServerEvent:Connect(function(player, data)\n\tprint(tostring(data))\n\tgive(player, data.id)\nend)\n";
+        assert_eq!(rules_of(src), vec![("RL001".into(), 3)]);
+        let msg = "r.OnServerEvent:Connect(function(player, a, data)\n\tassert(a, typeof(data))\n\tgive(player, data.id)\nend)\n";
+        assert!(
+            rules_of(msg).contains(&("RL001".into(), 3)),
+            "{:?}",
+            rules_of(msg)
+        );
+    }
+
+    #[test]
+    fn throw_only_use_is_a_note() {
+        let src = "r.OnServerEvent:Connect(function(player, msg)\n\tif msg:lower() == \"hi\" then end\nend)\n";
+        assert_eq!(
+            rules_and_levels(src),
+            vec![("RL001".into(), 2, Level::Note)]
+        );
+        // Stored: the wrong type reaches server state.
+        let stored = "r.OnServerEvent:Connect(function(player, msg)\n\tif msg:lower() == \"hi\" then end\n\tLast[player] = msg\nend)\n";
+        assert_eq!(rules_and_levels(stored)[0].2, Level::Warning);
+    }
+
+    #[test]
+    fn decrease_needs_a_lower_bound() {
+        let base = "r.OnServerEvent:Connect(function(player, amount)\n\tif Cooldown.active(player) then return end\n\tif typeof(amount) ~= \"number\" or amount ~= amount or CHECK then return end\n\tplayer.leaderstats.Cash.Value -= amount\nend)\n";
+        for weak in ["amount > 100", "amount < 0"] {
+            let r = rules_of(&base.replace("CHECK", weak));
+            assert_eq!(r, vec![("RL004".into(), 4)], "{weak}");
+        }
+        for strong in ["amount <= 0", "amount < 1"] {
+            assert!(
+                rules_of(&base.replace("CHECK", strong)).is_empty(),
+                "{strong}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_value_through_locals_fields_and_loops() {
+        let src = "r.OnServerEvent:Connect(function(player, data)\n\tif Cooldown.active(player) then return end\n\tfor _, v in data do\n\t\tlocal gain = v.amount * 2\n\t\tplayer.leaderstats.Cash.Value += gain\n\tend\nend)\n";
+        assert!(
+            rules_of(src).contains(&("RL004".into(), 5)),
+            "{:?}",
+            rules_of(src)
+        );
+        // A local of an inner block is out of scope afterwards.
+        let scoped = "r.OnServerEvent:Connect(function(player, amount)\n\tif Cooldown.active(player) then return end\n\tdo local n = amount end\n\tplayer.leaderstats.Cash.Value += n\nend)\n";
+        assert!(rules_of(scoped).is_empty(), "{:?}", rules_of(scoped));
+    }
+
+    #[test]
+    fn same_file_helper_is_followed_one_level() {
+        let src = "local function give(player, n)\n\tplayer.leaderstats.Cash.Value += n\nend\nr.OnServerEvent:Connect(function(player, amount)\n\tif Cooldown.active(player) then return end\n\tif typeof(amount) ~= \"number\" then return end\n\tgive(player, amount)\nend)\n";
+        assert!(
+            rules_of(src).contains(&("RL004".into(), 2)),
+            "{:?}",
+            rules_of(src)
+        );
+    }
+
+    #[test]
+    fn damage_needs_a_distance_check() {
+        let base = "r.OnServerEvent:Connect(function(player, hum)\n\tif Cooldown.active(player) then return end\n\tif typeof(hum) ~= \"Instance\" or hum.Parent == player.Character then return end\n\tCHECK\n\thum:TakeDamage(10)\nend)\n";
+        assert_eq!(
+            rules_of(&base.replace("CHECK", "")),
+            vec![("RL003".into(), 5)]
+        );
+        let ranged = base.replace(
+            "CHECK",
+            "if (hum.Parent:GetPivot().Position - player.Character:GetPivot().Position).Magnitude > 12 then return end",
+        );
+        assert!(rules_of(&ranged).is_empty(), "{:?}", rules_of(&ranged));
+    }
+
+    #[test]
+    fn action_on_a_client_chosen_player_needs_an_admin_check() {
+        let src = "r.OnServerEvent:Connect(function(player, target)\n\tif typeof(target) ~= \"Instance\" or not target:IsA(\"Player\") then return end\n\ttarget:Kick(\"bye\")\nend)\n";
+        assert_eq!(rules_of(src), vec![("RL003".into(), 3)]);
+        let admin = src.replace(
+            "\ttarget:Kick",
+            "\tif not isAdmin(player) then return end\n\ttarget:Kick",
+        );
+        assert!(rules_of(&admin).is_empty());
+    }
+
+    #[test]
+    fn function_declaration_invoke_handler() {
+        let src = "function getgun.OnServerInvoke(player, gun)\n\treturn Guns[gun]:Clone()\nend\n";
+        assert_eq!(rules_of(src), vec![("RL005".into(), 1)]);
+    }
+
+    #[test]
+    fn nan_only_compared_or_used_as_key_is_not_rl002() {
+        let src = "r.OnServerEvent:Connect(function(player, id)\n\tif typeof(id) ~= \"number\" or Claimed[id] then return end\n\tif Rewards[id] and id * 60 <= os.time() then Claimed[id] = true end\nend)\n";
+        assert!(
+            !rules_of(src).iter().any(|(r, _)| r == "RL002"),
+            "{:?}",
+            rules_of(src)
+        );
+    }
+
+    #[test]
+    fn state_flags_bound_rl005() {
+        let flagged = |guard: &str, set: &str| {
+            format!(
+                "r.OnServerEvent:Connect(function(player)\n\t{guard}\n\t{set}\n\tInstance.new(\"Part\").Parent = workspace\nend)\n"
+            )
+        };
+        for (guard, set) in [
+            (
+                "if player:GetAttribute(\"Busy\") then return end",
+                "player:SetAttribute(\"Busy\", true)",
+            ),
+            (
+                "if Utils.GetAttribute(player, \"Busy\") then return end",
+                "Utils.SetAttribute(player, \"Busy\", true)",
+            ),
+            (
+                "if workspace.Gate.Open.Value then return end",
+                "workspace.Gate.Open.Value = true",
+            ),
+            (
+                "if isQueued(player) then return end",
+                "table.insert(Queue, player)",
+            ),
+            (
+                "if state.busy:get() then return end",
+                "state.busy:set(true)",
+            ),
+        ] {
+            assert!(rules_of(&flagged(guard, set)).is_empty(), "{guard}");
+        }
+        // Reset at once: no limit.
+        let toggled = flagged(
+            "if player:GetAttribute(\"Busy\") then return end",
+            "player:SetAttribute(\"Busy\", true)",
+        )
+        .replace("end)\n", "\tplayer:SetAttribute(\"Busy\", false)\nend)\n");
+        assert_eq!(rules_of(&toggled), vec![("RL005".into(), 1)]);
+        // A logged time call is not a rate limit (M14).
+        let logged = "r.OnServerEvent:Connect(function(player)\n\tprint(os.clock())\n\tInstance.new(\"Part\").Parent = workspace\nend)\n";
+        assert_eq!(rules_of(logged), vec![("RL005".into(), 1)]);
     }
 }

@@ -63,6 +63,12 @@ impl Rule {
             self.id
         )
     }
+
+    /// The text `remotelint --explain <RULE>` prints: the rule's page (what
+    /// it reports, why, how to fix it) and its online address.
+    pub fn explain(&self) -> String {
+        format!("{}\nOnline: {}\n", self.doc.trim_end(), self.help_uri())
+    }
 }
 
 pub const RULES: &[Rule] = &[
@@ -71,7 +77,7 @@ pub const RULES: &[Rule] = &[
         name: "unvalidated-argument",
         default_level: Level::Warning,
         short: "Client argument used without a type check",
-        full: "A value received from the client in a RemoteEvent/RemoteFunction server handler is used directly (arithmetic, comparison, indexing, method call, iteration) but the handler never checks its type with typeof/type/tonumber/assert, the t library, or a configured validator.",
+        full: "A value received from the client in a RemoteEvent/RemoteFunction server handler is used directly (arithmetic, comparison, indexing, method call, iteration) before the handler checks its type with typeof/type/tonumber/assert, the t library, or a validator. `not typeof(x) == \"T\"` is reported as a broken guard. Reports where the value never leaves the handler (a wrong type only makes it throw) are notes.",
         security_severity: "5.0",
         fix: "check the type first, e.g. `if typeof(amount) ~= \"number\" then return end`",
         doc: include_str!("../docs/rules/RL001.md"),
@@ -81,7 +87,7 @@ pub const RULES: &[Rule] = &[
         name: "number-not-finite",
         default_level: Level::Warning,
         short: "Client number used without a NaN/infinity check",
-        full: "A client argument is type-checked as a number and then used in arithmetic or comparisons, but the handler never rejects NaN or infinity (x ~= x, math.isfinite, comparison with math.huge). NaN passes every range check because all comparisons with NaN are false.",
+        full: "A client argument is type-checked as a number and then used in arithmetic or stored, but the handler never rejects NaN or infinity (x ~= x, math.isfinite, comparison with math.huge). NaN passes every range check because all comparisons with NaN are false. Numbers that are only compared or used as table keys are not reported.",
         security_severity: "6.0",
         fix: "reject NaN and infinity, e.g. `if not math.isfinite(amount) then return end`",
         doc: include_str!("../docs/rules/RL002.md"),
@@ -91,7 +97,7 @@ pub const RULES: &[Rule] = &[
         name: "instance-without-ownership",
         default_level: Level::Warning,
         short: "Client-supplied Instance modified without an ownership check",
-        full: "A client argument is used as an Instance and modified (Destroy, Clone, SetAttribute, property assignment, TakeDamage, PivotTo ...) without an ownership or location check such as IsDescendantOf, IsAncestorOf, FindFirstAncestor*, GetPlayerFromCharacter or a comparison against a server-side value.",
+        full: "A client argument is used as an Instance and modified (Destroy, Clone, SetAttribute, property assignment, PivotTo ...) without an ownership or location check such as IsDescendantOf, IsAncestorOf, FindFirstAncestor*, GetPlayerFromCharacter or a comparison with a value derived from the sender. Damage to a client-chosen target needs a distance or hit check; Kick, LoadCharacter, Teleport or BanAsync on a client-chosen player needs an admin check.",
         security_severity: "7.0",
         fix: "check that the Instance belongs to the sender, e.g. `if not tool:IsDescendantOf(player.Character) then return end`",
         doc: include_str!("../docs/rules/RL003.md"),
@@ -101,7 +107,7 @@ pub const RULES: &[Rule] = &[
         name: "client-value-to-sink",
         default_level: Level::Warning,
         short: "Client-controlled value reaches a sensitive sink",
-        full: "A client argument flows directly into a sensitive operation: Humanoid:TakeDamage, Health/MaxHealth, leaderstats or incremented .Value objects, DataStore SetAsync/UpdateAsync/IncrementAsync/RemoveAsync, MarketplaceService calls, :Destroy on an instance looked up by a client value, or CFrame/Position/velocity/WalkSpeed sets. Damage, health and currency increments are always reported; the others only when no bounds or membership check is visible.",
+        full: "A client argument flows directly into a sensitive operation: Humanoid:TakeDamage, Health/MaxHealth, leaderstats or incremented .Value objects, DataStore SetAsync/UpdateAsync/IncrementAsync/RemoveAsync, MarketplaceService calls, :Destroy on an instance looked up by a client value, or CFrame/Position/velocity/WalkSpeed sets. Damage, health and currency increments are always reported; decreases of player state need a check that rejects values <= 0; the others are reported when no bounds or membership check is visible. Values are followed through locals, fields of client tables, loop variables and one level of same-file helpers.",
         security_severity: "8.0",
         fix: "let the server decide the value, or clamp / look it up first (`math.clamp`, a table of allowed values)",
         doc: include_str!("../docs/rules/RL004.md"),
@@ -111,7 +117,7 @@ pub const RULES: &[Rule] = &[
         name: "missing-rate-limit",
         default_level: Level::Note,
         short: "Costly or state-changing handler without a rate limit",
-        full: "The handler performs costly or state-changing work (DataStore or HTTP calls, Instance.new, Clone, raycasts, pathfinding, damage, currency changes) but contains no visible rate limit or debounce (cooldown/debounce/throttle names, time calls such as os.clock or tick, or a configured rate-limiter function).",
+        full: "The handler performs costly or state-changing work (DataStore or HTTP calls, Instance.new, Clone, raycasts, pathfinding, damage, currency changes) but contains no visible rate limit or debounce (cooldown/debounce/throttle names, time calls such as os.clock or tick outside print/warn, state or membership flags set before any yield, or a configured rate-limiter function).",
         security_severity: "4.0",
         fix: "keep a per-player timestamp and return early when the last call was too recent (`os.clock()`)",
         doc: include_str!("../docs/rules/RL005.md"),

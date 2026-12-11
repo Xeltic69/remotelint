@@ -9,7 +9,7 @@
     },
     {
       "column": 8,
-      "level": "warning",
+      "level": "note",
       "line": 7,
       "param": "item",
       "rule": "RL001"
@@ -30,7 +30,7 @@
     },
     {
       "column": 9,
-      "level": "warning",
+      "level": "note",
       "line": 15,
       "param": "item",
       "rule": "RL001"

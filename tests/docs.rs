@@ -36,3 +36,20 @@ fn every_rule_page_has_a_clean_fix_example() {
         assert!(!rule.fix.is_empty(), "{}: no one-line fix hint", rule.id);
     }
 }
+
+/// The README's "requires Rust X+" must be the `rust-version` in Cargo.toml
+/// (0.6.1 said 1.85 while the code needed 1.88 for let-chains).
+#[test]
+fn readme_states_the_cargo_rust_version() {
+    let manifest = include_str!("../Cargo.toml");
+    let version = manifest
+        .lines()
+        .find_map(|l| l.strip_prefix("rust-version = \""))
+        .and_then(|l| l.strip_suffix('"'))
+        .expect("rust-version in Cargo.toml");
+    let readme = include_str!("../README.md");
+    assert!(
+        readme.contains(&format!("requires Rust {version}+")),
+        "README does not say `requires Rust {version}+`"
+    );
+}

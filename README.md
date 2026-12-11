@@ -16,7 +16,18 @@ handlers without a rate limit, and `InvokeClient` on the server. It is one
 small binary: no Studio plugin, nothing runs inside your game, and it works
 in CI.
 
-## Quick start
+## Getting started in 2 minutes
+
+**No terminal?** Download `remotelint-gui-<version>-win-x64.zip` (or the Mac
+or Linux one) from the
+[latest release](https://github.com/Xeltic69/remotelint/releases/latest),
+unzip it, start `remotelint-gui.exe`, and drop your place file onto the
+window (Studio: *File > Save to File As...*, `.rbxl`). Click a finding to see
+the code, how to fix it, and a *Copy ignore comment* button for findings
+that are wrong. Nothing is uploaded and nothing runs inside your game. More:
+[Desktop app](#desktop-app).
+
+**With a terminal:**
 
 **1. Install** with [Rokit](https://github.com/rojo-rbx/rokit), run in your project folder:
 
@@ -27,7 +38,8 @@ rokit add Xeltic69/remotelint
 No Rokit? Download the zip for your system from the
 [latest release](https://github.com/Xeltic69/remotelint/releases/latest)
 (Windows, macOS, Linux), unzip it and run `remotelint` (`remotelint.exe`)
-from a terminal. More options: [Install](#install).
+from a terminal, or drag a place file onto `remotelint.exe` (the window
+stays open until you press Enter). More options: [Install](#install).
 
 **2. Scan** a place file (Studio: *File > Save to File As...*, `.rbxl` or
 `.rbxlx`) or a Rojo project:
@@ -36,11 +48,11 @@ from a terminal. More options: [Install](#install).
 remotelint MyGame.rbxl      # a place or model file, no Rojo needed
 remotelint                  # a Rojo project: run it next to default.project.json
 remotelint --explain RL002  # what a rule means and how to fix it, with Luau code
+remotelint --init           # write a commented remotelint.toml to edit
 ```
 
-Place files and `--explain` are new in 0.5.1, which is not released yet
-(the latest release is 0.4.1). Until it is, build `main` from source:
-`cargo install --git https://github.com/Xeltic69/remotelint --locked`.
+Place files, `--explain` and the desktop app need 0.7.0 or later (0.4.1
+and older read a place file as Luau and report a parse error).
 
 **3. Read the output** ([`examples/rojo-game`](examples/rojo-game)):
 
@@ -55,6 +67,8 @@ How to fix:
   RL003 instance-without-ownership   check that the Instance belongs to the sender, e.g. `if not tool:IsDescendantOf(player.Character) then return end`
   RL005 missing-rate-limit           keep a per-player timestamp and return early when the last call was too recent (`os.clock()`)
   Examples: `remotelint --explain RL002` or https://github.com/Xeltic69/remotelint/blob/main/docs/rules/RL002.md
+  Your own check or rate-limit function is not recognised? List it under `validators / rate_limiters` in remotelint.toml (`remotelint --init` writes one).
+  A wrong finding? Put `-- remotelint-ignore: RL002` (the rule ID) on the line above it.
 
 3 findings in 1 script (2 warnings, 1 note)
 Scanned 2 scripts: 3 server handlers analysed, 1 client script skipped
@@ -76,17 +90,56 @@ Client/server folders from Rojo project: default.project.json
 * LocalScripts and client folders are skipped: exploiters control the
   client anyway, so only server code is checked.
 * A wrong finding? Add `-- remotelint-ignore: RL005` above the line, or see
-  [Suppression and configuration](#suppression-and-configuration).
+  [Suppression and configuration](#suppression-and-configuration). Your
+  own validator or rate limiter is not recognised? `remotelint --init`
+  writes a `remotelint.toml` to list it in.
 
 ## How accurate is it?
 
-Every finding on 11 public open-source Roblox games was checked by hand
-([full table](docs/real-world-check.md)). After the 0.5.0 rate-limit
-changes, 31 of 33 findings (94%) are factually correct and 22 (67%) point
-at a handler that is really abusable; the two unclear ones are rate-limit
-notes. It is a heuristic, syntactic check: it misses validation done in
-other functions, and recall (how many real bugs it misses) was not measured.
-See [Limitations](#limitations). Status: **alpha** (latest release v0.4.1; 0.5.1 on `main` is not released yet).
+Measured on public open-source Roblox games, every finding read in the
+source and labelled by hand: TP (really abusable or a real missing guard),
+low impact (the claim is true, the effect is small, often "a wrong type only
+makes the handler throw") or FP (the claim is wrong).
+
+**Held-out set** (the honest number): 11 repositories that were never used
+to tune the heuristics, scanned with 0.7.0 and labelled by a reviewer who
+did not write the detection changes:
+
+| Build | Findings | TP | Low impact | FP | Factually correct | Abusable (TP) |
+|---|---|---|---|---|---|---|
+| 0.7.0 | 41 | 15 | 21 | 5 | 88% | 37% |
+| 0.6.2 | 36 | 14 | 17 | 5 | 86% | 39% |
+
+One repository dominates (11 of the 15 TP are near-identical
+unthrottled-`PostAsync` notes); without it 0.7.0 gives 22 findings, 4 TP,
+13 low impact, 5 FP (77% correct). In the same 11 repositories the reviewer
+found at least 5 serious bugs that neither build reports (a client price
+used as a fallback and spent through a custom currency helper, moves sent to
+an object returned by a lookup without a turn or membership check, writes to
+an entity picked by a client id, a client number as the bound of a nested
+loop in another module, clone spam behind a debounce in a sibling branch);
+the current build still misses all of them in that code.
+
+The 5 false positives came from general patterns that this build fixes,
+each with a self-written reproduction in `tests/bench/`: a server-made local
+mistaken for a client vararg of the same name in a sibling branch, the
+`x % 1 ~= 0` NaN/infinity check, and RL005 work already bounded by state (a
+loop that consumes its items, `if not player.Character then
+player:LoadCharacter()`, a stock spent by the drop). The current build gives
+36 findings on the same 11 repositories with none of those 5 FPs and no new
+findings, but because the fixes were made after seeing them, that is no
+longer an independent measurement.
+
+**Tuning set:** on 41 other repositories that were used to tune the
+heuristics, 0.7.0 gave 159 findings with 0 FP (85 TP, 74 low impact; 0.6.2:
+9 FP of 132), and the current build 156 (3 low-impact RL005 notes on
+purchases bounded by the money they spend are gone). Numbers on a tuning set
+overstate accuracy on unseen code; expect roughly the held-out picture:
+about 1 finding in 8 wrong, about 1 in 3 really abusable, and real bugs
+missed. Details: [docs/real-world-check.md](docs/real-world-check.md).
+
+It is a heuristic, syntactic check. See [Limitations](#limitations).
+Status: **alpha**. Latest release: v0.7.0.
 
 ## Why this exists / what exists already
 
@@ -116,7 +169,8 @@ Every [release](https://github.com/Xeltic69/remotelint/releases) has prebuilt
 binaries, no Rust needed: Windows x86_64, Linux x86_64 and aarch64 (static
 musl builds), macOS x86_64 and aarch64 (Apple silicon). Each is a zip named
 `remotelint-<version>-<os>-<arch>.zip` with the binary at its root, plus a
-`remotelint-<version>-sha256sums.txt`.
+`remotelint-<version>-sha256sums.txt`. The `remotelint-gui-*.zip` files next to
+them are the optional [desktop app](#desktop-app).
 
 **[Rokit](https://github.com/rojo-rbx/rokit)** (recommended for Roblox
 projects; pins the version in `rokit.toml`):
@@ -138,11 +192,11 @@ unzip it and put `remotelint` (`remotelint.exe` on Windows) on your `PATH`.
 
 **GitHub Actions:** see [GitHub Actions and code scanning](#github-actions-and-code-scanning).
 
-**From source** with Cargo (not published to crates.io; requires Rust 1.85+,
+**From source** with Cargo (not published to crates.io; requires Rust 1.89+,
 edition 2024):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.4.1 --locked
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.7.0 --locked remotelint
 ```
 
 As a library:
@@ -150,6 +204,81 @@ As a library:
 ```sh
 cargo add --git https://github.com/Xeltic69/remotelint remotelint
 ```
+
+The repository is a Cargo workspace: the CLI and library at the root, the
+[desktop app](#desktop-app) in `gui/`. Name the package (`remotelint`) when
+installing from git; building or installing the CLI never compiles the
+desktop app's dependencies.
+
+## Desktop app
+
+`remotelint-gui` is an optional window for people who do not use a
+terminal. It calls the same library as the CLI, so the findings are the
+same. Download `remotelint-gui-<version>-<platform>.zip` from the
+[latest release](https://github.com/Xeltic69/remotelint/releases/latest):
+`win-x64` (Windows), `mac-arm64` (Apple silicon), `mac-x64` (Intel Mac) or
+`lin-x64` (Linux, glibc). Unzip it and start `remotelint-gui.exe`,
+`remotelint.app` or `remotelint-gui`. The builds are not code-signed:
+Windows SmartScreen may ask "Run anyway". On macOS the app is ad-hoc signed
+but not notarized, so the first start is blocked: open *System Settings >
+Privacy & Security* and click *Open Anyway* next to the message about
+`remotelint.app` (since macOS Sequoia, Control-click > *Open* no longer
+skips this check:
+[Apple](https://developer.apple.com/news/?id=saqachfa)). `rokit add` and
+Aftman keep installing the command-line tool: Aftman sees no OS in the
+desktop app's zip names and ignores them; Rokit sees them as compatible but
+prefers the CLI zip, whose name has fewer extra words (see the comment at
+the top of `.github/workflows/release.yml`).
+
+What you see:
+
+- **Start screen:** two big buttons, *Open file…* (a place or model file
+  saved from Studio, `.rbxl`, `.rbxlx`, `.rbxm`, `.rbxmx`, or a `.luau` /
+  `.lua` script) and *Open folder…* (a Rojo project or any folder with
+  scripts). You can also drag a file or folder onto the window (on Windows
+  and Linux also onto the program file). *Recent* lists the last eight paths; *Include client
+  scripts* also scans LocalScripts (`--include-client`).
+- **While scanning:** a progress bar with the file being analysed and a
+  *Cancel* button; the window stays usable. Place files are decoded in a
+  separate process, like in the CLI, so a broken file cannot crash the app.
+- **Results:** a summary line (findings, scripts scanned, handlers, files
+  not analysed), then a table of findings with severity, rule, script or
+  instance path and line. Click a column header to sort; filter by severity
+  and rule with the toggle buttons, or type in the search box. A
+  `remotelint.toml` in the scanned folder (the file's folder for a file) is
+  used, and the status bar names it.
+- **Detail pane:** for the selected finding, the message, file, instance,
+  remote and client argument, the code around the line (highlighted), the
+  rule's fix hint and the full rule explanation (the same text as
+  `remotelint --explain`). *Copy* puts the finding on the clipboard as a
+  text line. *Open file* (Rojo and Luau sources) opens the script in the
+  program your system uses for `.luau` files. *Copy ignore comment* copies
+  `-- remotelint-ignore: <rule> -- reason why this is safe` and says which
+  line of which script to paste it above.
+- **Not analysed** tab: files and scripts that could not be parsed or read,
+  with the reason. A *Warnings* tab appears when a Rojo project could not be
+  used or a `remotelint-ignore` comment was not understood.
+- *Export JSON…* and *Export SARIF…* save the full report, byte for byte
+  what `remotelint --format json|sarif` writes when run in the scanned
+  folder (the file's folder for a file): paths are relative to that folder,
+  wherever the app was started from.
+- **Several files dropped at once:** only the first is scanned, and the
+  status bar says so.
+
+Light or dark follows the system setting. From source:
+`cargo run --release -p remotelint-gui` (Rust 1.95+; on Linux the usual X11
+or Wayland libraries must be installed).
+
+On Linux the *Open file…* / *Open folder…* dialogs (and the message shown
+when the window cannot start) use the XDG desktop portal
+(`xdg-desktop-portal` with a backend such as `xdg-desktop-portal-gtk` or
+`-kde`, part of the usual desktops) and fall back to `zenity`. With neither
+installed the buttons do nothing; drag the file onto the window or start
+`remotelint-gui path/to/MyGame.rbxl` instead.
+
+On Windows the app has no console, so `remotelint-gui --version` prints to
+the console it was started from, or into a pipe
+(`remotelint-gui --version | Out-String` in PowerShell).
 
 ## Usage
 
@@ -161,7 +290,12 @@ remotelint MyGame.rbxl          # a Studio place file, no Rojo needed
 remotelint src -f sarif -o remotelint.sarif
 remotelint --list-rules
 remotelint --explain missing-rate-limit
+remotelint --init               # write a commented remotelint.toml
 ```
+
+Started by double-clicking `remotelint.exe` in Explorer, it prints how to use
+it and waits for Enter instead of closing at once; a place file dropped onto
+the exe is scanned and the window stays open until Enter.
 
 Exit codes: `0` no findings at or above `--fail-on` (default `note`, i.e. any
 finding), `1` findings or files that could not be analysed, `2` usage/config/I-O
@@ -283,7 +417,23 @@ print(slot.Name)
 ```
 
 A line comment applies to its own line and the next line; without a rule list
-it suppresses all rules there.
+it suppresses all rules there. Text after the rule list is a reason for the
+next reader:
+
+```lua
+-- remotelint-ignore: RL005 -- fired once per round by the server's own timer
+```
+
+A comment that names an unknown rule (`RL05`) suppresses nothing and is
+reported as a warning (`warning: Shop.server.luau:12: suppression comment:
+unknown rule ...`), so a typo never hides a real finding. A missing colon
+(`-- remotelint-ignore RL005`) is read as the rule list and also warned
+about. In a place file, add the comment in Studio and save the file again.
+In the desktop app, *Copy ignore comment* in the detail pane copies the
+exact comment and says which line to paste it above.
+
+`remotelint --init` writes a commented `remotelint.toml` with every option
+(it never overwrites an existing file).
 
 `remotelint.toml` (current directory, or `--config <file>`), see
 [`examples/remotelint.toml`](examples/remotelint.toml):
@@ -385,7 +535,9 @@ anyway, matching the "Legacy Scripts are scanned in every location" rule.
 
 Findings name the place file, the instance path (like
 `Instance:GetFullName()` without `game`; control characters in names such as
-newlines are escaped, `\n`, so a crafted name cannot forge report lines) and
+newlines are escaped, `\n`, so a crafted name cannot add report lines; it
+can still contain text that looks like a finding, so tools should read
+`--format json` or `sarif`, not the text report) and
 the line and column inside the script's source:
 
 ```text
@@ -460,14 +612,14 @@ for the runner (Linux, macOS or Windows; x86_64 or arm64), checks it against
 the release checksums and puts it on `PATH`:
 
 ```yaml
-- uses: Xeltic69/remotelint@v0.4.1
+- uses: Xeltic69/remotelint@v0.7.0
   with:
     # optional: run remotelint right away; omit to only install it
     args: src --format sarif --output remotelint.sarif --fail-on never
 ```
 
-Inputs: `version` (default: the version of the ref you use, `0.4.1` for
-`@v0.4.1`) and `args`. Output: `version`. Pin a release tag; there is no
+Inputs: `version` (default: the version of the ref you use, `0.7.0` for
+`@v0.7.0`) and `args`. Output: `version`. Pin a release tag; there is no
 moving `v0` tag.
 
 ## Supported specs and formats
@@ -489,14 +641,26 @@ Real-world check: 11 public open-source Roblox game repositories (1126
 server-side files, 184 handlers), every finding reviewed by hand. Full
 table: [docs/real-world-check.md](docs/real-world-check.md).
 
-| v0.5.1 | Findings | True positive | Correct, low impact | FP / unclear |
+| v0.7.0 | Findings | True positive | Correct, low impact | FP / unclear |
 |---|---|---|---|---|
-| All rules | 33 | 22 (67%) | 9 (27%) | 2 (6%) |
-| Without RL005 | 24 | 16 | 8 | 0 |
-| RL005 (note) | 9 | 6 | 1 | 2 |
+| All rules | 46 | 27 (59%) | 19 (41%) | 0 |
+| Without RL005 | 36 | 20 | 16 | 0 |
+| RL005 (note) | 10 | 7 | 3 | 0 |
 
-* 94% of findings are factually correct (31/33); 67% point at a genuinely
-  abusable handler (stalled InvokeClient, spoofable table-as-Player,
+* v0.7.0 on the 11 repositories: the 2 unclear RL005 notes are gone (state
+  flags); 11 findings are new: 3 true positives (client data stored in a
+  global table, an unbounded client number reaching a projectile velocity
+  through a helper, and a client CFrame table that 0.6.2 reported as RL001
+  and 0.7.0 as RL004) and 8 correct but low impact (6 of them notes); one
+  RL001 is folded into the RL004 on the same line. v0.6.2: 39 findings,
+  26 TP, 11 low impact, 2 unclear.
+* Wider corpus (v0.7.0): 41 repositories (these 11, 7 more used earlier and
+  23 new ones), all used for tuning: 159 findings, 85 TP, 74 low impact,
+  0 FP; v0.6.2 gave 132 findings with 9 FP. On 11 held-out repositories
+  0.7.0 gave 41 findings with 5 FP (see [How accurate is it?](#how-accurate-is-it)). Details and the per-rule table:
+  [real-world check](docs/real-world-check.md#v070-detection-accuracy-2026-12-11).
+* 0.6.2: 95% of findings were factually correct (37/39); 67% pointed at a
+  genuinely abusable handler (stalled InvokeClient, spoofable table-as-Player,
   client-chosen inventory keys, unbounded spawning, client-placed deployables).
 * v0.1.0 to v0.4.1 gave 35 findings with 6 FP/unclear, all RL005. v0.5.0
   recognises idempotent `FindFirstChild` creation, one-shot flags,
@@ -509,6 +673,11 @@ table: [docs/real-world-check.md](docs/real-world-check.md).
   there is no untouched holdout set any more. Recall was not measured.
 * v0.5.1 tightens the RL005 guards (look-alikes found in review); the
   rescan gives identical findings on all 17 local corpora.
+* v0.6.2 recounts: the 0.5.x table (33) left out three `wave` findings
+  added in v0.2.0 and the place-file copy of a `ruinex` finding (all TP).
+  RL005 now also counts `.Value` increments and `Health` changes that no
+  client argument reaches (2 new findings in `Throw`, both paid upgrades:
+  correct, low impact).
 
 After the 0.2.0 changes (wrapped handlers, varargs) the same repositories were
 rescanned: 10 of 11 give identical findings; `tommyscholly/wave` gains three
@@ -541,12 +710,16 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
 
 ## Limitations
 
-* Syntactic and flow-insensitive within a handler: a check anywhere in the
-  handler counts, regardless of order or branch. Only `tonumber` aliases are
-  tracked (`local n = tonumber(a)`); plain copies (`local n = a`) and fields
-  (`local id = data.id`) are not analysed.
+* Syntactic and mostly flow-insensitive within a handler: an RL001 type
+  check must come before the use, but other checks count anywhere in the
+  handler, regardless of branch (RL005 rate-limit evidence is the exception:
+  evidence in one branch of an `if` does not cover a sibling branch). RL004 follows local copies, arithmetic,
+  fields of client tables, loop variables and one level of same-file helper
+  functions; deeper call chains and other modules are not followed.
 * Validation done in another function is invisible; arguments that are only
-  forwarded are therefore not reported (fewer false positives, more misses).
+  forwarded to another module are therefore not reported (fewer false
+  positives, more misses). Damage or currency changed through custom helper
+  APIs (`stats:updateProperty("health", ...)`) is not seen as a sink.
 * Varargs are only tracked through `local a, b = ...` and
   `local a, b = select(n, ...)` (literal `n`); `{...}` and `table.unpack` are not. Wrappers are not modelled: any wrapper
   is assumed to rate-limit, and a schema-like argument (table, call or

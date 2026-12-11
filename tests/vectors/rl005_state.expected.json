@@ -1,0 +1,41 @@
+{
+  "findings": [
+    {
+      "column": 1,
+      "level": "note",
+      "line": 7,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 12,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 18,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 25,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
+      "level": "error",
+      "line": 29,
+      "param": "data",
+      "rule": "RL004"
+    }
+  ],
+  "handlers": 8,
+  "unresolved_handlers": 0
+}

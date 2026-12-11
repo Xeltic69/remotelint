@@ -13,6 +13,20 @@
 #   https://github.com/LPGhatguy/aftman/blob/138e9b359d597fe64c93ecca0f1b347ef7f91703/src/tool_source/mod.rs
 #   https://github.com/LPGhatguy/aftman/blob/138e9b359d597fe64c93ecca0f1b347ef7f91703/src/tool_storage.rs
 #
+# The desktop app (gui/) is attached as remotelint-gui-<version>-<platform>.zip
+# with platform win-x64, mac-arm64, mac-x64 or lin-x64. These names avoid every
+# OS keyword Aftman knows ("windows", "win32", "win64", "macos", "osx",
+# "darwin", "linux", "ubuntu"; Asset::from_name_url in src/tool_source/mod.rs):
+# Aftman drops assets without an OS once any asset names one
+# (get_compatible_assets in src/tool_storage.rs) and would otherwise take
+# whichever compatible zip the API lists first. Rokit detects "win" and "mac"
+# as whole words, but among equally compatible assets it prefers the name with
+# the fewest words besides the tool name, OS, arch and version
+# (sort_preferred_artifact in lib/sources/artifact/sorting.rs), which is the
+# CLI zip ("remotelint" vs "remotelint gui"):
+#   https://github.com/rojo-rbx/rokit/blob/c8f279983046739d3a80a2d5fe976da08d26add7/lib/sources/artifact/sorting.rs
+#   https://github.com/LPGhatguy/aftman/blob/138e9b359d597fe64c93ecca0f1b347ef7f91703/src/tool_source/mod.rs
+#
 # Pull requests that touch this file run the build and packaging jobs as a dry
 # run; only a pushed v* tag publishes.
 name: Release
@@ -23,6 +37,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - action.yml
+      - gui/Cargo.toml
 permissions:
   contents: read
 jobs:
@@ -114,9 +129,106 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
+  gui:
+    name: desktop app (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: win-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            native: true
+          # glibc build on the oldest supported runner, so that it starts on
+          # older distributions too.
+          - platform: lin-x64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            native: true
+          - platform: mac-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            native: true
+          - platform: mac-x64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            native: false
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches both Cargo.toml files
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          for f in Cargo.toml gui/Cargo.toml; do
+            version=$(grep -m1 '^version' "$f" | cut -d'"' -f2)
+            test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME does not match $f version $version"; exit 1; }
+          done
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked -p remotelint-gui --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' gui/Cargo.toml | cut -d'"' -f2)
+          name="remotelint-gui-$version-${{ matrix.platform }}.zip"
+          bin="target/${{ matrix.target }}/release"
+          mkdir -p dist
+          # The app bundles egui/eframe and other crates: ship our licence and
+          # a list of every compiled crate with its licence and repository.
+          cp LICENSE LICENSE.txt
+          {
+            echo "remotelint-gui $version bundles these Rust crates (name version, licence, repository):"
+            echo
+            cargo tree --locked -p remotelint-gui -e normal --target ${{ matrix.target }} --prefix none -f '{p} | {l} | {r}' | sed 's/ (\*)$//' | grep -v '^remotelint' | sort -u
+          } > THIRD-PARTY-LICENSES.txt
+          case "$RUNNER_OS" in
+            Windows)
+              pwsh -NoProfile -Command "Compress-Archive -Path $bin/remotelint-gui.exe,LICENSE.txt,THIRD-PARTY-LICENSES.txt -DestinationPath dist/$name"
+              ;;
+            macOS)
+              # A minimal app bundle, ad-hoc signed (not notarized).
+              app=bundle/remotelint.app
+              mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+              cp "$bin/remotelint-gui" "$app/Contents/MacOS/"
+              cp LICENSE.txt THIRD-PARTY-LICENSES.txt "$app/Contents/Resources/"
+              sed "s/@VERSION@/$version/" gui/macos/Info.plist > "$app/Contents/Info.plist"
+              codesign --force --deep --sign - "$app"
+              ditto -c -k --keepParent "$app" "dist/$name"
+              ;;
+            *)
+              zip -9 -j "dist/$name" "$bin/remotelint-gui" LICENSE.txt THIRD-PARTY-LICENSES.txt
+              ;;
+          esac
+          ls -l dist
+      - name: Smoke test
+        if: matrix.native
+        shell: bash
+        run: |
+          mkdir smoke
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            pwsh -NoProfile -Command 'Expand-Archive -Path (Get-Item dist/*.zip) -DestinationPath smoke'
+          else
+            unzip -q dist/*.zip -d smoke
+          fi
+          gui=$(find smoke -type f -name 'remotelint-gui*' | head -n1)
+          find smoke -name THIRD-PARTY-LICENSES.txt | grep -q . || { echo "no THIRD-PARTY-LICENSES.txt in the zip"; exit 1; }
+          grep -F 'eframe ' $(find smoke -name THIRD-PARTY-LICENSES.txt)
+          "$gui" --version | grep -F "remotelint-gui "
+          "$gui" --internal-decode-place=tests/vectors/places/place_runcontext.rbxlx | grep -F '"ServerScriptService"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remotelint-gui-${{ matrix.platform }}
+          path: dist/*.zip
+          if-no-files-found: error
+
   release:
     name: publish release
-    needs: build
+    needs: [build, gui]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -135,7 +247,15 @@ jobs:
         run: |
           version="${TAG#v}"
           cd dist && sha256sum *.zip > "remotelint-$version-sha256sums.txt" && cat "remotelint-$version-sha256sums.txt"
-          test "$(ls *.zip | wc -l)" -eq 5
+          test "$(ls remotelint-[0-9]*.zip | wc -l)" -eq 5
+          test "$(ls remotelint-gui-*.zip | wc -l)" -eq 4
+      - name: Desktop app zips must not look like CLI zips to Aftman
+        run: |
+          for f in dist/remotelint-gui-*.zip; do
+            if basename "$f" | tr 'A-Z' 'a-z' | grep -qE 'windows|win32|win64|macos|osx|darwin|linux|ubuntu'; then
+              echo "$f names an OS the way Aftman matches it"; exit 1
+            fi
+          done
       - name: Release notes from CHANGELOG.md
         run: |
           version="${TAG#v}"

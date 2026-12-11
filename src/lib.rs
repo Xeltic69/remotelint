@@ -20,9 +20,13 @@ pub mod place;
 pub mod rojo;
 pub mod rules;
 pub mod scan;
+pub mod subprocess;
 pub mod suppress;
 
 pub use analyze::{FileReport, Finding, ParseFailure, lint_source};
 pub use config::Config;
 pub use rules::{Level, RULES, Rule};
-pub use scan::{Report, lint_paths, lint_paths_with_decoder, lint_roots_with_decoder};
+pub use scan::{
+    Report, ScanProgress, lint_paths, lint_paths_with_decoder, lint_roots_with_decoder,
+    lint_roots_with_progress,
+};

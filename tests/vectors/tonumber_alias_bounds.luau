@@ -32,7 +32,8 @@ R.HexBase.OnServerEvent:Connect(function(player, amount)
 	player.leaderstats.Coins.Value -= n
 end)
 
--- `n` outside the block is another variable: nothing reported on it.
+-- `n` outside the block is another variable: nothing reported on it (RL005
+-- for the unlimited `-=` change, since 0.6.2).
 R.OutOfScope.OnServerEvent:Connect(function(player, amount)
 	if amount then local n = tonumber(amount) end
 	player.leaderstats.Coins.Value -= n

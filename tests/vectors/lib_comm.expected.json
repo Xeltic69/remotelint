@@ -2,7 +2,7 @@
   "findings": [
     {
       "column": 9,
-      "level": "warning",
+      "level": "note",
       "line": 8,
       "param": "item",
       "rule": "RL001"
@@ -30,7 +30,7 @@
     },
     {
       "column": 9,
-      "level": "warning",
+      "level": "note",
       "line": 23,
       "param": "cardId",
       "rule": "RL001"

@@ -10,7 +10,7 @@ Remotes.Pay.OnServerEvent:Connect(function(player, amount)
 	player.leaderstats.Coins.Value -= n
 end)
 
--- NaN-checked alias with default: no RL002; clamp bounds the sink.
+-- NaN-checked alias with default: no RL002. RL004: the clamp still allows 0.
 Remotes.Tip.OnServerEvent:Connect(function(player, amount)
 	local n = tonumber(amount) or 0
 	if n ~= n then

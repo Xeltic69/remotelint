@@ -1,30 +1,37 @@
 {
   "findings": [
     {
-      "column": 36,
-      "level": "warning",
+      "column": 1,
+      "level": "note",
       "line": 14,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
+      "level": "error",
+      "line": 15,
       "param": "content",
-      "rule": "RL001"
+      "rule": "RL004"
     },
     {
       "column": 2,
       "level": "warning",
-      "line": 20,
+      "line": 21,
       "param": "tool",
       "rule": "RL003"
     },
     {
       "column": 8,
-      "level": "warning",
-      "line": 25,
+      "level": "note",
+      "line": 26,
       "param": "item",
       "rule": "RL001"
     },
     {
       "column": 9,
-      "level": "warning",
-      "line": 29,
+      "level": "note",
+      "line": 30,
       "param": "item",
       "rule": "RL001"
     }

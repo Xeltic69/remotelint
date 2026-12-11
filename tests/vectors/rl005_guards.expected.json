@@ -44,7 +44,7 @@
     },
     {
       "column": 11,
-      "level": "warning",
+      "level": "note",
       "line": 101,
       "param": "count",
       "rule": "RL001"

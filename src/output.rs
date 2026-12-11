@@ -76,7 +76,10 @@ fn text(report: &Report, st: &Styles) -> String {
             st.reset,
             f.rule_id,
             f.rule_name,
-            f.message
+            // Messages quote source text (remote names, parser messages that
+            // echo the offending character): control characters such as NUL
+            // or ESC are escaped so that the text report stays plain text.
+            crate::place::display_name(&f.message)
         ));
     }
     for p in &report.parse_failures {
@@ -87,7 +90,7 @@ fn text(report: &Report, st: &Styles) -> String {
             st.reset,
             st.error,
             st.reset,
-            p.message
+            crate::place::display_name(&p.message)
         ));
     }
     // One fix hint per rule that fired, in catalogue order.
@@ -106,6 +109,27 @@ fn text(report: &Report, st: &Styles) -> String {
             fired[0].id,
             fired[0].help_uri(),
             st.reset
+        ));
+        let own_helpers = match (
+            fired
+                .iter()
+                .any(|r| matches!(r.id, "RL001" | "RL002" | "RL003")),
+            fired.iter().any(|r| r.id == "RL005"),
+        ) {
+            (true, true) => Some("validators / rate_limiters"),
+            (true, false) => Some("validators"),
+            (false, true) => Some("rate_limiters"),
+            (false, false) => None,
+        };
+        if let Some(keys) = own_helpers {
+            s.push_str(&format!(
+                "  {}Your own check or rate-limit function is not recognised? List it under `{keys}` in remotelint.toml (`remotelint --init` writes one).{}\n",
+                st.dim, st.reset
+            ));
+        }
+        s.push_str(&format!(
+            "  {}A wrong finding? Put `-- remotelint-ignore: {}` (the rule ID) on the line above it.{}\n",
+            st.dim, fired[0].id, st.reset
         ));
     }
     let files_with_findings = report
@@ -150,6 +174,15 @@ fn text(report: &Report, st: &Styles) -> String {
         scanned.push_str(&format!(
             ", {} skipped",
             count(report.files_skipped_client, "client script")
+        ));
+    }
+    if report.files_skipped_vendored_tests > 0 {
+        scanned.push_str(&format!(
+            ", {} skipped",
+            count(
+                report.files_skipped_vendored_tests,
+                "vendored library test script"
+            )
         ));
     }
     if !report.parse_failures.is_empty() {
@@ -206,6 +239,7 @@ pub fn to_json(report: &Report) -> Value {
         "stats": {
             "files_scanned": report.files_scanned,
             "files_skipped_client": report.files_skipped_client,
+            "files_skipped_vendored_tests": report.files_skipped_vendored_tests,
             "handlers": report.handlers,
             "unresolved_handlers": report.unresolved_handlers,
             "place_files": report.place_files,

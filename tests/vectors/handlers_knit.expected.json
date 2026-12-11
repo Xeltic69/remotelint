@@ -22,11 +22,11 @@
       "rule": "RL002"
     },
     {
-      "column": 2,
+      "column": 8,
       "level": "warning",
       "line": 33,
       "param": "target",
-      "rule": "RL001"
+      "rule": "RL003"
     },
     {
       "column": 2,
@@ -37,10 +37,24 @@
     },
     {
       "column": 3,
+      "level": "warning",
+      "line": 50,
+      "param": "target",
+      "rule": "RL003"
+    },
+    {
+      "column": 3,
       "level": "error",
       "line": 50,
       "param": "damage",
       "rule": "RL004"
+    },
+    {
+      "column": 2,
+      "level": "note",
+      "line": 53,
+      "param": null,
+      "rule": "RL005"
     },
     {
       "column": 2,

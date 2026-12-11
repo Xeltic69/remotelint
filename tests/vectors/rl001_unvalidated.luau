@@ -4,7 +4,7 @@ local Remotes = ReplicatedStorage.Remotes
 
 Remotes.SetName.OnServerEvent:Connect(function(player, name, count)
 	print("hello " .. name) -- expect RL001 (name, concatenated)
-	for i = 1, count do -- expect RL001 (count, loop bound)
+	for i = 1, count do -- expect RL004 (count, unbounded loop bound; replaces RL001)
 		print(i)
 	end
 end)

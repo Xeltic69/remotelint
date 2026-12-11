@@ -6,6 +6,7 @@ use crate::place::{self, PlaceScript, Role, is_place_file};
 use crate::rojo::{Context, RojoProject, find_project, locate, plain_display};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Serialize;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 /// Directory names (case-insensitive) that only contain client code in common
@@ -39,6 +40,8 @@ pub struct Report {
     pub findings: Vec<Finding>,
     pub files_scanned: usize,
     pub files_skipped_client: usize,
+    /// Test and spec scripts of vendored libraries (see [`is_vendored_test`]).
+    pub files_skipped_vendored_tests: usize,
     pub handlers: usize,
     pub unresolved_handlers: usize,
     pub parse_failures: Vec<ParseFailure>,
@@ -137,6 +140,50 @@ fn is_vendor_dir(name: &str) -> bool {
     VENDOR_DIRS.contains(&name.to_ascii_lowercase().as_str())
 }
 
+/// Folder names of tests inside a library.
+const TEST_DIRS: &[&str] = &["test", "tests", "spec", "specs", "__tests__"];
+
+/// A folder below the scan root that holds a library of its own: it has a
+/// `wally.toml` or `default.project.json`, or is a GitHub download named
+/// `<repo>-main` / `<repo>-master` (e.g. `Knit-main` copied into a game).
+fn is_library_root(dir: &Path, name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.ends_with("-main")
+        || l.ends_with("-master")
+        || dir.join("wally.toml").is_file()
+        || dir.join("default.project.json").is_file()
+}
+
+/// `rel` (relative to `root`) is a test or spec script of a vendored library:
+/// a `test`/`tests`/`spec` folder or a `*.spec.lua(u)` / `*.test.lua(u)` file
+/// below a library root ([`is_library_root`]) that is not the scan root
+/// itself. Such scripts are not game code (their handlers exercise the
+/// library) and are skipped.
+pub fn is_vendored_test(root: &Path, rel: &Path) -> bool {
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let Some((file, dirs)) = parts.split_last() else {
+        return false;
+    };
+    let file = file.to_ascii_lowercase();
+    let test_file = [".spec.lua", ".spec.luau", ".test.lua", ".test.luau"]
+        .iter()
+        .any(|s| file.ends_with(s));
+    let mut dir = root.to_path_buf();
+    for (i, name) in dirs.iter().enumerate() {
+        dir.push(name);
+        if is_library_root(&dir, name) {
+            return test_file
+                || dirs[i + 1..]
+                    .iter()
+                    .any(|d| TEST_DIRS.contains(&d.to_ascii_lowercase().as_str()));
+        }
+    }
+    false
+}
+
 fn build_excludes(cfg: &Config) -> GlobSet {
     let mut b = GlobSetBuilder::new();
     for g in &cfg.exclude {
@@ -167,6 +214,8 @@ pub struct Collected {
     pub files: Vec<PathBuf>,
     /// Luau files skipped as client code.
     pub skipped_client: usize,
+    /// Test and spec scripts of vendored libraries.
+    pub skipped_vendored_tests: usize,
     /// Place/model files skipped because the root uses a Rojo project.
     pub skipped_place: usize,
 }
@@ -216,6 +265,10 @@ pub fn collect(root: &Path, cfg: &Config, project: Option<&RojoProject>) -> Coll
         };
         if !cfg.include_client && is_client_file(rel, ctx, &cfg.client_dirs) {
             out.skipped_client += 1;
+            continue;
+        }
+        if is_vendored_test(root, rel) {
+            out.skipped_vendored_tests += 1;
             continue;
         }
         out.files.push(path.to_path_buf());
@@ -273,6 +326,11 @@ fn lint_place(
             _ => {}
         }
         report.files_scanned += 1;
+        suppression_warnings(
+            &script.source,
+            &crate::output::located(shown, Some(&instance)),
+            report,
+        );
         match lint_source(&script.source, shown, cfg) {
             Ok(r) => {
                 report.handlers += r.handlers;
@@ -299,6 +357,20 @@ fn lint_place(
                 report.parse_failures.push(e);
             }
         }
+    }
+}
+
+/// Adds a warning for every malformed `remotelint-ignore` comment, so that a
+/// typo in a rule ID is visible instead of silently suppressing nothing.
+fn suppression_warnings(source: &str, shown: &str, report: &mut Report) {
+    if !source.contains("remotelint-ignore") {
+        return;
+    }
+    for p in crate::suppress::Suppressions::parse(source).problems() {
+        report.warnings.push(format!(
+            "{shown}:{}: suppression comment: {}",
+            p.line, p.message
+        ));
     }
 }
 
@@ -355,7 +427,35 @@ pub fn lint_roots_with_decoder(
     cfg: &Config,
     decode: &dyn Fn(&Path) -> Result<Vec<PlaceScript>, String>,
 ) -> Report {
+    lint_roots_with_progress(roots, cfg, decode, &mut |_| ControlFlow::Continue(()))
+        .unwrap_or_default()
+}
+
+/// Progress of [`lint_roots_with_progress`], reported before each file.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanProgress<'a> {
+    /// Files finished so far.
+    pub done: usize,
+    /// Files to lint under all roots (place/model files count once).
+    pub total: usize,
+    /// The file about to be linted, as shown in the report.
+    pub current: &'a str,
+}
+
+/// Like [`lint_roots_with_decoder`], calling `progress` before each file.
+/// Returning [`ControlFlow::Break`] stops the scan; the result is then `None`.
+/// The report is the same as [`lint_roots_with_decoder`]'s (the desktop app
+/// uses this to show progress and to cancel).
+pub fn lint_roots_with_progress(
+    roots: &[(PathBuf, Option<PathBuf>)],
+    cfg: &Config,
+    decode: &dyn Fn(&Path) -> Result<Vec<PlaceScript>, String>,
+    progress: &mut dyn FnMut(ScanProgress<'_>) -> ControlFlow<()>,
+) -> Option<Report> {
     let mut report = Report::default();
+    // First collect every root's files (so that the total is known), then
+    // lint them in the same order.
+    let mut planned: Vec<(PathBuf, Vec<PathBuf>)> = Vec::with_capacity(roots.len());
     for (root, named) in roots {
         let base = if root.is_file() {
             root.parent().unwrap_or(Path::new("")).to_path_buf()
@@ -379,9 +479,24 @@ pub fn lint_roots_with_decoder(
         }
         let found = collect(root, cfg, project.as_ref());
         report.files_skipped_client += found.skipped_client;
+        report.files_skipped_vendored_tests += found.skipped_vendored_tests;
         report.place_files_skipped += found.skipped_place;
-        for file in found.files {
+        planned.push((base, found.files));
+    }
+    let total = planned.iter().map(|(_, files)| files.len()).sum();
+    let mut done = 0;
+    for (base, files) in planned {
+        for file in files {
             let shown = display_path(&base, &file);
+            let step = ScanProgress {
+                done,
+                total,
+                current: &shown,
+            };
+            if progress(step).is_break() {
+                return None;
+            }
+            done += 1;
             if is_place_file(&file) {
                 lint_place(&file, &shown, cfg, decode, &mut report);
                 continue;
@@ -398,6 +513,7 @@ pub fn lint_roots_with_decoder(
                 }
             };
             report.files_scanned += 1;
+            suppression_warnings(&source, &shown, &mut report);
             match lint_source(&source, &shown, cfg) {
                 Ok(FileReport {
                     findings,
@@ -412,12 +528,43 @@ pub fn lint_roots_with_decoder(
             }
         }
     }
-    report
+    Some(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vendored_library_tests() {
+        let root = std::env::temp_dir().join(format!("rl-vendored-{}", std::process::id()));
+        let lib = root.join("Vendor").join("Signal");
+        std::fs::create_dir_all(lib.join("tests")).unwrap();
+        std::fs::write(lib.join("wally.toml"), "[package]\n").unwrap();
+        std::fs::create_dir_all(root.join("src").join("test")).unwrap();
+        let rel = |p: &str| PathBuf::from(p);
+        // `<repo>-main` download and a folder with its own wally.toml.
+        assert!(is_vendored_test(
+            &root,
+            &rel("Vendor/Knit-main/test/server/T.server.luau")
+        ));
+        assert!(is_vendored_test(
+            &root,
+            &rel("Vendor/Signal/tests/R.server.luau")
+        ));
+        assert!(is_vendored_test(
+            &root,
+            &rel("Vendor/Signal/src/R.spec.luau")
+        ));
+        // The library's own code, and game code in a `test` folder, stay.
+        assert!(!is_vendored_test(
+            &root,
+            &rel("Vendor/Signal/src/Signal.luau")
+        ));
+        assert!(!is_vendored_test(&root, &rel("src/test/Shop.server.luau")));
+        assert!(!is_vendored_test(&root, &rel("src/Shop.spec.luau")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn client_paths() {
@@ -476,5 +623,56 @@ mod tests {
             &none
         ));
         assert!(is_client_file(srv, Some(Context::Shared), &none));
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    fn example() -> Vec<(PathBuf, Option<PathBuf>)> {
+        vec![(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/rojo-game"),
+            None,
+        )]
+    }
+
+    #[test]
+    fn progress_counts_every_file_and_keeps_the_report() {
+        let cfg = Config::default();
+        let mut seen = Vec::new();
+        let report = lint_roots_with_progress(&example(), &cfg, &decode_place_file, &mut |p| {
+            seen.push((p.done, p.total, p.current.to_string()));
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        let plain = lint_roots_with_decoder(&example(), &cfg, &decode_place_file);
+        assert_eq!(
+            crate::output::to_json(&report),
+            crate::output::to_json(&plain)
+        );
+        let total = seen[0].1;
+        assert_eq!(seen.len(), total);
+        assert_eq!(total, report.files_scanned + report.parse_failures.len());
+        for (i, (done, t, current)) in seen.iter().enumerate() {
+            assert_eq!((*done, *t), (i, total));
+            assert!(current.ends_with(".luau") || current.ends_with(".lua"));
+        }
+    }
+
+    #[test]
+    fn break_cancels_the_scan() {
+        let mut calls = 0;
+        let report = lint_roots_with_progress(
+            &example(),
+            &Config::default(),
+            &decode_place_file,
+            &mut |_| {
+                calls += 1;
+                ControlFlow::Break(())
+            },
+        );
+        assert!(report.is_none());
+        assert_eq!(calls, 1);
     }
 }
