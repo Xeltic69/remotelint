@@ -88,3 +88,16 @@ R.Reward.OnServerEvent:Connect(function(player, id)
 	if not reward then return end
 	player.leaderstats.Cash.Value += reward
 end)
+
+-- `.unit` (the deprecated lowercase alias) is a unit vector too; the
+-- unbounded client angle next to it is still reported.
+R.Hole.OnServerEvent:Connect(function(player, pos, normal, angle)
+	if Cooldown.active(player) then return end
+	if typeof(pos) ~= "Vector3" or typeof(normal) ~= "Vector3" or typeof(angle) ~= "number" then return end
+	if (pos - player.Character.HumanoidRootPart.Position).Magnitude > 50 then return end
+	local hole = Instance.new("Part")
+	local axis = normal.magnitude == 0 and Vector3.new(1) or normal.unit
+	hole.CFrame = CFrame.new(pos) * CFrame.fromAxisAngle(axis, 1)
+	hole.CFrame *= CFrame.Angles(0, angle, 0) --@expect RL004
+	hole.Parent = workspace
+end)

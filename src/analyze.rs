@@ -1681,7 +1681,7 @@ impl<'c> HandlerAnalysis<'c> {
     }
 
     /// Tracked names whose value flows into `e`: as itself, a field of it
-    /// (`data.price`, `args[1]`; not `.Value` of an Instance nor `.Unit`, a
+    /// (`data.price`, `args[1]`; not `.Value` of an Instance nor `.Unit`/`.unit`, a
     /// normalised vector), through arithmetic, `and`/`or`, a table
     /// constructor, an if-expression, or a value constructor/conversion such
     /// as `CFrame.new(p)` or `tonumber(p)`. Lookups like `Items[p]` or
@@ -1715,7 +1715,7 @@ impl<'c> HandlerAnalysis<'c> {
                         Some(Suffix::Index(Index::Dot { name, .. })) => name.token().to_string(),
                         _ => String::new(),
                     };
-                    if only_index && !matches!(last.as_str(), "Unit" | "Value") {
+                    if only_index && !matches!(last.as_str(), "Unit" | "unit" | "Value") {
                         out.push((n.to_string(), true));
                     }
                 }
@@ -2769,7 +2769,7 @@ impl Visitor for HandlerAnalysis<'_> {
                     // `dir = Vector3.new(dir.X, 0, dir.Z).Unit`: a unit vector.
                     if let Some(Expression::Var(Var::Expression(ve))) = rhs.map(strip)
                         && matches!(ve.suffixes().last(),
-                            Some(Suffix::Index(Index::Dot { name, .. })) if name.token().to_string() == "Unit")
+                            Some(Suffix::Index(Index::Dot { name, .. })) if matches!(name.token().to_string().as_str(), "Unit" | "unit"))
                     {
                         let f = self.f(&n);
                         f.bounded = true;
