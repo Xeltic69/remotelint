@@ -12,7 +12,7 @@
       "level": "warning",
       "line": 7,
       "param": "count",
-      "rule": "RL001"
+      "rule": "RL004"
     },
     {
       "column": 15,

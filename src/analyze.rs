@@ -1286,7 +1286,15 @@ struct HandlerAnalysis<'c> {
     costly: Vec<(String, Pos, bool)>,
     /// Name of the first parameter (the sending Player).
     sender: Option<String>,
+    /// Rate-limit evidence for the whole handler (wrapper, library limit).
     rate_evidence: bool,
+    /// Positions of rate-limit evidence inside the handler (sender-keyed
+    /// state writes, limiter calls, rate-limit names). Evidence in one branch
+    /// of an `if` does not cover work in a sibling branch.
+    rate_at: Vec<Pos>,
+    /// Positions of time reads (`tick()`, `os.clock()`): evidence only when
+    /// a timestamp is also written somewhere in the file.
+    time_at: Vec<Pos>,
     /// Positions of `T[p]` reads, and of `T[p] = v` writes (writes are not lookups).
     lookups: Vec<(String, Pos)>,
     key_writes: HashSet<Pos>,
@@ -1305,6 +1313,10 @@ struct HandlerAnalysis<'c> {
     locals: HashSet<String>,
     /// Client arguments unpacked from `...`.
     vararg_params: HashSet<String>,
+    /// Byte offsets of the `local x = ...` names declaring them. A vararg
+    /// argument is only tracked after such a declaration and inside its
+    /// block; another `local x` (a sibling branch) is a different variable.
+    vararg_decls: HashSet<usize>,
     /// Source ranges whose calls are not checks: arguments of
     /// `print`/`warn`/`error`, the message of `assert`, broken guards.
     void_ranges: Vec<(Pos, Pos)>,
@@ -1336,6 +1348,8 @@ struct HandlerAnalysis<'c> {
 /// State of a name before a `local` in a nested block shadowed it.
 struct Shadowed {
     name: String,
+    /// Whether the name was out of scope before (vararg arguments only).
+    was_dead: bool,
     alias: Option<Vec<String>>,
     via_field: bool,
     derived: Option<Vec<String>>,
@@ -1511,6 +1525,27 @@ fn within(pos: Pos, ranges: &[(Pos, Pos)]) -> bool {
     ranges.iter().any(|(s, e)| *s <= pos && pos <= *e)
 }
 
+/// The name a numeric `for` bound is computed from: `n`, `-n`, `n + 1`,
+/// `n * 2` (one name and number literals).
+fn loop_bound_name(e: &Expression) -> Option<String> {
+    match strip(e) {
+        Expression::UnaryOperator {
+            unop: UnOp::Minus(_),
+            expression,
+        } => loop_bound_name(expression),
+        Expression::BinaryOperator { lhs, binop, rhs }
+            if matches!(binop.token().token().to_string().as_str(), "+" | "-" | "*") =>
+        {
+            match (number_literal(lhs), number_literal(rhs)) {
+                (Some(_), None) => loop_bound_name(rhs),
+                (None, Some(_)) => loop_bound_name(lhs),
+                _ => None,
+            }
+        }
+        other => as_name(other).map(str::to_string),
+    }
+}
+
 /// A numeric literal (also `-1`).
 fn number_literal(e: &Expression) -> Option<f64> {
     match strip(e) {
@@ -1563,6 +1598,8 @@ impl<'c> HandlerAnalysis<'c> {
             costly: Vec::new(),
             sender,
             rate_evidence: false,
+            rate_at: Vec::new(),
+            time_at: Vec::new(),
             lookups: Vec::new(),
             key_writes: HashSet::new(),
             aliases: HashMap::new(),
@@ -1571,6 +1608,7 @@ impl<'c> HandlerAnalysis<'c> {
             sender_locals: HashSet::new(),
             locals,
             vararg_params: HashSet::new(),
+            vararg_decls: HashSet::new(),
             void_ranges: Vec::new(),
             cmp_ranges: Vec::new(),
             escaped: HashSet::new(),
@@ -2164,7 +2202,14 @@ impl Visitor for HandlerAnalysis<'_> {
                     self.dead.remove(&sh.name);
                 }
                 None => {
-                    if !self.is_param(&sh.name) {
+                    if self.vararg_params.contains(&sh.name) {
+                        // Back to the state before the block's declaration.
+                        if sh.was_dead {
+                            self.dead.insert(sh.name.clone());
+                        } else {
+                            self.dead.remove(&sh.name);
+                        }
+                    } else if !self.is_param(&sh.name) {
                         self.dead.insert(sh.name.clone());
                     }
                 }
@@ -2264,12 +2309,12 @@ impl Visitor for HandlerAnalysis<'_> {
                 self.mark_costly(&format!("{}()", call.callee), call.pos, creation);
             }
             // A time call only counts when it is not merely logged.
-            if !void
-                && (TIME_CALLS.contains(&call.callee.as_str())
-                    || self.cfg.is_rate_limiter(&call.callee)
-                    || last == "GetServerTimeNow")
+            if !void && self.cfg.is_rate_limiter(&call.callee) {
+                self.rate_at.push(call.pos);
+            } else if !void
+                && (TIME_CALLS.contains(&call.callee.as_str()) || last == "GetServerTimeNow")
             {
-                self.rate_evidence = true;
+                self.time_at.push(call.pos);
             }
 
             // Validation-like calls.
@@ -2289,6 +2334,10 @@ impl Visitor for HandlerAnalysis<'_> {
                             self.f(p).number_typed = true;
                         }
                         "math.isfinite" => self.f(p).finite = true,
+                        // `math.min(r, -q + r)` limits nothing: a bound needs
+                        // an argument free of client values.
+                        "math.min" | "math.max"
+                            if args.iter().all(|a| !self.params_in(*a).is_empty()) => {}
                         "math.clamp" | "math.min" | "math.max" => {
                             let direct = direct_args.contains(p);
                             let lower = match call.callee.as_str() {
@@ -2532,6 +2581,22 @@ impl Visitor for HandlerAnalysis<'_> {
                         if deep_operands || void {
                             return;
                         }
+                        // `x % 1 ~= 0` (integer check): NaN % 1 and inf % 1
+                        // are NaN, so the comparison also rejects both.
+                        for (side, other) in sides {
+                            if number_literal(other) == Some(0.0)
+                                && let Expression::BinaryOperator {
+                                    lhs: m_lhs,
+                                    binop: m_op,
+                                    rhs: m_rhs,
+                                } = strip(side)
+                                && m_op.token().token().to_string() == "%"
+                                && number_literal(m_rhs) == Some(1.0)
+                                && let Some(p) = self.param_of(m_lhs)
+                            {
+                                self.f(&p).finite = true;
+                            }
+                        }
                         // `not typeof(x) == "T"` is `(not typeof(x)) == "T"`:
                         // always false, it checks nothing.
                         for (side, other) in sides {
@@ -2673,7 +2738,19 @@ impl Visitor for HandlerAnalysis<'_> {
         for (i, name) in names.iter().enumerate() {
             let Some(n) = ident(name) else { continue };
             self.locals.insert(n.to_string());
+            let was_dead = self.dead.contains(n);
+            if self.vararg_params.contains(n) {
+                if self
+                    .vararg_decls
+                    .contains(&name.token().start_position().bytes())
+                {
+                    self.dead.remove(n);
+                } else {
+                    self.dead.insert(n.to_string());
+                }
+            }
             let shadowed = Shadowed {
+                was_dead,
                 name: n.to_string(),
                 alias: self.aliases.get(n).cloned(),
                 via_field: self.alias_via_field.contains(n),
@@ -2758,7 +2835,7 @@ impl Visitor for HandlerAnalysis<'_> {
                     ve.suffixes().last()
                 && as_name(expression).is_some_and(|n| self.sender.as_deref() == Some(n))
             {
-                self.rate_evidence = true;
+                self.rate_at.push(pos_of(var));
             }
             let rhs = exprs.get(i).copied().or_else(|| exprs.last().copied());
             if let Var::Name(t) = var
@@ -2832,6 +2909,18 @@ impl Visitor for HandlerAnalysis<'_> {
                 let pos = pos_of(e);
                 self.use_direct(&p, pos, "used as a loop bound");
                 self.use_numeric(&p, pos);
+            }
+            // `for i = -r, r do`: a client number sets the iteration count;
+            // a huge value hangs the server unless it is range-checked.
+            if let Some(p) = loop_bound_name(e).filter(|n| self.tracked(n)) {
+                let via = self.alias_via_field.contains(&p);
+                self.sink(
+                    (p, via),
+                    "a `for` loop bound (a huge value hangs the server)",
+                    pos_of(e),
+                    SinkCond::IfUnbounded,
+                    None,
+                );
             }
             self.store(e);
         }
@@ -3081,7 +3170,10 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
 
     let mut report = FileReport::default();
     let mut findings = Vec::new();
-    let file_resets = reset_names(ast.nodes());
+    let file_facts = FileFacts {
+        resets: reset_names(ast.nodes()),
+        time_roots: time_written_roots(ast.nodes()),
+    };
 
     for site in &disc.handlers {
         let mut wrap = Wrap::default();
@@ -3111,7 +3203,7 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
             wrap,
             cfg,
             path,
-            &file_resets,
+            &file_facts,
             &disc.functions,
             &mut findings,
         );
@@ -3207,6 +3299,9 @@ struct VarargLocals {
     found: Vec<(String, usize)>,
     /// `local args = {...}`: a table of the varargs.
     tables: Vec<String>,
+    /// Byte offsets of the declaring name tokens of `found` and `tables`: a
+    /// `local` of the same name elsewhere is another variable.
+    decls: HashSet<usize>,
     /// `local alias = tonumber(source)` (optionally followed by `or default`).
     tonumber_aliases: Vec<TonumberAlias>,
     depth: usize,
@@ -3337,6 +3432,9 @@ impl Visitor for VarargLocals {
                 && let Some(Some(n)) = names.get(i)
             {
                 self.tables.push(n.to_string());
+                if let Some(t) = la.names().iter().nth(i) {
+                    self.decls.insert(t.token().start_position().bytes());
+                }
                 continue;
             }
             let start = if is_varargs(e) {
@@ -3351,6 +3449,9 @@ impl Visitor for VarargLocals {
             for (k, name) in names.iter().enumerate().take(last).skip(i) {
                 if let Some(n) = name {
                     self.found.push((n.to_string(), start + k - i));
+                    if let Some(t) = la.names().iter().nth(k) {
+                        self.decls.insert(t.token().start_position().bytes());
+                    }
                 }
             }
         }
@@ -3463,7 +3564,7 @@ fn analyze_handler(
     wrap: Wrap,
     cfg: &Config,
     path: &str,
-    file_resets: &HashSet<String>,
+    file: &FileFacts,
     functions: &Functions,
     out: &mut Vec<Finding>,
 ) {
@@ -3550,7 +3651,10 @@ fn analyze_handler(
     }
 
     let mut ha = HandlerAnalysis::new(cfg, sender, params);
+    // Vararg arguments come into scope at their `local x = ...` declaration.
+    ha.dead.extend(vararg_params.iter().cloned());
     ha.vararg_params = vararg_params;
+    ha.vararg_decls = varargs.decls;
     for a in &aliases {
         let f = ha.f(&a.alias);
         f.typed = true;
@@ -3591,11 +3695,30 @@ fn analyze_handler(
     }
 
     // Rate-limit evidence from identifier names.
-    for name in referenced_names(body.block()) {
-        let l = name.to_ascii_lowercase();
-        if RATE_WORDS.iter().any(|w| l.contains(w)) {
-            ha.rate_evidence = true;
+    let mut prev_is_access = false;
+    for t in body.block().tokens() {
+        if let Some(name) = ident(t)
+            && !prev_is_access
+        {
+            let l = name.to_ascii_lowercase();
+            if RATE_WORDS.iter().any(|w| l.contains(w)) {
+                ha.rate_at.push(pos_of(t));
+            }
         }
+        let text = t.token().to_string();
+        prev_is_access = text == "." || text == ":";
+    }
+    // A time read is a rate limit only if a timestamp is stored somewhere
+    // in the file under a name this handler reads (`last[player] = now`).
+    // A timestamp table that is compared but never written limits nothing.
+    if !ha.time_at.is_empty()
+        && (file.time_roots.contains("*")
+            || referenced_names(body.block())
+                .iter()
+                .any(|n| file.time_roots.contains(n)))
+    {
+        let t = std::mem::take(&mut ha.time_at);
+        ha.rate_at.extend(t);
     }
     // Lookups `T[p]` (reads only) count as membership validation.
     for (p, pos) in std::mem::take(&mut ha.lookups) {
@@ -3886,16 +4009,20 @@ fn analyze_handler(
         ha.sender.as_deref(),
         &free,
         &ha.params,
-        file_resets,
+        &file.resets,
     );
+    let branches = if_branches(body.block());
     let unguarded = ha.costly.iter().find(|(_, pos, creation)| {
         !guards
             .iter()
             .any(|g| (g.all_work || *creation) && g.from <= *pos && *pos <= g.to)
+            && !ha.rate_evidence
+            && !ha
+                .rate_at
+                .iter()
+                .any(|e| !in_sibling_branches(&branches, *e, *pos))
     });
-    if let Some((what, _, _)) = unguarded
-        && !ha.rate_evidence
-    {
+    if let Some((what, _, _)) = unguarded {
         out.push(make_finding(
             "RL005",
             format!("{label} handler for `{}` does costly or state-changing work ({what}) with no visible rate limit or debounce", site.remote),
@@ -3905,6 +4032,127 @@ fn analyze_handler(
             remote,
         ));
     }
+}
+
+/// File-wide facts the per-handler analysis depends on.
+struct FileFacts {
+    /// Names reset to `false`/`nil` anywhere in the file ([`reset_names`]).
+    resets: HashSet<String>,
+    /// Root names of variables a timestamp is written to (`last` for
+    /// `last[player] = tick()`); `"*"` for writes that cannot be traced
+    /// (`x:SetAttribute("Last", now)`).
+    time_roots: HashSet<String>,
+}
+
+/// Whether an expression reads the clock (`tick()`, `os.clock()`, ...).
+fn reads_time(node: &impl Visit) -> bool {
+    struct T(bool);
+    impl Visitor for T {
+        fn visit_function_call(&mut self, fc: &FunctionCall) {
+            if call_chain(fc).iter().any(|c| {
+                TIME_CALLS.contains(&c.callee.as_str())
+                    || last_segment(&c.callee) == "GetServerTimeNow"
+            }) {
+                self.0 = true;
+            }
+        }
+    }
+    let mut t = T(false);
+    node.visit(&mut t);
+    t.0
+}
+
+/// Root names of variables that a timestamp is written to anywhere in the
+/// file (see [`FileFacts::time_roots`]).
+fn time_written_roots(node: &impl Visit) -> HashSet<String> {
+    #[derive(Default)]
+    struct W {
+        /// Locals holding a time value (`local now = tick()`).
+        time_locals: HashSet<String>,
+        roots: HashSet<String>,
+    }
+    impl W {
+        fn timed(&self, e: &Expression) -> bool {
+            reads_time(e)
+                || referenced_names(e)
+                    .iter()
+                    .any(|n| self.time_locals.contains(n))
+        }
+    }
+    impl Visitor for W {
+        fn visit_local_assignment(&mut self, la: &LocalAssignment) {
+            let exprs: Vec<&Expression> = la.expressions().iter().collect();
+            for (i, n) in la.names().iter().enumerate() {
+                if let (Some(n), Some(e)) = (ident(n), exprs.get(i))
+                    && self.timed(e)
+                {
+                    self.time_locals.insert(n.to_string());
+                }
+            }
+        }
+        fn visit_assignment(&mut self, a: &Assignment) {
+            let exprs: Vec<&Expression> = a.expressions().iter().collect();
+            for (i, var) in a.variables().iter().enumerate() {
+                let Some(e) = exprs.get(i).or(exprs.last()) else {
+                    continue;
+                };
+                if !self.timed(e) {
+                    continue;
+                }
+                if let Some(root) = var.tokens().find_map(ident) {
+                    self.roots.insert(root.to_string());
+                    if matches!(var, Var::Name(_)) {
+                        self.time_locals.insert(root.to_string());
+                    }
+                }
+            }
+        }
+        fn visit_function_call(&mut self, fc: &FunctionCall) {
+            for c in call_chain(fc) {
+                let stores = matches!(
+                    c.method.as_deref(),
+                    Some("SetAttribute" | "Set" | "set" | "SetAsync" | "UpdateAsync")
+                ) || matches!(c.callee.as_str(), "table.insert" | "rawset");
+                if stores && arg_exprs(c.args).iter().any(|a| self.timed(a)) {
+                    self.roots.insert("*".to_string());
+                }
+            }
+        }
+    }
+    let mut w = W::default();
+    node.visit(&mut w);
+    w.roots
+}
+
+/// For every `if` statement in a handler, the source range of each branch:
+/// the `then` block, each `elseif` (condition included) and the `else` block.
+fn if_branches(block: &Block) -> Vec<Vec<(Pos, Pos)>> {
+    struct B(Vec<Vec<(Pos, Pos)>>);
+    impl Visitor for B {
+        fn visit_if(&mut self, node: &If) {
+            let mut starts = vec![pos_of(node.then_token())];
+            if let Some(ei) = node.else_if() {
+                starts.extend(ei.iter().map(|e| pos_of(e.else_if_token())));
+            }
+            if let Some(e) = node.else_token() {
+                starts.push(pos_of(e));
+            }
+            starts.push(pos_of(node.end_token()));
+            let ranges = starts.windows(2).map(|w| (w[0], w[1])).collect();
+            self.0.push(ranges);
+        }
+    }
+    let mut b = B(Vec::new());
+    block.visit(&mut b);
+    b.0
+}
+
+/// `a` and `b` lie in different branches of the same `if` statement.
+fn in_sibling_branches(branches: &[Vec<(Pos, Pos)>], a: Pos, b: Pos) -> bool {
+    branches.iter().any(|rs| {
+        let find = |p: Pos| rs.iter().position(|(s, e)| s <= &p && p < *e);
+        matches!((find(a), find(b)), (Some(x), Some(y)) if x != y)
+    })
 }
 
 /// A source range in which costly work is bounded by a visible guard (RL005).
@@ -3993,6 +4241,8 @@ struct GuardCollector<'a> {
     /// Names assigned `false` or `nil` somewhere in the handler.
     reset: HashSet<String>,
     writes: Writes,
+    /// The handler calls `LoadCharacter`.
+    loads_character: bool,
     guards: Vec<CostGuard>,
 }
 
@@ -4156,6 +4406,39 @@ impl GuardCollector<'_> {
             ADMIN_CHECKS.contains(&last_segment(&c.callee).to_ascii_lowercase().as_str())
                 && referenced_names(c.args).contains(sender)
         })
+    }
+
+    /// `player.Character` of the sender, in a handler that calls
+    /// `LoadCharacter`: "the player has no character" bounds the respawns.
+    fn sender_character(&self, e: &Expression) -> bool {
+        self.loads_character
+            && self
+                .sender
+                .is_some_and(|s| compact(strip(e)) == format!("{s}.Character"))
+    }
+
+    /// A server-side stock (`item.Ammo`, `(item.Ammo or 0)`) that the handler
+    /// spends (`item.Ammo = 0`, `item.Ammo -= n`): work that requires a
+    /// minimum stock runs a bounded number of times.
+    fn spent_stock(&self, e: &Expression) -> bool {
+        let e = match strip(e) {
+            Expression::BinaryOperator { lhs, binop, .. } if compact(binop) == "or" => strip(lhs),
+            other => other,
+        };
+        if !matches!(e, Expression::Var(Var::Expression(_))) || self.has_client_value(e) {
+            return false;
+        }
+        let text = compact(e);
+        self.normalize(&text).is_some() && self.writes.spent.contains(&text)
+    }
+
+    /// `stock >= need` (the branch runs while a spent stock suffices).
+    fn stock_suffices(&self, op: &str, lhs: &Expression, rhs: &Expression) -> bool {
+        match op {
+            ">=" | ">" => self.spent_stock(lhs) && !self.has_client_value(rhs),
+            "<=" | "<" => self.spent_stock(rhs) && !self.has_client_value(lhs),
+            _ => false,
+        }
     }
 
     /// `count < max` (the branch runs while the per-player count is below a limit).
@@ -4429,6 +4712,9 @@ impl GuardCollector<'_> {
             if self.find_first_child(inner, from, to) {
                 return Some((false, None));
             }
+            if self.sender_character(inner) {
+                return Some((true, None));
+            }
             return self.flag_of(inner, 0).and_then(flag_guard);
         }
         if self.admin_check(c, "==") {
@@ -4448,6 +4734,12 @@ impl GuardCollector<'_> {
                 return flag_guard(f);
             }
         }
+        if op == "==" && is_symbol(rhs, "nil") && self.sender_character(lhs) {
+            return Some((true, None));
+        }
+        if self.stock_suffices(&op, lhs, rhs) {
+            return Some((true, None));
+        }
         self.below_cap(&op, lhs, rhs).then_some((false, None))
     }
 
@@ -4464,6 +4756,9 @@ impl GuardCollector<'_> {
         if self.find_first_child(c, from, to) {
             return Some((false, None));
         }
+        if self.sender_character(c) {
+            return Some((true, None));
+        }
         if let Some(f) = self.flag_of(c, 0) {
             return Some((true, Some(f)));
         }
@@ -4473,6 +4768,9 @@ impl GuardCollector<'_> {
                 || (is_symbol(lhs, "nil") && self.find_first_child(rhs, from, to)))
         {
             return Some((false, None));
+        }
+        if op == "~=" && is_symbol(rhs, "nil") && self.sender_character(lhs) {
+            return Some((true, None));
         }
         if op == "==" && is_symbol(rhs, "true") {
             return self
@@ -4488,6 +4786,9 @@ impl GuardCollector<'_> {
             "<" => ">=",
             _ => return None,
         };
+        if self.stock_suffices(flipped, lhs, rhs) {
+            return Some((true, None));
+        }
         self.below_cap(flipped, lhs, rhs).then_some((false, None))
     }
 }
@@ -4560,6 +4861,8 @@ struct Writes {
     set_attrs: HashSet<String>,
     /// Targets of `x = x + n` / `x += n`.
     incremented: HashSet<String>,
+    /// Targets of `x = 0`, `x = x - n` and `x -= n`.
+    spent: HashSet<String>,
     /// First arguments of `table.insert(t, ..)`.
     inserted: HashSet<String>,
     /// Tables written with `t[k] = ..`.
@@ -4622,6 +4925,15 @@ impl Visitor for Writes {
             {
                 self.indexed.insert(target[..open].to_string());
             }
+            if number_literal(rhs) == Some(0.0) {
+                self.spent.insert(target.clone());
+            }
+            if let Some((op, l, _)) = binop_text(rhs)
+                && op == "-"
+                && compact(l) == target
+            {
+                self.spent.insert(target.clone());
+            }
             if let Some((op, _, _)) = binop_text(rhs)
                 && op == "+"
                 && compact(*rhs).contains(&target)
@@ -4632,8 +4944,14 @@ impl Visitor for Writes {
     }
 
     fn visit_compound_assignment(&mut self, c: &full_moon::ast::CompoundAssignment) {
-        if c.compound_operator().token().token().to_string() == "+=" {
-            self.incremented.insert(compact(c.lhs()));
+        match c.compound_operator().token().token().to_string().as_str() {
+            "+=" => {
+                self.incremented.insert(compact(c.lhs()));
+            }
+            "-=" => {
+                self.spent.insert(compact(c.lhs()));
+            }
+            _ => {}
         }
     }
 
@@ -4727,6 +5045,17 @@ impl Visitor for GuardCollector<'_> {
         }
     }
 
+    fn visit_generic_for(&mut self, gf: &GenericFor) {
+        if consumes_loop_items(gf) {
+            self.guards.push(CostGuard {
+                from: pos_of(gf.do_token()),
+                to: pos_of(gf.end_token()),
+                all_work: true,
+                flag: None,
+            });
+        }
+    }
+
     fn visit_if(&mut self, node: &If) {
         let from = pos_of(node.then_token());
         let to = node
@@ -4748,6 +5077,71 @@ impl Visitor for GuardCollector<'_> {
             }
         }
     }
+}
+
+/// A loop that consumes the items it iterates: its body destroys or
+/// re-parents the loop variable (or a part of it, `local h =
+/// item:FindFirstChild("Handle")`). The work per item runs once, a later call
+/// finds the items gone (`for _, hat in humanoid:GetAccessories() do ...
+/// hat:Destroy() end`). Copies (`item:Clone()`) are not the item.
+fn consumes_loop_items(gf: &GenericFor) -> bool {
+    let mut items: HashSet<String> = gf
+        .names()
+        .iter()
+        .filter_map(ident)
+        .map(str::to_string)
+        .collect();
+    for st in gf.block().stmts() {
+        let Stmt::LocalAssignment(la) = st else {
+            continue;
+        };
+        for (n, e) in la.names().iter().zip(la.expressions().iter()) {
+            let copy = matches!(strip(e), Expression::FunctionCall(fc)
+            if call_chain(fc).last().is_some_and(|c| {
+                c.callee == "Instance.new" || c.method.as_deref() == Some("Clone")
+            }));
+            if let Some(n) = ident(n)
+                && !copy
+                && referenced_names(e).iter().any(|r| items.contains(r))
+            {
+                items.insert(n.to_string());
+            }
+        }
+    }
+    struct C<'a> {
+        items: &'a HashSet<String>,
+        found: bool,
+    }
+    impl Visitor for C<'_> {
+        fn visit_function_call(&mut self, fc: &FunctionCall) {
+            for c in call_chain(fc) {
+                if matches!(c.method.as_deref(), Some("Destroy" | "Remove"))
+                    && c.receiver_is_root
+                    && c.root.as_ref().is_some_and(|r| self.items.contains(r))
+                {
+                    self.found = true;
+                }
+            }
+        }
+        fn visit_assignment(&mut self, a: &Assignment) {
+            for v in a.variables().iter() {
+                if let Var::Expression(ve) = v
+                    && let Prefix::Name(t) = ve.prefix()
+                    && ident(t).is_some_and(|r| self.items.contains(r))
+                    && ve.suffixes().count() == 1
+                    && compact(v).ends_with(".Parent")
+                {
+                    self.found = true;
+                }
+            }
+        }
+    }
+    let mut c = C {
+        items: &items,
+        found: false,
+    };
+    gf.block().visit(&mut c);
+    c.found
 }
 
 /// Guards that bound how often the handler's costly work can run (RL005,
@@ -4775,6 +5169,7 @@ fn cost_guards(
         locals: HashSet::new(),
         reset: HashSet::new(),
         writes,
+        loads_character: block.tokens().any(|t| ident(t) == Some("LoadCharacter")),
         guards: Vec::new(),
     };
     block.visit(&mut gc);

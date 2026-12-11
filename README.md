@@ -96,16 +96,51 @@ Client/server folders from Rojo project: default.project.json
 
 ## How accurate is it?
 
-Every finding on 41 public open-source Roblox games was labelled by hand
-([full table](docs/real-world-check.md)). With 0.7.0, none of the 159
-findings was a false positive (0.6.2: 9 of 132); 85 (53%) point at a handler
-that is really abusable and 74 are correct but low impact (often "a wrong
-type only makes the handler throw"). On the 11 original repositories: 46
-findings, 27 true positives, 0 false positives. It is a heuristic, syntactic
-check and misses real bugs: of about 12 abusable handlers that 0.6.2 left
-silent in a hand-read sample, 0.7.0 reports 4. One reviewer labelled
-everything; a held-out set of 11 more repositories has not been measured yet.
-See [Limitations](#limitations). Status: **alpha** (latest release v0.7.0).
+Measured on public open-source Roblox games, every finding read in the
+source and labelled by hand: TP (really abusable or a real missing guard),
+low impact (the claim is true, the effect is small, often "a wrong type only
+makes the handler throw") or FP (the claim is wrong).
+
+**Held-out set** (the honest number): 11 repositories that were never used
+to tune the heuristics, scanned with 0.7.0 and labelled by a reviewer who
+did not write the detection changes:
+
+| Build | Findings | TP | Low impact | FP | Factually correct | Abusable (TP) |
+|---|---|---|---|---|---|---|
+| 0.7.0 | 41 | 15 | 21 | 5 | 88% | 37% |
+| 0.6.2 | 36 | 14 | 17 | 5 | 86% | 39% |
+
+One repository dominates (11 of the 15 TP are near-identical
+unthrottled-`PostAsync` notes); without it 0.7.0 gives 22 findings, 4 TP,
+13 low impact, 5 FP (77% correct). In the same 11 repositories the reviewer
+found at least 5 serious bugs that neither build reports (a client price
+used as a fallback and spent through a custom currency helper, moves sent to
+an object returned by a lookup without a turn or membership check, writes to
+an entity picked by a client id, a client number as the bound of a nested
+loop in another module, clone spam behind a debounce in a sibling branch);
+the current build still misses all of them in that code.
+
+The 5 false positives came from general patterns that this build fixes,
+each with a self-written reproduction in `tests/bench/`: a server-made local
+mistaken for a client vararg of the same name in a sibling branch, the
+`x % 1 ~= 0` NaN/infinity check, and RL005 work already bounded by state (a
+loop that consumes its items, `if not player.Character then
+player:LoadCharacter()`, a stock spent by the drop). The current build gives
+36 findings on the same 11 repositories with none of those 5 FPs and no new
+findings, but because the fixes were made after seeing them, that is no
+longer an independent measurement.
+
+**Tuning set:** on 41 other repositories that were used to tune the
+heuristics, 0.7.0 gave 159 findings with 0 FP (85 TP, 74 low impact; 0.6.2:
+9 FP of 132), and the current build 156 (3 low-impact RL005 notes on
+purchases bounded by the money they spend are gone). Numbers on a tuning set
+overstate accuracy on unseen code; expect roughly the held-out picture:
+about 1 finding in 8 wrong, about 1 in 3 really abusable, and real bugs
+missed. Details: [docs/real-world-check.md](docs/real-world-check.md).
+
+It is a heuristic, syntactic check. See [Limitations](#limitations).
+Status: **alpha**. The latest published release is v0.4.1; 0.7.0 (described
+here) is not released yet.
 
 ## Why this exists / what exists already
 
@@ -621,8 +656,9 @@ table: [docs/real-world-check.md](docs/real-world-check.md).
   RL001 is folded into the RL004 on the same line. v0.6.2: 39 findings,
   26 TP, 11 low impact, 2 unclear.
 * Wider corpus (v0.7.0): 41 repositories (these 11, 7 more used earlier and
-  23 new ones): 159 findings, 85 TP, 74 low impact, 0 FP; v0.6.2 gave 132
-  findings with 9 FP. Details and the per-rule table:
+  23 new ones), all used for tuning: 159 findings, 85 TP, 74 low impact,
+  0 FP; v0.6.2 gave 132 findings with 9 FP. On 11 held-out repositories
+  0.7.0 gave 41 findings with 5 FP (see [How accurate is it?](#how-accurate-is-it)). Details and the per-rule table:
   [real-world check](docs/real-world-check.md#v070-detection-accuracy-2026-12-11).
 * 0.6.2: 95% of findings were factually correct (37/39); 67% pointed at a
   genuinely abusable handler (stalled InvokeClient, spoofable table-as-Player,
@@ -677,7 +713,8 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
 
 * Syntactic and mostly flow-insensitive within a handler: an RL001 type
   check must come before the use, but other checks count anywhere in the
-  handler, regardless of branch. RL004 follows local copies, arithmetic,
+  handler, regardless of branch (RL005 rate-limit evidence is the exception:
+  evidence in one branch of an `if` does not cover a sibling branch). RL004 follows local copies, arithmetic,
   fields of client tables, loop variables and one level of same-file helper
   functions; deeper call chains and other modules are not followed.
 * Validation done in another function is invisible; arguments that are only

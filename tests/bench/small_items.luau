@@ -11,9 +11,11 @@ function getgun.OnServerInvoke(p, gun) --@expect RL005
 end
 
 -- Cluster 3: a number only used as a table key and inside comparisons.
+-- RL005: `joined` is compared with the clock but never written, so the
+-- reward can be claimed again on every call.
 local Rewards = { [5] = 100, [10] = 250 }
 local joined = {}
-R.Streak.OnServerEvent:Connect(function(player, minutes)
+R.Streak.OnServerEvent:Connect(function(player, minutes) --@expect RL005
 	if typeof(minutes) ~= "number" then return end
 	local reward = Rewards[minutes]
 	if typeof(reward) == "number" and os.time() - joined[player] >= minutes * 60 then

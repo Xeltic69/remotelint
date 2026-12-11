@@ -490,3 +490,59 @@ handler.
 
 **Benchmark.** Every pattern above has a minimal reproduction in
 `tests/bench/*.luau` (`cargo test --test bench`).
+
+## Held-out check of 0.7.0 and fixes (2026-12-11)
+
+**Method.** The 11 held-out repositories (ArmouredTycoon, blockgamev2,
+Chess2021, Crazy-Float-2, hex-game, liarstable, Pioneers,
+roblox-farming-game, Samurai-Rampage, Super-Nostalgia-Zone, Traitor; 331
+handlers) were split off before any 0.7.0 change: new repositories sorted
+case-insensitively by folder name, every third one held out. A reviewer who
+did not write the detection changes built 0.7.0 from a fresh clone, ran
+`remotelint --format json --fail-on never .` in each repository (and 0.6.2
+for comparison) and read every finding in the source. Labels as above
+(TP / LOW / FP; no finding was left unclear).
+
+| Build | Findings | TP | LOW | FP | Factually correct (TP+LOW) | Strict (TP) |
+|---|---|---|---|---|---|---|
+| 0.7.0 | 41 | 15 | 21 | 5 | 87.8% | 36.6% |
+| 0.6.2 | 36 | 14 | 17 | 5 | 86.1% | 38.9% |
+| 0.7.0 without Pioneers | 22 | 4 | 13 | 5 | 77% | 18% |
+| 0.6.2 without Pioneers | 17 | 3 | 9 | 5 | 71% | 18% |
+
+Pioneers gives 11 of the 15 TP (near-identical RL005 notes on handlers that
+call `HttpService:PostAsync` without a limit; one client can use up the
+server's HTTP budget). On unseen code 0.7.0 is about as precise as 0.6.2;
+the "0 FP" of the tuning set does not carry over.
+
+**The 5 false positives:** an RL001 where a server-made `local key =
+HttpService:GenerateGUID()` was taken for the client vararg `local key =
+...` of a sibling branch; an RL002 on `x % 1 ~= 0`, which rejects NaN and
+infinity; three RL005 notes on work bounded by state (accessories consumed
+by the first call, `LoadCharacter` behind `if not player.Character`, an
+ammo drop that sets the ammo to 0).
+
+**Missed serious bugs** (both builds): a client price used as a fallback for
+unknown items and spent through a custom currency helper (infinite money);
+moves sent to an object returned by a lookup (`GetRound(id):MakeMove(...)`)
+with no turn, membership or legality check; writes to an entity picked by a
+client id; a client radius as the bound of a nested loop in another module
+(server hang); unlimited `:Clone()` into workspace whose only debounce is in
+a sibling branch.
+
+**Fixes after the check.** Each pattern was fixed in general form with a
+self-written reproduction (`tests/bench/rl_generalization.luau`, plus the
+reviewer's own tricky cases): vararg locals are scoped to their block;
+`x % 1 ~= 0` is a finite check; RL005 needs a written timestamp for a time
+call to count, does not let evidence in one branch cover a sibling branch,
+and accepts consumed loop items, "no character yet" and a spent stock as
+bounds; RL004 reports a client number as a `for` bound without an upper
+limit. Rescan with the fixed build:
+
+* Held-out repositories: 36 findings, the 5 FPs are gone, no finding added
+  or lost otherwise. The fixes were made after seeing these FPs, so this is
+  not an independent measurement any more; the 0.7.0 numbers above are the
+  honest estimate for unseen code. The missed bugs above are still missed.
+* Tuning repositories (41): 156 findings; 3 low-impact RL005 notes on
+  purchases bounded by the money they spend (`Throw` CarryUpgrade,
+  CheckMoney, Rebirth) are gone, nothing else changed.

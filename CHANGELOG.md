@@ -25,9 +25,37 @@ New since 0.4.1, in short:
   Luau code and further reading.
 - **Networking libraries:** server listeners of ByteNet, Blink, Zap,
   Packet, Red, BridgeNet2, Warp, Comm and Net are analysed as handlers.
-- **More accurate detection** (below): on 41 public game repositories the
-  findings labelled false positive by hand went from 9 to 0, and the
-  scanner finds bugs it missed before.
+- **More accurate detection** (below): on the 41 public game repositories
+  used for tuning, the findings labelled false positive by hand went from 9
+  to 0. On 11 held-out repositories 0.7.0 as first measured was about as
+  precise as 0.6.2 (41 findings, 5 FP, 88% factually correct vs 86%); the
+  fixes listed under "Fixes from the held-out check" remove those 5 FPs.
+
+### Fixes from the held-out check
+
+Each fix generalises a pattern found on the held-out repositories and has a
+self-written reproduction in `tests/bench/rl_generalization.luau`.
+
+- **RL001 scope:** a vararg argument (`local key = ...`) is only tracked
+  from its declaration to the end of its block. A server-made `local key =
+  HttpService:GenerateGUID()` in a sibling branch is another variable and
+  is no longer reported.
+- **RL002:** the integer check `x % 1 ~= 0` (or `== 0`) counts as a
+  NaN/infinity check (NaN % 1 and inf % 1 are NaN).
+- **RL005, fake limits:** a time call (`os.clock()`, `tick()`) only counts
+  as a rate limit when a timestamp is written somewhere in the file to a
+  name the handler reads; a timestamp table that is compared but never
+  written is reported. Rate-limit evidence in one branch of an `if` no
+  longer covers work in a sibling branch.
+- **RL005, work bounded by state:** a loop that destroys or re-parents the
+  items it iterates, `LoadCharacter` behind `if not player.Character`, and
+  work behind a stock check that the handler spends (`if item.Ammo < n then
+  return end` ... `item.Ammo = 0`, `money.Value -= price`) are no longer
+  reported.
+- **RL004:** a client number used as a numeric `for` bound (`for q =
+  -radius, radius do`, also in a same-file helper) needs an upper bound (a
+  huge value hangs the server). `math.min`/`math.max` only bound a value
+  when one argument is free of client values.
 
 ### Usability changes in 0.7.0
 
