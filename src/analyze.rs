@@ -2114,6 +2114,7 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
 
     let mut report = FileReport::default();
     let mut findings = Vec::new();
+    let file_resets = reset_names(ast.nodes());
 
     for site in &disc.handlers {
         let mut wrap = Wrap::default();
@@ -2137,7 +2138,7 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
             }
         }
         report.handlers += 1;
-        analyze_handler(site, body, wrap, cfg, path, &mut findings);
+        analyze_handler(site, body, wrap, cfg, path, &file_resets, &mut findings);
     }
 
     for (pos, path_text) in &disc.invoke_client {
@@ -2376,6 +2377,7 @@ fn analyze_handler(
     wrap: Wrap,
     cfg: &Config,
     path: &str,
+    file_resets: &HashSet<String>,
     out: &mut Vec<Finding>,
 ) {
     // The sending Player is injected by the engine or library: the first
@@ -2604,7 +2606,7 @@ fn analyze_handler(
         .filter(|p| !ha.facts[*p].value_bounded)
         .cloned()
         .collect();
-    let guards = cost_guards(body.block(), ha.sender.as_deref(), &free);
+    let guards = cost_guards(body.block(), ha.sender.as_deref(), &free, file_resets);
     let unguarded = ha.costly.iter().find(|(_, pos, creation)| {
         !guards
             .iter()
@@ -2707,6 +2709,7 @@ struct GuardCollector<'a> {
     locals: HashSet<String>,
     /// Names assigned `false` or `nil` somewhere in the handler.
     reset: HashSet<String>,
+    writes: Writes,
     guards: Vec<CostGuard>,
 }
 
@@ -2724,25 +2727,131 @@ impl GuardCollector<'_> {
         from_sender && !self.has_client_value(e)
     }
 
+    /// A limit: a name or field/index chain (`MAX_PARTS`, `stats.Max`) with a
+    /// `max`/`limit`/`capacity` name. Calls (`math.max(1, 0)`) and arithmetic
+    /// do not count.
     fn limit_like(&self, e: &Expression) -> bool {
+        let e = strip(e);
+        let Expression::Var(v) = e else {
+            return false;
+        };
+        if let Var::Expression(ve) = v
+            && ve
+                .suffixes()
+                .any(|s| matches!(s, Suffix::Call(_)) || has_call(s))
+        {
+            return false;
+        }
         any_ident(e, |n| {
             let l = n.to_ascii_lowercase();
             l.contains("max") || l.contains("limit") || l.contains("capacity")
         }) && !self.has_client_value(e)
     }
 
-    /// `x:FindFirstChild("Name")` (or `OfClass`, `WhichIsA`) without client values.
-    fn find_first_child(&self, e: &Expression) -> bool {
+    /// `x:FindFirstChild("Name")` (or `OfClass`, `WhichIsA`) without client
+    /// values, where an Instance with that name (or class) is parented to
+    /// `x` between `from` and `to`. Otherwise the condition stays true and
+    /// the creation is not idempotent (`if not workspace:FindFirstChild("A")
+    /// then Instance.new("Part").Parent = workspace end`).
+    fn find_first_child(&self, e: &Expression, from: Pos, to: Pos) -> bool {
         let Expression::FunctionCall(fc) = strip(e) else {
             return false;
         };
-        call_chain(fc)
-            .last()
-            .is_some_and(|c| last_segment(&c.callee).starts_with("FindFirstChild"))
-            && !self.has_client_value(fc)
+        if self.has_client_value(fc) {
+            return false;
+        }
+        let chain = call_chain(fc);
+        let Some(c) = chain.last() else {
+            return false;
+        };
+        let Some(method) = c.method.as_deref() else {
+            return false;
+        };
+        if !method.starts_with("FindFirstChild") {
+            return false;
+        }
+        let Some(receiver) = c.callee.rsplit_once(':').map(|(r, _)| r) else {
+            return false;
+        };
+        let Some(key) = arg_exprs(c.args).first().and_then(|a| string_literal(a)) else {
+            return false;
+        };
+        let w = &self.writes;
+        if method != "FindFirstChild"
+            && w.new_in
+                .iter()
+                .any(|(c, p, pos)| *c == key && p == receiver && from <= *pos && *pos <= to)
+        {
+            return true;
+        }
+        w.created.iter().any(|(var, class)| {
+            let matches = if method == "FindFirstChild" {
+                w.names.get(var) == Some(&key)
+            } else {
+                class.as_ref() == Some(&key)
+            };
+            matches
+                && w.parents
+                    .iter()
+                    .any(|(v, p, pos)| v == var && p == receiver && from <= *pos && *pos <= to)
+        })
     }
 
-    /// `isAdmin(player)` or `player.UserId == game.CreatorId`.
+    /// The per-player count of a cap changes in the handler: an attribute
+    /// written back with `SetAttribute`, a table that grows
+    /// (`table.insert(t, ..)`, `t[k] = ..`), children parented to the counted
+    /// Instance, or a slot incremented (`counts[player] += 1`). A count that
+    /// never changes (`player:GetAttribute("Placed")` without a write) does
+    /// not bound anything.
+    fn count_changes(&self, e: &Expression, depth: u8) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        let e = strip(e);
+        let w = &self.writes;
+        if let Some((op, lhs, _)) = binop_text(e)
+            && op == "or"
+        {
+            return self.count_changes(lhs, depth + 1);
+        }
+        if let Some(n) = as_name(e) {
+            return w.incremented.contains(n)
+                || w.local_inits
+                    .get(n)
+                    .is_some_and(|init| self.count_changes(init, depth + 1));
+        }
+        match e {
+            Expression::UnaryOperator {
+                unop: UnOp::Hash(_),
+                expression,
+            } => {
+                let t = strip(expression);
+                if let Expression::FunctionCall(fc) = t
+                    && let Some(c) = call_chain(fc).last()
+                    && matches!(c.method.as_deref(), Some("GetChildren" | "GetDescendants"))
+                {
+                    let receiver = c.callee.rsplit_once(':').map_or("", |(r, _)| r);
+                    return w.parents.iter().any(|(_, p, _)| p == receiver);
+                }
+                let t = compact(t);
+                w.inserted.contains(&t) || w.indexed.contains(&t)
+            }
+            Expression::FunctionCall(fc) => call_chain(fc).last().is_some_and(|c| {
+                c.method.as_deref() == Some("GetAttribute")
+                    && arg_exprs(c.args)
+                        .first()
+                        .is_some_and(|k| w.set_attrs.contains(&compact(*k)))
+            }),
+            Expression::Var(_) => w.incremented.contains(&compact(e)),
+            _ => false,
+        }
+    }
+
+    /// `isAdmin(player)` or `player.UserId == game.CreatorId` (`op` is the
+    /// comparison operator that means "is an admin": `==` for a gate, `~=`
+    /// for the "not an admin" condition of an early exit). A call such as
+    /// `isAdmin(player)` only says "is an admin", so it never matches `~=`:
+    /// `if isAdmin(player) then return end` lets every other player through.
     fn admin_check(&self, e: &Expression, op: &str) -> bool {
         let Some(sender) = self.sender else {
             return false;
@@ -2753,6 +2862,9 @@ impl GuardCollector<'_> {
             return o == op
                 && ((l == user_id && r == "game.CreatorId")
                     || (r == user_id && l == "game.CreatorId"));
+        }
+        if op != "==" {
+            return false;
         }
         let Expression::FunctionCall(fc) = strip(e) else {
             return false;
@@ -2765,11 +2877,12 @@ impl GuardCollector<'_> {
 
     /// `count < max` (the branch runs while the per-player count is below a limit).
     fn below_cap(&self, op: &str, lhs: &Expression, rhs: &Expression) -> bool {
-        match op {
-            "<" | "<=" => self.sender_based(lhs) && self.limit_like(rhs),
-            ">" | ">=" => self.limit_like(lhs) && self.sender_based(rhs),
-            _ => false,
-        }
+        let (count, limit) = match op {
+            "<" | "<=" => (lhs, rhs),
+            ">" | ">=" => (rhs, lhs),
+            _ => return false,
+        };
+        self.sender_based(count) && self.limit_like(limit) && self.count_changes(count, 0)
     }
 
     /// A flag name that is not a handler argument.
@@ -2779,9 +2892,14 @@ impl GuardCollector<'_> {
 
     /// Guard for the `then` branch of an `if` with condition operand `c`:
     /// `Some((all_work, one-shot flag))`.
-    fn then_guard(&self, c: &Expression, block: &Block) -> Option<(bool, Option<String>)> {
+    fn then_guard(
+        &self,
+        c: &Expression,
+        block: &Block,
+        (from, to): (Pos, Pos),
+    ) -> Option<(bool, Option<String>)> {
         if let Some(inner) = negated(c) {
-            if self.find_first_child(inner) {
+            if self.find_first_child(inner, from, to) {
                 return Some((false, None));
             }
             if let Some(f) = self.flag_name(inner)
@@ -2796,8 +2914,8 @@ impl GuardCollector<'_> {
         }
         let (op, lhs, rhs) = binop_text(c)?;
         if op == "==" {
-            if (is_symbol(rhs, "nil") && self.find_first_child(lhs))
-                || (is_symbol(lhs, "nil") && self.find_first_child(rhs))
+            if (is_symbol(rhs, "nil") && self.find_first_child(lhs, from, to))
+                || (is_symbol(lhs, "nil") && self.find_first_child(rhs, from, to))
             {
                 return Some((false, None));
             }
@@ -2813,14 +2931,15 @@ impl GuardCollector<'_> {
 
     /// Guard after `if c then return end` at the top level of the handler:
     /// `Some((all_work, flag that must be set later))`.
-    fn exit_guard(&self, c: &Expression) -> Option<(bool, Option<String>)> {
+    fn exit_guard(&self, c: &Expression, from: Pos) -> Option<(bool, Option<String>)> {
+        let to = (usize::MAX, usize::MAX);
         if let Some(inner) = negated(c) {
             return self.admin_check(inner, "==").then_some((true, None));
         }
         if self.admin_check(c, "~=") {
             return Some((true, None));
         }
-        if self.find_first_child(c) {
+        if self.find_first_child(c, from, to) {
             return Some((false, None));
         }
         if let Some(f) = self.flag_name(c) {
@@ -2828,8 +2947,8 @@ impl GuardCollector<'_> {
         }
         let (op, lhs, rhs) = binop_text(c)?;
         if op == "~="
-            && ((is_symbol(rhs, "nil") && self.find_first_child(lhs))
-                || (is_symbol(lhs, "nil") && self.find_first_child(rhs)))
+            && ((is_symbol(rhs, "nil") && self.find_first_child(lhs, from, to))
+                || (is_symbol(lhs, "nil") && self.find_first_child(rhs, from, to)))
         {
             return Some((false, None));
         }
@@ -2848,9 +2967,166 @@ impl GuardCollector<'_> {
     }
 }
 
-/// `flag = true` as a top-level statement of `block`.
+/// `flag = true` as a top-level statement of `block`, before any call. A
+/// call before it can yield (`DataStore:SetAsync`, `task.wait`), and every
+/// event queued meanwhile still sees the flag unset.
 fn sets_true(block: &Block, flag: &str) -> bool {
-    block.stmts().any(|s| assigns_true(s, flag))
+    for s in block.stmts() {
+        if assigns_true(s, flag) {
+            return true;
+        }
+        if has_call(s) {
+            return false;
+        }
+    }
+    false
+}
+
+/// True if the node contains a function call (which may yield).
+fn has_call(node: &impl Visit) -> bool {
+    struct Calls(bool);
+    impl Visitor for Calls {
+        fn visit_function_call(&mut self, _: &FunctionCall) {
+            self.0 = true;
+        }
+    }
+    let mut c = Calls(false);
+    node.visit(&mut c);
+    c.0
+}
+
+/// Writes in a handler that the RL005 guards depend on (collected before the
+/// guards are checked).
+#[derive(Default)]
+struct Writes {
+    /// Keys of `x:SetAttribute(key, value)` with a non-literal value.
+    set_attrs: HashSet<String>,
+    /// Targets of `x = x + n` / `x += n`.
+    incremented: HashSet<String>,
+    /// First arguments of `table.insert(t, ..)`.
+    inserted: HashSet<String>,
+    /// Tables written with `t[k] = ..`.
+    indexed: HashSet<String>,
+    /// `(instance, parent, position)` of `v.Parent = p` and
+    /// `Instance.new(class, p)` (instance `""` when not a local).
+    parents: Vec<(String, String, Pos)>,
+    /// `(class, parent, position)` of `Instance.new("Class", p)`.
+    new_in: Vec<(String, String, Pos)>,
+    /// Literal names: `v.Name = "Buff"`.
+    names: HashMap<String, String>,
+    /// Locals holding a new Instance: `Instance.new("Class")` (the class) or
+    /// `x:Clone()` (`None`).
+    created: HashMap<String, Option<String>>,
+    /// Initial values of locals.
+    local_inits: HashMap<String, Expression>,
+}
+
+impl Visitor for Writes {
+    fn visit_local_assignment(&mut self, la: &LocalAssignment) {
+        let exprs: Vec<&Expression> = la.expressions().iter().collect();
+        for (i, name) in la.names().iter().filter_map(ident).enumerate() {
+            let Some(e) = exprs.get(i) else { continue };
+            self.local_inits.insert(name.to_string(), (*e).clone());
+            let Expression::FunctionCall(fc) = strip(e) else {
+                continue;
+            };
+            let chain = call_chain(fc);
+            let Some(c) = chain.last() else { continue };
+            let args = arg_exprs(c.args);
+            if c.callee == "Instance.new" {
+                self.created.insert(
+                    name.to_string(),
+                    args.first().and_then(|a| string_literal(a)),
+                );
+                if let Some(p) = args.get(1) {
+                    self.parents
+                        .push((name.to_string(), compact(*p), pos_of(la)));
+                }
+            } else if c.method.as_deref() == Some("Clone") {
+                self.created.insert(name.to_string(), None);
+            }
+        }
+    }
+
+    fn visit_assignment(&mut self, a: &Assignment) {
+        let exprs: Vec<&Expression> = a.expressions().iter().collect();
+        for (i, var) in a.variables().iter().enumerate() {
+            let Some(rhs) = exprs.get(i) else { continue };
+            let target = compact(var);
+            if let Some(base) = target.strip_suffix(".Parent") {
+                self.parents
+                    .push((base.to_string(), compact(*rhs), pos_of(var)));
+            } else if let Some(base) = target.strip_suffix(".Name")
+                && let Some(lit) = string_literal(rhs)
+            {
+                self.names.insert(base.to_string(), lit);
+            } else if target.ends_with(']')
+                && let Some(open) = target.rfind('[')
+            {
+                self.indexed.insert(target[..open].to_string());
+            }
+            if let Some((op, _, _)) = binop_text(rhs)
+                && op == "+"
+                && compact(*rhs).contains(&target)
+            {
+                self.incremented.insert(target);
+            }
+        }
+    }
+
+    fn visit_compound_assignment(&mut self, c: &full_moon::ast::CompoundAssignment) {
+        if c.compound_operator().token().token().to_string() == "+=" {
+            self.incremented.insert(compact(c.lhs()));
+        }
+    }
+
+    fn visit_function_call(&mut self, fc: &FunctionCall) {
+        for c in call_chain(fc) {
+            let args = arg_exprs(c.args);
+            if c.callee == "Instance.new"
+                && let Some(p) = args.get(1)
+            {
+                self.parents.push((String::new(), compact(*p), c.pos));
+                if let Some(class) = args.first().and_then(|a| string_literal(a)) {
+                    self.new_in.push((class, compact(*p), c.pos));
+                }
+            } else if c.callee == "table.insert"
+                && let Some(t) = args.first()
+            {
+                self.inserted.insert(compact(*t));
+            } else if c.method.as_deref() == Some("SetAttribute")
+                && let (Some(k), Some(v)) = (args.first(), args.get(1))
+                && literal(v).is_none()
+            {
+                self.set_attrs.insert(compact(*k));
+            }
+        }
+    }
+}
+
+/// Names assigned `false` or `nil` anywhere in a file (a one-shot flag reset
+/// by another handler, `Stop.OnServerEvent:Connect(function() running =
+/// false end)`, is no limit).
+pub(crate) fn reset_names(node: &impl Visit) -> HashSet<String> {
+    struct Resets(HashSet<String>);
+    impl Visitor for Resets {
+        fn visit_assignment(&mut self, a: &Assignment) {
+            let exprs: Vec<&Expression> = a.expressions().iter().collect();
+            for (i, var) in a.variables().iter().enumerate() {
+                if let Var::Name(t) = var
+                    && let Some(n) = ident(t)
+                    && exprs
+                        .get(i)
+                        .is_some_and(|e| is_symbol(e, "false") || is_symbol(e, "nil"))
+                {
+                    self.0.insert(n.to_string());
+                }
+            }
+        }
+    }
+    let mut r = Resets(HashSet::new());
+    node.visit(&mut r);
+    r.0
 }
 
 fn assigns_true(s: &Stmt, flag: &str) -> bool {
@@ -2905,7 +3181,7 @@ impl Visitor for GuardCollector<'_> {
         let mut conds = Vec::new();
         split_op(node.condition(), "and", &mut conds);
         for c in conds {
-            if let Some((all_work, flag)) = self.then_guard(c, node.block()) {
+            if let Some((all_work, flag)) = self.then_guard(c, node.block(), (from, to)) {
                 self.guards.push(CostGuard {
                     from,
                     to,
@@ -2923,14 +3199,23 @@ impl Visitor for GuardCollector<'_> {
 /// reset in the handler), a per-player cap (`if count < max then`, the count
 /// derived from the sender), and an admin/developer gate. Early-exit forms
 /// (`if count >= max then return end`) count from the end of the `if` when
-/// they are top-level statements of the handler.
-fn cost_guards(block: &Block, sender: Option<&str>, params: &[String]) -> Vec<CostGuard> {
+/// they are top-level statements of the handler. `file_resets`: names reset
+/// to `false`/`nil` anywhere in the file (see [`reset_names`]).
+fn cost_guards(
+    block: &Block,
+    sender: Option<&str>,
+    params: &[String],
+    file_resets: &HashSet<String>,
+) -> Vec<CostGuard> {
+    let mut writes = Writes::default();
+    block.visit(&mut writes);
     let mut gc = GuardCollector {
         sender,
         params,
         sender_locals: HashSet::new(),
         locals: HashSet::new(),
         reset: HashSet::new(),
+        writes,
         guards: Vec::new(),
     };
     block.visit(&mut gc);
@@ -2946,16 +3231,30 @@ fn cost_guards(block: &Block, sender: Option<&str>, params: &[String]) -> Vec<Co
         let mut conds = Vec::new();
         split_op(node.condition(), "or", &mut conds);
         for c in conds {
-            let Some((all_work, flag)) = gc.exit_guard(c) else {
+            let end = pos_of(node.end_token());
+            let Some((all_work, flag)) = gc.exit_guard(c, end) else {
                 continue;
             };
-            // `if done then return end` only guards from a later `done = true`.
+            // `if done then return end` only guards from a later `done = true`,
+            // set before any call that could yield.
             let from = match &flag {
-                Some(f) => match stmts[i + 1..].iter().find(|s| assigns_true(s, f)) {
-                    Some(set) => pos_of(*set),
-                    None => continue,
-                },
-                None => pos_of(node.end_token()),
+                Some(f) => {
+                    let mut set = None;
+                    for s in &stmts[i + 1..] {
+                        if assigns_true(s, f) {
+                            set = Some(pos_of(*s));
+                            break;
+                        }
+                        if has_call(*s) {
+                            break;
+                        }
+                    }
+                    match set {
+                        Some(p) => p,
+                        None => continue,
+                    }
+                }
+                None => end,
             };
             gc.guards.push(CostGuard {
                 from,
@@ -2974,9 +3273,9 @@ fn cost_guards(block: &Block, sender: Option<&str>, params: &[String]) -> Vec<Co
     guards
         .into_iter()
         .filter(|g| {
-            g.flag
-                .as_ref()
-                .is_none_or(|f| !reset.contains(f) && !locals.contains(f))
+            g.flag.as_ref().is_none_or(|f| {
+                !reset.contains(f) && !locals.contains(f) && !file_resets.contains(f)
+            })
         })
         .collect()
 }
