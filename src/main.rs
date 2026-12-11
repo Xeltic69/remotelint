@@ -40,6 +40,10 @@ enum FailOn {
 /// unowned Instances, client values reaching sensitive sinks, missing rate
 /// limits and server-side InvokeClient calls.
 ///
+/// Examples: `remotelint MyGame.rbxl` (a place file saved from Studio),
+/// `remotelint` (a Rojo project, run next to default.project.json),
+/// `remotelint --explain RL005` (what a rule means and how to fix it).
+///
 /// Exit codes: 0 = no findings at or above --fail-on, 1 = findings or files
 /// that could not be analysed (parse/read errors; see --allow-parse-errors),
 /// 2 = usage, config or I/O error.
