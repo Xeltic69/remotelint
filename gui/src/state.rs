@@ -429,6 +429,15 @@ pub fn summary(report: &Report) -> String {
             plural(report.files_skipped_client, "client script")
         ));
     }
+    if report.files_skipped_vendored_tests > 0 {
+        parts.push(format!(
+            "{} skipped",
+            plural(
+                report.files_skipped_vendored_tests,
+                "vendored library test script"
+            )
+        ));
+    }
     if report.unresolved_handlers > 0 {
         parts.push(format!(
             "{} not analysable",

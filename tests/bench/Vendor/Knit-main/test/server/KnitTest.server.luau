@@ -4,7 +4,7 @@ local Knit = require(script.Parent.Parent.Knit)
 local S = Knit.CreateService({ Name = "TestService", Client = { TestEvent = Knit.CreateSignal() } })
 function S:KnitStart()
 	self.Client.TestEvent:Connect(function(player, msg)
-		print(msg:lower()) --@known-fp RL001
+		print(msg:lower())
 	end)
 end
 Knit.Start()

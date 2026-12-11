@@ -155,6 +155,15 @@ fn text(report: &Report, st: &Styles) -> String {
             count(report.files_skipped_client, "client script")
         ));
     }
+    if report.files_skipped_vendored_tests > 0 {
+        scanned.push_str(&format!(
+            ", {} skipped",
+            count(
+                report.files_skipped_vendored_tests,
+                "vendored library test script"
+            )
+        ));
+    }
     if !report.parse_failures.is_empty() {
         scanned.push_str(&format!(
             ", {} not analysed (see above)",
@@ -209,6 +218,7 @@ pub fn to_json(report: &Report) -> Value {
         "stats": {
             "files_scanned": report.files_scanned,
             "files_skipped_client": report.files_skipped_client,
+            "files_skipped_vendored_tests": report.files_skipped_vendored_tests,
             "handlers": report.handlers,
             "unresolved_handlers": report.unresolved_handlers,
             "place_files": report.place_files,
