@@ -20,8 +20,8 @@ Remotes.Heal.OnServerEvent:Connect(function(player)
 	h.Health = h.MaxHealth
 end)
 
--- Struct field (ByteNet/Blink style `data.amount`): field flow is not tracked
--- for RL004, but the increment is still state-changing: RL005.
+-- Struct field (ByteNet/Blink style `data.amount`): RL004 (field flow, since
+-- 0.7.0); the increment is also state-changing: RL005.
 Remotes.Give.OnServerEvent:Connect(function(player, data)
 	if typeof(data) ~= "table" then
 		return

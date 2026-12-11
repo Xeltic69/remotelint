@@ -4,7 +4,7 @@ local Knit = require(game.ReplicatedStorage.Packages.Knit)
 local Shop = Knit.CreateService({ Name = "Shop", Client = {} })
 
 function Shop:AddCoins(player, amount)
-	player.leaderstats.Coins.Value += amount --@known-miss RL004
+	player.leaderstats.Coins.Value += amount --@expect RL004:error
 end
 
 function Shop:AddReward(player, id)

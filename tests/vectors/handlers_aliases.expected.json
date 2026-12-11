@@ -22,15 +22,22 @@
       "rule": "RL005"
     },
     {
-      "column": 8,
+      "column": 2,
       "level": "warning",
+      "line": 20,
+      "param": "n",
+      "rule": "RL004"
+    },
+    {
+      "column": 8,
+      "level": "note",
       "line": 27,
       "param": "slot",
       "rule": "RL001"
     },
     {
       "column": 25,
-      "level": "warning",
+      "level": "note",
       "line": 27,
       "param": "count",
       "rule": "RL001"

@@ -10,7 +10,7 @@ Remotes.Damage.OnServerEvent:Connect(function(player, humanoid, damage)
 	if not humanoid:IsDescendantOf(workspace.Enemies) then
 		return
 	end
-	humanoid:TakeDamage(damage) -- expect RL004 (damage, always)
+	humanoid:TakeDamage(damage) -- expect RL004 (damage, always), RL003 (no range check)
 end)
 
 Remotes.Heal.OnServerEvent:Connect(function(player, hp)

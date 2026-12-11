@@ -465,7 +465,8 @@ fn library_messages_name_the_library_and_chained_object() {
     );
     // A plain RemoteEvent next to a Packet object keeps the plain label.
     assert!(
-        packet.contains("of the OnServerEvent handler for `Remotes.Sell`"),
+        packet.contains("OnServerEvent handler for `Remotes.Sell`")
+            && !packet.contains("Packet OnServerEvent handler for `Remotes.Sell`"),
         "{packet}"
     );
     let bridge = text("tests/vectors/lib_bridgenet2_ratelimit.luau");

@@ -6,21 +6,21 @@ local R = game.ReplicatedStorage.Remotes
 R.Q01.OnServerEvent:Connect(function(player, data)
 	if Cooldown.active(player) then return end
 	if typeof(data) ~= "table" then return end
-	player.leaderstats.Cash.Value += data.price --@known-miss RL004
+	player.leaderstats.Cash.Value += data.price --@expect RL004:error
 end)
 
 -- q03 / M2: through a local alias.
 R.Q03.OnServerEvent:Connect(function(player, amount)
 	if Cooldown.active(player) then return end
 	local a = amount
-	player.leaderstats.Cash.Value += a --@known-miss RL004
+	player.leaderstats.Cash.Value += a --@expect RL004:error
 end)
 
 -- q04 / M2: through `{...}`.
 R.Q04.OnServerEvent:Connect(function(player, ...)
 	if Cooldown.active(player) then return end
 	local args = {...}
-	player.leaderstats.Cash.Value += args[1] --@known-miss RL004
+	player.leaderstats.Cash.Value += args[1] --@expect RL004:error
 end)
 
 -- p03: through the loop variable over a client table.
@@ -28,20 +28,20 @@ R.P03.OnServerEvent:Connect(function(player, ids)
 	if Cooldown.active(player) then return end
 	if typeof(ids) ~= "table" then return end
 	for _, id in ids do
-		player.leaderstats.Cash.Value += id.price --@known-miss RL004
+		player.leaderstats.Cash.Value += id.price --@expect RL004:error
 	end
 end)
 
 -- p16: a client field assigned to a stat.
 R.P16.OnServerEvent:Connect(function(player, mode, data)
 	if mode == "set" then
-		player.leaderstats.Cash.Value = data.amount --@known-miss RL004 --@known-fp RL001
+		player.leaderstats.Cash.Value = data.amount --@expect RL004
 	end
 end)
 
 -- q07 / M2: one level of a same-file helper.
 local function give(player, amount)
-	player.leaderstats.Cash.Value += amount --@known-miss RL004
+	player.leaderstats.Cash.Value += amount --@expect RL004:error
 end
 R.Q07.OnServerEvent:Connect(function(player, amount)
 	if Cooldown.active(player) then return end
@@ -62,7 +62,7 @@ R.Dash.OnServerEvent:Connect(function(player, direction)
 	direction = Vector3.new(direction.X, 0, direction.Z).Unit
 	local root = player.Character.HumanoidRootPart
 	local target = root.Position + direction * 20
-	root.CFrame = CFrame.new(target, target + direction) --@known-fp RL004
+	root.CFrame = CFrame.new(target, target + direction)
 end)
 
 -- An unbounded client offset through a local still reaches the CFrame.
@@ -70,7 +70,7 @@ R.Move.OnServerEvent:Connect(function(player, offset)
 	if typeof(offset) ~= "Vector3" then return end
 	local root = player.Character.HumanoidRootPart
 	local target = root.Position + offset
-	root.CFrame = CFrame.new(target) --@known-miss RL004
+	root.CFrame = CFrame.new(target) --@expect RL004
 end)
 
 -- A property of a server Instance the client picked is a server value.

@@ -2,7 +2,7 @@
   "findings": [
     {
       "column": 17,
-      "level": "warning",
+      "level": "note",
       "line": 6,
       "param": "name",
       "rule": "RL001"
@@ -16,7 +16,7 @@
     },
     {
       "column": 15,
-      "level": "warning",
+      "level": "note",
       "line": 13,
       "param": "slot",
       "rule": "RL001"

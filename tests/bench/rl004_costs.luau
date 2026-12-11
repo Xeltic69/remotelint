@@ -11,14 +11,14 @@ R.Buy1.OnServerEvent:Connect(function(player, id, qty)
 	local cash = player.leaderstats.Cash
 	local cost = def.Price * qty
 	if cash.Value < cost then return end
-	cash.Value -= cost --@known-miss RL004
+	cash.Value -= cost --@expect RL004
 end)
 
 -- Only an upper bound on the quantity.
 R.Buy2.OnServerEvent:Connect(function(player, qty)
 	if Cooldown.active(player) then return end
 	if typeof(qty) ~= "number" or not math.isfinite(qty) or qty > 99 then return end
-	player.leaderstats.Cash.Value -= Items.Sword.Price * qty --@known-miss RL004
+	player.leaderstats.Cash.Value -= Items.Sword.Price * qty --@expect RL004
 end)
 
 -- A lower bound >= 1: fine.
@@ -34,7 +34,7 @@ R.Buy4.OnServerEvent:Connect(function(player, itemName, price)
 	if typeof(price) ~= "number" or not math.isfinite(price) or price < 0 then return end
 	local cash = player.leaderstats.Cash
 	if cash.Value < price then return end
-	cash.Value -= price --@known-miss RL004
+	cash.Value -= price --@expect RL004
 	giveItem(player, itemName)
 end)
 
@@ -43,7 +43,7 @@ R.Sell1.OnServerEvent:Connect(function(player, amount)
 	if Cooldown.active(player) then return end
 	if typeof(amount) ~= "number" or not math.isfinite(amount) then return end
 	if amount > 100 then return end
-	player.leaderstats.Cash.Value -= amount * 5 --@known-miss RL004
+	player.leaderstats.Cash.Value -= amount * 5 --@expect RL004
 end)
 
 -- `<= 0` rejected: fine.
@@ -62,7 +62,7 @@ R.DestroyBows.OnServerEvent:Connect(function(player, list)
 	for _, v in list do
 		if type(v) ~= "table" or type(v.amount) ~= "number" then return end
 		if bows[v.id] == nil or v.amount > bows[v.id] then return end
-		bows[v.id] = bows[v.id] - v.amount --@known-miss RL004
+		bows[v.id] = bows[v.id] - v.amount --@expect RL004
 	end
 end)
 

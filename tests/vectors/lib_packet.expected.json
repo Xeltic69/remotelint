@@ -34,13 +34,6 @@
       "line": 31,
       "param": "amount",
       "rule": "RL004"
-    },
-    {
-      "column": 36,
-      "level": "warning",
-      "line": 31,
-      "param": "amount",
-      "rule": "RL001"
     }
   ],
   "handlers": 5,

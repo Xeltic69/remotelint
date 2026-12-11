@@ -4,7 +4,7 @@ local R = game.ReplicatedStorage.Remotes
 
 -- Cluster D: the function-declaration form of OnServerInvoke.
 local getgun = game.ReplicatedStorage.GetGun
-function getgun.OnServerInvoke(p, gun) --@known-miss RL005
+function getgun.OnServerInvoke(p, gun) --@expect RL005
 	local model = game.ServerStorage.GunModels[gun]:Clone()
 	model.Parent = p.PlayerGui
 	return model
@@ -16,25 +16,26 @@ local joined = {}
 R.Streak.OnServerEvent:Connect(function(player, minutes)
 	if typeof(minutes) ~= "number" then return end
 	local reward = Rewards[minutes]
-	if typeof(reward) == "number" and os.time() - joined[player] >= minutes * 60 then --@known-fp RL002
+	if typeof(reward) == "number" and os.time() - joined[player] >= minutes * 60 then
 		player.leaderstats.Water.Value += reward
 	end
 end)
 
--- A number that reaches a stat still needs the NaN check.
+-- A number that reaches a stat still needs the NaN check (reported at its
+-- first numeric use, where NaN passes the range check).
 R.Nan.OnServerEvent:Connect(function(player, amount)
 	if Cooldown.active(player) then return end
-	if typeof(amount) ~= "number" or amount <= 0 then return end --@known-fp RL002
-	player.leaderstats.Cash.Value -= amount --@known-miss RL002
+	if typeof(amount) ~= "number" or amount <= 0 then return end --@expect RL002
+	player.leaderstats.Cash.Value -= amount
 end)
 
 -- M7 (p05, q06): kick any player.
 R.AdminKick.OnServerEvent:Connect(function(player, target)
-	target:Kick("bye") --@known-miss RL003 --@known-fp RL001
+	target:Kick("bye") --@expect RL003
 end)
 R.AdminKick2.OnServerEvent:Connect(function(player, target)
 	if typeof(target) ~= "Instance" or not target:IsA("Player") then return end
-	target:Kick() --@known-miss RL003
+	target:Kick() --@expect RL003
 end)
 
 -- With an admin check: fine.
@@ -47,7 +48,7 @@ end)
 -- Teleport another player.
 R.Summon.OnServerEvent:Connect(function(player, target)
 	if typeof(target) ~= "Instance" or not target:IsA("Player") then return end
-	TeleportService:TeleportAsync(game.PlaceId, { target }) --@known-miss RL003
+	TeleportService:TeleportAsync(game.PlaceId, { target }) --@expect RL003
 end)
 
 -- Teleporting the sender: fine.

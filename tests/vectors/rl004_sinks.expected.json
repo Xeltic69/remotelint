@@ -9,6 +9,13 @@
     },
     {
       "column": 10,
+      "level": "warning",
+      "line": 13,
+      "param": "humanoid",
+      "rule": "RL003"
+    },
+    {
+      "column": 10,
       "level": "error",
       "line": 13,
       "param": "damage",
@@ -43,13 +50,6 @@
       "rule": "RL004"
     },
     {
-      "column": 36,
-      "level": "warning",
-      "line": 22,
-      "param": "coins",
-      "rule": "RL001"
-    },
-    {
       "column": 1,
       "level": "note",
       "line": 25,
@@ -60,14 +60,14 @@
       "column": 7,
       "level": "warning",
       "line": 26,
-      "param": "key",
+      "param": "data",
       "rule": "RL004"
     },
     {
       "column": 7,
       "level": "warning",
       "line": 26,
-      "param": "data",
+      "param": "key",
       "rule": "RL004"
     },
     {

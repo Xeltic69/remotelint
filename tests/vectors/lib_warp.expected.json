@@ -15,22 +15,15 @@
       "rule": "RL004"
     },
     {
-      "column": 36,
-      "level": "warning",
-      "line": 8,
-      "param": "amount",
-      "rule": "RL001"
-    },
-    {
       "column": 8,
-      "level": "warning",
+      "level": "note",
       "line": 13,
       "param": "item",
       "rule": "RL001"
     },
     {
       "column": 8,
-      "level": "warning",
+      "level": "note",
       "line": 17,
       "param": "message",
       "rule": "RL001"
@@ -50,13 +43,6 @@
       "rule": "RL004"
     },
     {
-      "column": 36,
-      "level": "warning",
-      "line": 22,
-      "param": "amount",
-      "rule": "RL001"
-    },
-    {
       "column": 1,
       "level": "note",
       "line": 25,
@@ -69,13 +55,6 @@
       "line": 26,
       "param": "amount",
       "rule": "RL004"
-    },
-    {
-      "column": 36,
-      "level": "warning",
-      "line": 26,
-      "param": "amount",
-      "rule": "RL001"
     }
   ],
   "handlers": 5,

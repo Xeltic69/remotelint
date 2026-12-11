@@ -68,17 +68,15 @@ fn wrapper_with_plain_name_argument_is_not_a_schema() {
         "guard(onBuy, 1)",
         "onBuy",
     ] {
+        // Not a schema: the unvalidated amount still reaches the stat (RL001
+        // on the same line is folded into RL004 since 0.7.0).
         let f = findings(&format!("{BUY}R.Buy.OnServerEvent:Connect({call})"));
-        assert!(has(&f, "RL001", "amount"), "{call}: {f:?}");
         assert!(has(&f, "RL004", "amount"), "{call}: {f:?}");
     }
     let f = findings(
         "R.Buy.OnServerEvent:Connect(RateLimit.wrap(function(player, item, amount) player.leaderstats.Coins.Value -= amount end, cooldown))",
     );
-    assert!(
-        has(&f, "RL001", "amount") && has(&f, "RL004", "amount"),
-        "{f:?}"
-    );
+    assert!(has(&f, "RL004", "amount"), "{f:?}");
 }
 
 #[test]

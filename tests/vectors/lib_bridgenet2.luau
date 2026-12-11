@@ -9,8 +9,8 @@ local Bridges = {
 	Shared = BridgeNet2.ReferenceBridge("Shared"),
 }
 
--- RL001: `content` indexed without a type check. RL004 into currency. RL005:
--- the increment has no rate limit (field flow `content.amount`, since 0.6.2).
+-- RL004 into currency (RL001 on the same line is folded into it). RL005: the
+-- increment has no rate limit (field flow `content.amount`, since 0.6.2).
 BuyBridge:Connect(function(player, content)
 	player.leaderstats.Coins.Value += content.amount
 end)

@@ -41,14 +41,6 @@
       "line": 2,
       "param": "amount",
       "rule": "RL004"
-    },
-    {
-      "column": 38,
-      "instance": "StarterPlayer.StarterCharacterScripts.Regen",
-      "level": "warning",
-      "line": 2,
-      "param": "amount",
-      "rule": "RL001"
     }
   ],
   "handlers": 2,

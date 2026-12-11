@@ -8,7 +8,7 @@ R.Claim.OnServerEvent:Connect(function(player) --@expect RL005
 end)
 
 -- 1a. Per-player attribute flag, set after a membership check: bounded.
-R.StartRange.OnServerEvent:Connect(function(player, range) --@known-fp RL005
+R.StartRange.OnServerEvent:Connect(function(player, range)
 	if player:GetAttribute("ActiveRange") then return end
 	if table.find(player:GetAttribute("Unlocked") or {}, range) == nil then return end
 	player:SetAttribute("ActiveRange", range)
@@ -17,7 +17,7 @@ R.StartRange.OnServerEvent:Connect(function(player, range) --@known-fp RL005
 end)
 
 -- 1a through an attribute helper module: bounded.
-R.StartRange2.OnServerEvent:Connect(function(player, range) --@known-fp RL005
+R.StartRange2.OnServerEvent:Connect(function(player, range)
 	if AttributeUtils.GetAttribute(player, "ActiveRange") then
 		warn("already in a range")
 		return
@@ -33,7 +33,7 @@ R.StartRange3.OnServerEvent:Connect(function(player) --@expect RL005
 end)
 
 -- 1b. Per-object `.Value` flag: each object is collected once.
-R.Collect.OnServerEvent:Connect(function(player, name) --@known-fp RL005
+R.Collect.OnServerEvent:Connect(function(player, name)
 	if type(name) ~= "string" then return end
 	local item = workspace.Collect:FindFirstChild(name)
 	if not item or item.Collected.Value then return end
@@ -43,7 +43,7 @@ end)
 
 -- 1b through a local copy, set through the same lookup and reset after a
 -- wait (a per-object cooldown): bounded.
-R.Collect2.OnServerEvent:Connect(function(player, name) --@known-fp RL005
+R.Collect2.OnServerEvent:Connect(function(player, name)
 	if type(name) ~= "string" then return end
 	local item = workspace.Collect:FindFirstChild(name)
 	if not item then return end
@@ -84,7 +84,7 @@ R.Collect5.OnServerEvent:Connect(function(player, name) --@expect RL005
 end)
 
 -- 1c. "Already a member" check, then the sender is inserted: bounded.
-R.JoinLobby.OnServerInvoke = function(player, unique) --@known-fp RL005
+R.JoinLobby.OnServerInvoke = function(player, unique)
 	local lobby = findLobbyByUnique(unique)
 	if not lobby or #lobby.Players == 4 or getPlayerLobby(player) then return end
 	table.insert(lobby.Players, player)
@@ -100,7 +100,7 @@ R.JoinLobby2.OnServerInvoke = function(player, unique) --@expect RL005
 end
 
 -- One-shot persistent flag on a failure path (nested branch).
-R.CreateLobby.OnServerInvoke = function(player, info) --@known-fp RL005
+R.CreateLobby.OnServerInvoke = function(player, info)
 	local ok = validateLobby(info)
 	if not ok then
 		local fails = Data.GetPlayerData(player, "Fails")
@@ -114,7 +114,7 @@ R.CreateLobby.OnServerInvoke = function(player, info) --@known-fp RL005
 end
 
 -- State object `:get()` flag, then `:set(true)`: each target once.
-R.Kill.OnServerEvent:Connect(function(player, target) --@known-fp RL005
+R.Kill.OnServerEvent:Connect(function(player, target)
 	if typeof(target) ~= "Instance" or not target:IsA("Player") or target == player then return end
 	local victim = States[target]
 	if victim.beingKilled:get() then return end
@@ -123,7 +123,7 @@ R.Kill.OnServerEvent:Connect(function(player, target) --@known-fp RL005
 end)
 
 -- M14: a time call that is only logged is no rate limit.
-R.Spawn.OnServerEvent:Connect(function(player) --@known-miss RL005
+R.Spawn.OnServerEvent:Connect(function(player) --@expect RL005
 	print("spawn at", os.clock())
 	Instance.new("Part").Parent = workspace
 end)

@@ -10,7 +10,7 @@ R.Hit1.OnServerEvent:Connect(function(player, hum)
 	local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
 	local troot = hum.Parent:FindFirstChild("HumanoidRootPart")
 	if not root or not troot or (root.Position - troot.Position).Magnitude > 10 then return end
-	hum:TakeDamage(20) --@known-fp RL003
+	hum:TakeDamage(20)
 end)
 
 -- M6 (p09): excluding the sender's own character is no hit check.
@@ -18,7 +18,7 @@ R.Hit2.OnServerEvent:Connect(function(player, hum)
 	if Cooldown.active(player) then return end
 	if typeof(hum) ~= "Instance" or not hum:IsA("Humanoid") then return end
 	if hum.Parent == player.Character then return end
-	hum:TakeDamage(20) --@known-miss RL003
+	hum:TakeDamage(20) --@expect RL003
 end)
 
 -- M6 (r02): a team check is no hit check either.
@@ -27,14 +27,14 @@ R.Hit3.OnServerEvent:Connect(function(player, hum)
 	if typeof(hum) ~= "Instance" or not hum:IsA("Humanoid") then return end
 	local tp = Players:GetPlayerFromCharacter(hum.Parent)
 	if tp and tp.Team == player.Team then return end
-	hum:TakeDamage(20) --@known-miss RL003
+	hum:TakeDamage(20) --@expect RL003
 end)
 
 -- Any NPC in the folder, from anywhere (kill aura).
 R.Hit4.OnServerEvent:Connect(function(player, hum)
 	if Cooldown.active(player) then return end
 	if typeof(hum) ~= "Instance" or not hum:IsDescendantOf(workspace.Enemies) then return end
-	hum:TakeDamage(10) --@known-miss RL003
+	hum:TakeDamage(10) --@expect RL003
 end)
 
 -- q05: kill any player.
@@ -47,7 +47,7 @@ end)
 -- M10 (p10): two client values compared prove nothing.
 R.Drop.OnServerEvent:Connect(function(player, tool, name)
 	if tool.Name ~= name then return end
-	tool:Destroy() --@known-miss RL003
+	tool:Destroy() --@expect RL003
 end)
 
 -- p21: owner attribute compared with the sender: fine.

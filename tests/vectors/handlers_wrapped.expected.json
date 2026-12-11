@@ -2,21 +2,21 @@
   "findings": [
     {
       "column": 9,
-      "level": "warning",
+      "level": "note",
       "line": 6,
       "param": "item",
       "rule": "RL001"
     },
     {
       "column": 9,
-      "level": "warning",
+      "level": "note",
       "line": 16,
       "param": "item",
       "rule": "RL001"
     },
     {
       "column": 9,
-      "level": "warning",
+      "level": "note",
       "line": 28,
       "param": "slot",
       "rule": "RL001"
@@ -43,39 +43,11 @@
       "rule": "RL004"
     },
     {
-      "column": 36,
-      "level": "warning",
-      "line": 38,
-      "param": "amount",
-      "rule": "RL001"
-    },
-    {
-      "column": 36,
-      "level": "warning",
-      "line": 38,
-      "param": "amount",
-      "rule": "RL001"
-    },
-    {
-      "column": 36,
-      "level": "warning",
-      "line": 38,
-      "param": "amount",
-      "rule": "RL001"
-    },
-    {
       "column": 2,
       "level": "warning",
       "line": 44,
       "param": "amount",
       "rule": "RL004"
-    },
-    {
-      "column": 36,
-      "level": "warning",
-      "line": 44,
-      "param": "amount",
-      "rule": "RL001"
     }
   ],
   "handlers": 10,
