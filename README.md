@@ -16,7 +16,18 @@ handlers without a rate limit, and `InvokeClient` on the server. It is one
 small binary: no Studio plugin, nothing runs inside your game, and it works
 in CI.
 
-## Quick start
+## Getting started in 2 minutes
+
+**No terminal?** Download `remotelint-gui-<version>-win-x64.zip` (or the Mac
+or Linux one) from the
+[latest release](https://github.com/Xeltic69/remotelint/releases/latest),
+unzip it, start `remotelint-gui.exe`, and drop your place file onto the
+window (Studio: *File > Save to File As...*, `.rbxl`). Click a finding to see
+the code, how to fix it, and a *Copy ignore comment* button for findings
+that are wrong. Nothing is uploaded and nothing runs inside your game. More:
+[Desktop app](#desktop-app).
+
+**With a terminal:**
 
 **1. Install** with [Rokit](https://github.com/rojo-rbx/rokit), run in your project folder:
 
@@ -27,8 +38,8 @@ rokit add Xeltic69/remotelint
 No Rokit? Download the zip for your system from the
 [latest release](https://github.com/Xeltic69/remotelint/releases/latest)
 (Windows, macOS, Linux), unzip it and run `remotelint` (`remotelint.exe`)
-from a terminal. More options: [Install](#install). Prefer windows and
-buttons to a terminal? Use the [desktop app](#desktop-app).
+from a terminal, or drag a place file onto `remotelint.exe` (the window
+stays open until you press Enter). More options: [Install](#install).
 
 **2. Scan** a place file (Studio: *File > Save to File As...*, `.rbxl` or
 `.rbxlx`) or a Rojo project:
@@ -37,6 +48,7 @@ buttons to a terminal? Use the [desktop app](#desktop-app).
 remotelint MyGame.rbxl      # a place or model file, no Rojo needed
 remotelint                  # a Rojo project: run it next to default.project.json
 remotelint --explain RL002  # what a rule means and how to fix it, with Luau code
+remotelint --init           # write a commented remotelint.toml to edit
 ```
 
 Place files, `--explain` and the desktop app need 0.7.0 or later (0.4.1
@@ -55,6 +67,8 @@ How to fix:
   RL003 instance-without-ownership   check that the Instance belongs to the sender, e.g. `if not tool:IsDescendantOf(player.Character) then return end`
   RL005 missing-rate-limit           keep a per-player timestamp and return early when the last call was too recent (`os.clock()`)
   Examples: `remotelint --explain RL002` or https://github.com/Xeltic69/remotelint/blob/main/docs/rules/RL002.md
+  Your own check or rate-limit function is not recognised? List it under `validators / rate_limiters` in remotelint.toml (`remotelint --init` writes one).
+  A wrong finding? Put `-- remotelint-ignore: RL002` (the rule ID) on the line above it.
 
 3 findings in 1 script (2 warnings, 1 note)
 Scanned 2 scripts: 3 server handlers analysed, 1 client script skipped
@@ -76,7 +90,9 @@ Client/server folders from Rojo project: default.project.json
 * LocalScripts and client folders are skipped: exploiters control the
   client anyway, so only server code is checked.
 * A wrong finding? Add `-- remotelint-ignore: RL005` above the line, or see
-  [Suppression and configuration](#suppression-and-configuration).
+  [Suppression and configuration](#suppression-and-configuration). Your
+  own validator or rate limiter is not recognised? `remotelint --init`
+  writes a `remotelint.toml` to list it in.
 
 ## How accurate is it?
 
@@ -201,10 +217,13 @@ What you see:
   remote and client argument, the code around the line (highlighted), the
   rule's fix hint and the full rule explanation (the same text as
   `remotelint --explain`). *Copy* puts the finding on the clipboard as a
-  text line.
+  text line. *Open file* (Rojo and Luau sources) opens the script in the
+  program your system uses for `.luau` files. *Copy ignore comment* copies
+  `-- remotelint-ignore: <rule> -- reason why this is safe` and says which
+  line of which script to paste it above.
 - **Not analysed** tab: files and scripts that could not be parsed or read,
   with the reason. A *Warnings* tab appears when a Rojo project could not be
-  used.
+  used or a `remotelint-ignore` comment was not understood.
 - *Export JSON…* and *Export SARIF…* save the full report, byte for byte
   what `remotelint --format json|sarif` writes when run in the scanned
   folder (the file's folder for a file): paths are relative to that folder,
@@ -237,7 +256,12 @@ remotelint MyGame.rbxl          # a Studio place file, no Rojo needed
 remotelint src -f sarif -o remotelint.sarif
 remotelint --list-rules
 remotelint --explain missing-rate-limit
+remotelint --init               # write a commented remotelint.toml
 ```
+
+Started by double-clicking `remotelint.exe` in Explorer, it prints how to use
+it and waits for Enter instead of closing at once; a place file dropped onto
+the exe is scanned and the window stays open until Enter.
 
 Exit codes: `0` no findings at or above `--fail-on` (default `note`, i.e. any
 finding), `1` findings or files that could not be analysed, `2` usage/config/I-O
@@ -359,7 +383,23 @@ print(slot.Name)
 ```
 
 A line comment applies to its own line and the next line; without a rule list
-it suppresses all rules there.
+it suppresses all rules there. Text after the rule list is a reason for the
+next reader:
+
+```lua
+-- remotelint-ignore: RL005 -- fired once per round by the server's own timer
+```
+
+A comment that names an unknown rule (`RL05`) suppresses nothing and is
+reported as a warning (`warning: Shop.server.luau:12: suppression comment:
+unknown rule ...`), so a typo never hides a real finding. A missing colon
+(`-- remotelint-ignore RL005`) is read as the rule list and also warned
+about. In a place file, add the comment in Studio and save the file again.
+In the desktop app, *Copy ignore comment* in the detail pane copies the
+exact comment and says which line to paste it above.
+
+`remotelint --init` writes a commented `remotelint.toml` with every option
+(it never overwrites an existing file).
 
 `remotelint.toml` (current directory, or `--config <file>`), see
 [`examples/remotelint.toml`](examples/remotelint.toml):

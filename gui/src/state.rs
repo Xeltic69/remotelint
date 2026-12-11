@@ -465,6 +465,37 @@ pub fn finding_text(f: &Finding) -> String {
     s
 }
 
+/// The inline comment that suppresses this finding's rule. Paste it on the
+/// line above the reported line (or at the end of that line).
+pub fn ignore_comment(f: &Finding) -> String {
+    format!(
+        "-- remotelint-ignore: {} -- reason why this is safe",
+        f.rule_id
+    )
+}
+
+/// Where to paste [`ignore_comment`]: the script and the line.
+pub fn ignore_hint(f: &Finding) -> String {
+    let script = match &f.instance {
+        Some(instance) => format!("script `{instance}` in Studio"),
+        None => format!("`{}`", f.path),
+    };
+    format!(
+        "Paste it on the line above line {} of {script}, then scan again.",
+        f.line
+    )
+}
+
+/// The Luau file on disk that a finding points at, for "Open file". `None`
+/// for scripts inside a place or model file (they are edited in Studio).
+pub fn openable_source(f: &Finding, base: &Path) -> Option<PathBuf> {
+    if f.instance.is_some() {
+        return None;
+    }
+    let file = base.join(&f.path);
+    file.is_file().then_some(file)
+}
+
 /// Export formats; the text is byte-for-byte what
 /// `remotelint --format json|sarif` writes for the same report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -512,6 +543,21 @@ pub fn export_file_name(target: &Path, format: ExportFormat) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignore_comment_is_understood_by_the_suppression_parser() {
+        let mut f = finding("RL005", Level::Note, "src/Shop.server.luau", 8, "m");
+        let comment = ignore_comment(&f);
+        let src = format!("{comment}\nfoo()\n");
+        let sup = remotelint::suppress::Suppressions::parse(&src);
+        assert!(sup.is_suppressed("RL005", 2));
+        assert!(!sup.is_suppressed("RL004", 2));
+        assert!(sup.problems().is_empty(), "{:?}", sup.problems());
+        assert!(ignore_hint(&f).contains("line 8 of `src/Shop.server.luau`"));
+        f.instance = Some("ServerScriptService.Shop".into());
+        assert!(ignore_hint(&f).contains("script `ServerScriptService.Shop` in Studio"));
+        assert_eq!(openable_source(&f, Path::new(".")), None);
+    }
 
     fn finding(rule: &str, level: Level, path: &str, line: usize, msg: &str) -> Finding {
         let r = find_rule(rule).unwrap();

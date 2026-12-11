@@ -3,8 +3,8 @@
 
 use crate::state::{
     ExportFormat, Filter, OPEN_EXTENSIONS, Settings, Sort, SortColumn, dropped_target, export,
-    export_file_name, finding_text, is_openable_file, location, plan_scan, rule_counts, snippet,
-    source_of, summary, visible_rows,
+    export_file_name, finding_text, ignore_comment, ignore_hint, is_openable_file, location,
+    openable_source, plan_scan, rule_counts, snippet, source_of, summary, visible_rows,
 };
 use crate::worker::{Decoder, Outcome, ScanJob, ScanResult};
 use eframe::egui::{
@@ -490,6 +490,23 @@ impl RemotelintApp {
         if findings.is_empty() {
             ui.add_space(20.0);
             ui.label(RichText::new("No findings.").size(18.0));
+            let r = &result.report;
+            if r.handlers == 0 && r.unresolved_handlers == 0 && r.parse_failures.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        "No OnServerEvent or OnServerInvoke handler was found. Open the place file or folder that contains your server scripts; LocalScripts and client folders are skipped unless \"Include client scripts\" is on.",
+                    )
+                    .wrap(),
+                );
+            } else {
+                ui.add(
+                    egui::Label::new(format!(
+                        "remotelint checked {} and saw nothing to report. It only reads handler code: it cannot see checks done in other modules it could not follow, or problems outside remotes.",
+                        plural(r.handlers, "server handler")
+                    ))
+                    .wrap(),
+                );
+            }
             if !result.report.parse_failures.is_empty() {
                 ui.label("Some files could not be analysed: see the \"Not analysed\" tab.");
             }
@@ -609,12 +626,25 @@ impl RemotelintApp {
             self.source = Some((i, source_of(f, &result.base, &result.sources)));
         }
         let source = self.source.as_ref().map(|(_, s)| s);
+        let open = openable_source(f, &result.base);
+        let mut open_error = None;
         egui::ScrollArea::vertical()
             .id_salt("detail")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                finding_detail(ui, ctx, f, source);
+                open_error = finding_detail(ui, ctx, f, source, open.as_deref());
             });
+        if let Some(e) = open_error {
+            self.notify(e, true);
+        }
+    }
+}
+
+fn plural(n: usize, what: &str) -> String {
+    if n == 1 {
+        format!("1 {what}")
+    } else {
+        format!("{n} {what}s")
     }
 }
 
@@ -648,6 +678,11 @@ fn empty_state(ui: &mut Ui, busy: bool) {
             "Place and model files saved from Studio (.rbxl, .rbxlx, .rbxm, .rbxmx), Luau scripts (.luau, .lua), or a folder.",
         );
         ui.label("Or use \"Open file…\" / \"Open folder…\" above.");
+        ui.add_space(16.0);
+        ui.label(RichText::new("Getting started").strong());
+        ui.label("1. In Studio: File > Save to File As… and save the game as a .rbxl file.");
+        ui.label("2. Drop that file here. Nothing is uploaded and nothing runs inside your game.");
+        ui.label("3. Click a finding to see the code, how to fix it, and how to hide it if it is wrong.");
         ui.add_space(16.0);
         ui.label(
             RichText::new(
@@ -702,7 +737,9 @@ fn finding_detail(
     ctx: &egui::Context,
     f: &Finding,
     source: Option<&Result<String, String>>,
-) {
+    open: Option<&Path>,
+) -> Option<String> {
+    let mut open_error = None;
     let rule = find_rule(&f.rule_id);
     ui.horizontal_wrapped(|ui| {
         ui.label(
@@ -753,6 +790,15 @@ fn finding_detail(
         {
             ctx.copy_text(finding_text(f));
         }
+        if let Some(path) = open
+            && ui
+                .button("Open file")
+                .on_hover_text("Open the script in the program your system uses for .luau files")
+                .clicked()
+            && let Err(e) = open_in_default_app(path)
+        {
+            open_error = Some(e);
+        }
         if let Some(rule) = rule {
             ui.hyperlink_to("Rule page online", rule.help_uri());
         }
@@ -799,17 +845,59 @@ fn finding_detail(
         None => {}
     }
     let Some(rule) = rule else {
-        return;
+        return open_error;
     };
     ui.add_space(6.0);
     ui.strong("How to fix");
     ui.add(egui::Label::new(rule.fix).wrap());
+    ui.add_space(6.0);
+    ui.strong("Not a real problem here?");
+    ui.horizontal_wrapped(|ui| {
+        let comment = ignore_comment(f);
+        ui.label(RichText::new(&comment).monospace());
+        if ui
+            .button("Copy ignore comment")
+            .on_hover_text("Copy the comment that hides this rule on this line")
+            .clicked()
+        {
+            ctx.copy_text(comment);
+        }
+    });
+    ui.add(egui::Label::new(RichText::new(ignore_hint(f)).weak()).wrap());
     ui.add_space(6.0);
     egui::CollapsingHeader::new("Rule explanation (remotelint --explain)")
         .default_open(true)
         .show(ui, |ui| {
             ui.add(egui::Label::new(RichText::new(rule.explain()).monospace()).wrap());
         });
+    open_error
+}
+
+/// Open a file with the program the system associates with it.
+fn open_in_default_app(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    let mut cmd = {
+        // `explorer <file>` opens the file with its associated program (and
+        // asks for one if there is none) without a console window.
+        let mut c = std::process::Command::new("explorer");
+        c.arg(path);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))
 }
 
 /// Darken the window and show a hint while files are dragged over it.

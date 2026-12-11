@@ -110,6 +110,27 @@ fn text(report: &Report, st: &Styles) -> String {
             fired[0].help_uri(),
             st.reset
         ));
+        let own_helpers = match (
+            fired
+                .iter()
+                .any(|r| matches!(r.id, "RL001" | "RL002" | "RL003")),
+            fired.iter().any(|r| r.id == "RL005"),
+        ) {
+            (true, true) => Some("validators / rate_limiters"),
+            (true, false) => Some("validators"),
+            (false, true) => Some("rate_limiters"),
+            (false, false) => None,
+        };
+        if let Some(keys) = own_helpers {
+            s.push_str(&format!(
+                "  {}Your own check or rate-limit function is not recognised? List it under `{keys}` in remotelint.toml (`remotelint --init` writes one).{}\n",
+                st.dim, st.reset
+            ));
+        }
+        s.push_str(&format!(
+            "  {}A wrong finding? Put `-- remotelint-ignore: {}` (the rule ID) on the line above it.{}\n",
+            st.dim, fired[0].id, st.reset
+        ));
     }
     let files_with_findings = report
         .findings

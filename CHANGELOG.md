@@ -29,6 +29,28 @@ New since 0.4.1, in short:
   findings labelled false positive by hand went from 9 to 0, and the
   scanner finds bugs it missed before.
 
+### Usability changes in 0.7.0
+
+- **Suppression typos are reported:** `-- remotelint-ignore: RL05` (unknown
+  rule) used to hide every rule on the line; it now suppresses nothing and
+  prints `warning: <file>:<line>: suppression comment: unknown rule ...`.
+  A missing colon (`-- remotelint-ignore RL005`) is read as the rule list
+  and warned about. Text after the list (`-- reason`) is a free-form reason.
+  The warnings also appear in the JSON `warnings` array and in the desktop
+  app's *Warnings* tab.
+- **`remotelint --init`** writes a commented `remotelint.toml` with every
+  option (never overwrites).
+- **Double-clicked `remotelint.exe`** (Windows) prints how to use it and
+  waits for Enter instead of closing at once; a place file dropped onto the
+  exe is scanned and the window stays open.
+- **Text report:** the *How to fix* block also says how to suppress a wrong
+  finding and, for RL001-RL003 and RL005, where to list your own validator
+  or rate limiter.
+- **Desktop app:** *Copy ignore comment* (the exact comment and the line to
+  paste it above), *Open file* for Luau sources, a three-step *Getting
+  started* on the start screen, and a "no findings" text that says what was
+  checked (or that no handler was found).
+
 ### Detection changes in 0.7.0
 
 - **RL001 (unvalidated argument):** a type check only counts when it comes

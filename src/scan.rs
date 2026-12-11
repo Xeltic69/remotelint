@@ -326,6 +326,11 @@ fn lint_place(
             _ => {}
         }
         report.files_scanned += 1;
+        suppression_warnings(
+            &script.source,
+            &crate::output::located(shown, Some(&instance)),
+            report,
+        );
         match lint_source(&script.source, shown, cfg) {
             Ok(r) => {
                 report.handlers += r.handlers;
@@ -352,6 +357,20 @@ fn lint_place(
                 report.parse_failures.push(e);
             }
         }
+    }
+}
+
+/// Adds a warning for every malformed `remotelint-ignore` comment, so that a
+/// typo in a rule ID is visible instead of silently suppressing nothing.
+fn suppression_warnings(source: &str, shown: &str, report: &mut Report) {
+    if !source.contains("remotelint-ignore") {
+        return;
+    }
+    for p in crate::suppress::Suppressions::parse(source).problems() {
+        report.warnings.push(format!(
+            "{shown}:{}: suppression comment: {}",
+            p.line, p.message
+        ));
     }
 }
 
@@ -494,6 +513,7 @@ pub fn lint_roots_with_progress(
                 }
             };
             report.files_scanned += 1;
+            suppression_warnings(&source, &shown, &mut report);
             match lint_source(&source, &shown, cfg) {
                 Ok(FileReport {
                     findings,

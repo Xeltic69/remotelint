@@ -97,6 +97,11 @@ struct Cli {
     #[arg(long, value_name = "RULE")]
     explain: Option<String>,
 
+    /// Write a commented remotelint.toml with every option into the current
+    /// folder (nothing is overwritten) and exit.
+    #[arg(long)]
+    init: bool,
+
     /// Colour the text report: auto (terminal only, honours NO_COLOR),
     /// always or never.
     #[arg(long, value_enum, default_value_t = ColorWhen::Auto)]
@@ -125,7 +130,64 @@ fn decode_command(file: &Path) -> ExitCode {
     }
 }
 
+/// Commented starter config written by `--init`. Every option is commented
+/// out, so the file changes nothing until an option is enabled.
+const INIT_CONFIG: &str = r#"# remotelint.toml: settings for remotelint (https://github.com/Xeltic69/remotelint).
+# remotelint reads this file from the folder you run it in (or --config <file>).
+# Every option below is commented out; remove the leading `#` to use one.
+
+# Your own check functions. A call to one of them counts as full validation of
+# the client arguments passed to it (silences RL001/RL002/RL003 for them).
+# Use the full name ("Guard.number") or a bare function name ("isValidItem").
+# validators = ["Guard.number", "isValidItem"]
+
+# Your own rate limiter or debounce functions. Any call inside a handler
+# silences RL005 for that handler.
+# rate_limiters = ["RateLimiter.consume", "checkCooldown"]
+
+# Globs (relative to the scanned folder) to skip.
+# exclude = ["**/Vendor/**", "**/*.spec.luau"]
+
+# Extra folder names that only hold client code (skipped like LocalScripts).
+# client_dirs = ["UI"]
+
+# Also scan client folders and LocalScripts.
+# include_client = false
+
+# Rojo project file used to tell client from server folders (default:
+# default.project.json in the scanned folder or its parents).
+# rojo_project = "place.project.json"
+# ignore_rojo_project = false
+
+# Rule levels: off / note / warning / error (rule IDs or names).
+# [rules]
+# RL005 = "off"
+# client-value-to-sink = "error"
+
+# A single wrong finding is better hidden in the code, on the line above it:
+#   -- remotelint-ignore: RL005 -- the remote is fired once per round
+"#;
+
+fn init_config() -> Result<(), String> {
+    let path = Path::new(CONFIG_FILE_NAME);
+    if path.exists() {
+        return Err(format!(
+            "{CONFIG_FILE_NAME} already exists here; it was not changed"
+        ));
+    }
+    std::fs::write(path, INIT_CONFIG)
+        .map_err(|e| format!("cannot write {CONFIG_FILE_NAME}: {e}"))?;
+    println!(
+        "Wrote {CONFIG_FILE_NAME} (every option is commented out). Edit it, then run remotelint again."
+    );
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<bool, String> {
+    if cli.init {
+        init_config()?;
+        return Ok(false);
+    }
     if cli.list_rules {
         for r in RULES {
             println!(
@@ -290,7 +352,65 @@ fn is_rojo_project_file(p: &Path) -> bool {
     })
 }
 
+/// True when this process owns its console window alone, i.e. it was started
+/// by double-clicking the exe (or dropping a file on it) in Explorer rather
+/// than from a terminal. Win32 `GetConsoleProcessList`
+/// (https://learn.microsoft.com/en-us/windows/console/getconsoleprocesslist)
+/// returns the number of processes attached to the console.
+#[cfg(windows)]
+fn own_console_window() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    let mut ids = [0u32; 4];
+    // SAFETY: the buffer is valid for `ids.len()` elements.
+    let n = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+    n == 1
+}
+
+#[cfg(not(windows))]
+fn own_console_window() -> bool {
+    false
+}
+
+/// Keep a console window that closes with the process open until Enter.
+fn wait_for_enter() {
+    use std::io::{BufRead, Write};
+    print!("\nPress Enter to close this window.");
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stdin().lock().read_line(&mut String::new());
+}
+
+const DOUBLE_CLICK_HELP: &str = "\
+remotelint is a command-line tool: it needs to know what to scan.
+
+  * Drag a place file (.rbxl, saved in Studio with File > Save to File As...)
+    onto remotelint.exe, or
+  * open a terminal in your project folder and run `remotelint MyGame.rbxl`
+    or `remotelint` (Rojo project), or
+  * use the desktop app remotelint-gui.exe (windows and buttons).
+
+`remotelint --help` lists every option.
+";
+
 fn main() -> ExitCode {
+    // The decoder child (`--internal-decode-place`) never waits for Enter.
+    let double_clicked =
+        own_console_window() && !std::env::args_os().any(|a| a == "--internal-decode-place");
+    if double_clicked && std::env::args_os().len() <= 1 {
+        print!("{DOUBLE_CLICK_HELP}");
+        wait_for_enter();
+        return ExitCode::from(2);
+    }
+    let code = real_main();
+    if double_clicked {
+        wait_for_enter();
+    }
+    code
+}
+
+fn real_main() -> ExitCode {
     let cli = Cli::parse();
     if let Some(file) = cli.internal_decode_place.clone() {
         // Decoder panics are caught and printed as one `error:` line (see
