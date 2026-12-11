@@ -178,21 +178,30 @@ jobs:
           name="remotelint-gui-$version-${{ matrix.platform }}.zip"
           bin="target/${{ matrix.target }}/release"
           mkdir -p dist
+          # The app bundles egui/eframe and other crates: ship our licence and
+          # a list of every compiled crate with its licence and repository.
+          cp LICENSE LICENSE.txt
+          {
+            echo "remotelint-gui $version bundles these Rust crates (name version, licence, repository):"
+            echo
+            cargo tree --locked -p remotelint-gui -e normal --target ${{ matrix.target }} --prefix none -f '{p} | {l} | {r}' | sed 's/ (\*)$//' | grep -v '^remotelint' | sort -u
+          } > THIRD-PARTY-LICENSES.txt
           case "$RUNNER_OS" in
             Windows)
-              pwsh -NoProfile -Command "Compress-Archive -Path $bin/remotelint-gui.exe -DestinationPath dist/$name"
+              pwsh -NoProfile -Command "Compress-Archive -Path $bin/remotelint-gui.exe,LICENSE.txt,THIRD-PARTY-LICENSES.txt -DestinationPath dist/$name"
               ;;
             macOS)
               # A minimal app bundle, ad-hoc signed (not notarized).
               app=bundle/remotelint.app
-              mkdir -p "$app/Contents/MacOS"
+              mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
               cp "$bin/remotelint-gui" "$app/Contents/MacOS/"
+              cp LICENSE.txt THIRD-PARTY-LICENSES.txt "$app/Contents/Resources/"
               sed "s/@VERSION@/$version/" gui/macos/Info.plist > "$app/Contents/Info.plist"
               codesign --force --deep --sign - "$app"
               ditto -c -k --keepParent "$app" "dist/$name"
               ;;
             *)
-              (cd "$bin" && zip -9 "../../../dist/$name" remotelint-gui)
+              zip -9 -j "dist/$name" "$bin/remotelint-gui" LICENSE.txt THIRD-PARTY-LICENSES.txt
               ;;
           esac
           ls -l dist
@@ -207,6 +216,8 @@ jobs:
             unzip -q dist/*.zip -d smoke
           fi
           gui=$(find smoke -type f -name 'remotelint-gui*' | head -n1)
+          find smoke -name THIRD-PARTY-LICENSES.txt | grep -q . || { echo "no THIRD-PARTY-LICENSES.txt in the zip"; exit 1; }
+          grep -F 'eframe ' $(find smoke -name THIRD-PARTY-LICENSES.txt)
           "$gui" --version | grep -F "remotelint-gui "
           "$gui" --internal-decode-place=tests/vectors/places/place_runcontext.rbxlx | grep -F '"ServerScriptService"'
       - uses: actions/upload-artifact@v4
