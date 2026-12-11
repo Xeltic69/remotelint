@@ -6,9 +6,111 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.6.2] - 2026-12-11
+## [0.7.0] - 2026-12-11
 
-First release since 0.4.1 (0.5.0 to 0.6.1 were never tagged). New since
+First release since 0.4.1 (0.5.0 to 0.6.2 were never tagged). This entry
+is self-contained; the sections of the untagged versions below have the
+details of everything except detection.
+
+New since 0.4.1, in short:
+
+- **Place and model files:** `remotelint MyGame.rbxl` scans `.rbxl`,
+  `.rbxlx`, `.rbxm` and `.rbxmx` saved from Studio, no Rojo needed;
+  findings name the instance path (`ServerScriptService.Shop.Handler`).
+- **Desktop app `remotelint-gui`** for Windows, macOS and Linux
+  (`remotelint-gui-<version>-<platform>.zip`): open or drop a place file,
+  script or project folder, filter the findings, read the code and the fix,
+  export JSON or SARIF.
+- **`--explain <RULE>`** prints what a rule means and how to fix it, with
+  Luau code and further reading.
+- **Networking libraries:** server listeners of ByteNet, Blink, Zap,
+  Packet, Red, BridgeNet2, Warp, Comm and Net are analysed as handlers.
+- **More accurate detection** (below): on 41 public game repositories the
+  findings labelled false positive by hand went from 9 to 0, and the
+  scanner finds bugs it missed before.
+
+### Detection changes in 0.7.0
+
+- **RL001 (unvalidated argument):** a type check only counts when it comes
+  before the use; `local n = item.Name` followed by
+  `if typeof(item) ~= "Instance" then return end` is reported ("before its
+  type check"). Checks inside `print`/`warn`/`error`, `tostring(x)` and the
+  message argument of `assert` no longer count. `if not typeof(x) == "T"`
+  is reported as a broken guard (`not` binds before `==`, so it never
+  rejects anything). An equality on one element (`x[1] == "sword"`) checks
+  that element only. Validator names are matched on whole words
+  (`checkAmount`, `isValidSlot`; not `checkpointReached`, `validity`). A
+  validator called on `...` (`t.tuple(...)`) validates the locals unpacked
+  from `...`. Reports where the value never leaves the handler (a wrong
+  type only makes it throw) are notes marked "low impact". RL001 is not
+  repeated when RL004 reports the same argument on the same line.
+- **RL002 (NaN/infinity):** numbers that are only compared or used as table
+  keys are no longer reported (`Rewards[day]` with a checked result).
+- **RL003 (Instance ownership):** damage to a client-chosen target
+  (`hum:TakeDamage(...)`) needs a distance or hit check; a self-exclusion
+  (`hum.Parent == player.Character`), a team check or
+  `GetPlayerFromCharacter` is not one. An ownership comparison needs one
+  side derived from the sender. `Kick`, `LoadCharacter`, `Teleport*` and
+  `BanAsync` on a client-chosen Player without an admin check are reported.
+- **RL004 (client value to sink):** client values are followed through
+  local aliases and arithmetic, fields of client tables (`data.price`),
+  loop variables over client tables, `{...}`/`select`, one level of
+  same-file helper functions and Knit `Client:X` -> `self.Server:X`. A
+  client value subtracted from player state (or multiplying a server price)
+  needs a check that rejects values <= 0; an upper bound alone lets a
+  negative amount add currency. A normalised vector (`.Unit`, `.unit`)
+  counts as bounded.
+- **RL005 (rate limit):** a state flag checked before the work and set
+  before any yielding call bounds the handler: attributes
+  (`GetAttribute`/`SetAttribute`), `.Value` flags, fields of persistent
+  tables, state objects (`:get()`/`:set(true)`) and "already a member"
+  checks followed by inserting the sender. A flag reset without a wait is a
+  re-entrancy toggle and does not count. A time call that is only logged
+  (`print(os.clock())`) is not a rate limit.
+- **Handlers:** `function remote.OnServerInvoke(player, x) ... end` (the
+  function-declaration form) is recognised.
+- **Vendored library tests:** `test`/`tests`/`spec` folders and
+  `*.spec.lua(u)`/`*.test.lua(u)` files below a library root (a folder with
+  its own `wally.toml` or `default.project.json`, or a `<name>-main` /
+  `<name>-master` download) are skipped and counted in the summary
+  ("N vendored library test scripts skipped") and in the JSON
+  `stats.files_skipped_vendored_tests`.
+- **Benchmark:** `tests/bench/*.luau` holds minimal reproductions of every
+  false-positive and missed-bug pattern found on the real-world corpus,
+  annotated with `--@expect RLxxx` / `--@known-miss RLxxx`;
+  `cargo test --test bench` prints a table and fails on any difference.
+- Rule docs (`--explain`) describe the new behaviour and link the Roblox
+  and DevForum material they are based on.
+
+### Measured (hand-labelled, one reviewer)
+
+On 41 public repositories (18 used in earlier releases, 23 new; another 11
+new ones are kept as a held-out set and were not looked at):
+
+| | Findings | True positive | Correct, low impact | False positive |
+|---|---|---|---|---|
+| 0.6.2 | 132 | 68 | 55 | 9 |
+| 0.7.0 | 159 | 85 | 74 | 0 |
+
+0.7.0 removes all 9 false positives and adds 33 findings (21 true
+positives, 12 correct but low impact). Of about 12 real bugs in handlers
+that 0.6.2 left silent (found by reading about 80 handlers), 0.7.0 reports
+4. Not covered yet: damage or currency changed through custom helper
+functions, client choices stored without an unlock check, logic bugs in
+delegated functions, relays to all clients. The 11 original repositories
+of `docs/real-world-check.md`: 46 findings, 27 true positives, 19 correct
+but low impact, 0 false positives (0.6.2: 39, 26, 11, 2).
+
+### Install
+
+`cargo install --git https://github.com/Xeltic69/remotelint --tag v0.7.0 --locked remotelint`,
+the release zips, or `uses: Xeltic69/remotelint@v0.7.0` in GitHub Actions.
+Place files, `--explain` and the desktop app need 0.7.0 (0.4.1 reads a
+place file as Luau and reports a parse error).
+
+## [0.6.2] - 2026-12-11 (not released)
+
+Never tagged or released; its changes are part of 0.7.0. New since
 0.4.1, in short (details under the versions below):
 
 - **Place and model files:** `remotelint MyGame.rbxl` scans `.rbxl`,
