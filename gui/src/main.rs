@@ -11,7 +11,9 @@ mod worker;
 
 use eframe::egui;
 use remotelint::subprocess::{DECODE_FAILED, DECODE_FLAG, decode_to_json};
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -61,6 +63,7 @@ fn main() -> ExitCode {
 fn command_line(args: &[std::ffi::OsString]) -> Option<ExitCode> {
     let first = args.first()?;
     if first == "--version" || first == "-V" {
+        attach_parent_console();
         let _ = writeln!(
             std::io::stdout(),
             "remotelint-gui {}",
@@ -68,17 +71,12 @@ fn command_line(args: &[std::ffi::OsString]) -> Option<ExitCode> {
         );
         return Some(ExitCode::SUCCESS);
     }
-    let file = first
-        .to_str()
-        .and_then(|s| s.strip_prefix(DECODE_FLAG))
-        .and_then(|s| s.strip_prefix('='));
-    let file = match file {
-        Some(f) => std::path::PathBuf::from(f),
-        None if first.as_encoded_bytes().starts_with(DECODE_FLAG.as_bytes()) => {
-            let _ = writeln!(std::io::stderr(), "error: the path is not valid Unicode");
-            return Some(ExitCode::from(DECODE_FAILED));
+    let file = match decode_arg(first)? {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "error: {e}");
+            return Some(ExitCode::from(2));
         }
-        None => return None,
     };
     // Decoder panics become one `error:` line, like the CLI.
     std::panic::set_hook(Box::new(|_| {}));
@@ -108,6 +106,75 @@ fn command_line(args: &[std::ffi::OsString]) -> Option<ExitCode> {
         });
     Some(code)
 }
+
+/// `--internal-decode-place=<file>` (as `remotelint::subprocess` passes it):
+/// `Some(Ok(file))`, for any OS path, also one that is not valid Unicode
+/// (the parent appends the raw OS string, like the CLI's clap `PathBuf`
+/// accepts). The flag without `=<file>` or with other text after it is a
+/// usage error; any other argument is `None`.
+fn decode_arg(arg: &OsStr) -> Option<Result<PathBuf, String>> {
+    let rest = strip_ascii_prefix(arg, DECODE_FLAG)?;
+    Some(match strip_ascii_prefix(&rest, "=") {
+        Some(file) if !file.is_empty() => Ok(PathBuf::from(file)),
+        _ if rest.is_empty() || rest == "=" => Err(format!("{DECODE_FLAG} needs =<file>")),
+        _ => Err(format!("unknown option: {}", arg.to_string_lossy())),
+    })
+}
+
+/// `s` without the ASCII `prefix`, working on the OS string itself so that
+/// the rest may be any path.
+fn strip_ascii_prefix(s: &OsStr, prefix: &str) -> Option<OsString> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = s.encode_wide().collect();
+        let p: Vec<u16> = prefix.encode_utf16().collect();
+        wide.strip_prefix(p.as_slice()).map(OsString::from_wide)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        s.as_bytes()
+            .strip_prefix(prefix.as_bytes())
+            .map(|b| OsString::from_vec(b.to_vec()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        s.to_str()?.strip_prefix(prefix).map(OsString::from)
+    }
+}
+
+/// The Windows release build is a GUI program (no console window), so
+/// `remotelint-gui --version` typed in cmd or PowerShell had no stdout and
+/// printed nothing. Without a redirected stdout, attach to the console of
+/// the parent process so that the line appears there; a pipe or file is
+/// used as before. Win32: `GetStdHandle`
+/// (https://learn.microsoft.com/en-us/windows/console/getstdhandle, NULL
+/// when the program has no standard handles) and `AttachConsole` with
+/// `ATTACH_PARENT_PROCESS`
+/// (https://learn.microsoft.com/en-us/windows/console/attachconsole).
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(std_handle: u32) -> *mut std::ffi::c_void;
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    // SAFETY: both functions take plain integers; the returned handle is
+    // only compared, never dereferenced.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if out.is_null() || out as isize == -1 {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+/// Console programs (debug builds, other systems) already have one.
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_parent_console() {}
 
 /// The window could not be created (no graphics driver, no display): say so
 /// where a user without a terminal sees it.
@@ -182,6 +249,52 @@ mod tests {
     fn icon_is_square_rgba() {
         let i = icon();
         assert_eq!(i.rgba.len(), (i.width * i.height * 4) as usize);
+    }
+
+    #[test]
+    fn decoder_flag_parsing() {
+        assert_eq!(
+            decode_arg(OsStr::new("--internal-decode-place=a b.rbxl")),
+            Some(Ok(PathBuf::from("a b.rbxl")))
+        );
+        assert_eq!(
+            decode_arg(OsStr::new("--internal-decode-place=-x.rbxl")),
+            Some(Ok(PathBuf::from("-x.rbxl")))
+        );
+        for usage in ["--internal-decode-place", "--internal-decode-place="] {
+            let e = decode_arg(OsStr::new(usage)).unwrap().unwrap_err();
+            assert!(e.contains("needs =<file>"), "{usage}: {e}");
+        }
+        let e = decode_arg(OsStr::new("--internal-decode-placeX"))
+            .unwrap()
+            .unwrap_err();
+        assert!(e.starts_with("unknown option"), "{e}");
+        assert_eq!(decode_arg(OsStr::new("MyGame.rbxl")), None);
+        assert_eq!(
+            command_line(&["--internal-decode-place".into()]),
+            Some(ExitCode::from(2))
+        );
+    }
+
+    /// A place file whose path is not valid Unicode is decoded (the parent
+    /// passes the raw OS string), not refused as before.
+    #[test]
+    fn decoder_flag_accepts_non_unicode_paths() {
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::ffi::OsStringExt;
+            // An unpaired surrogate: a valid Windows file name, not Unicode.
+            OsString::from_wide(&[0x61, 0xD800, 0x2E, 0x72, 0x62, 0x78, 0x6C])
+        };
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(b"a\xff.rbxl".to_vec())
+        };
+        assert!(file.to_str().is_none());
+        let mut arg = OsString::from("--internal-decode-place=");
+        arg.push(&file);
+        assert_eq!(decode_arg(&arg), Some(Ok(PathBuf::from(file))));
     }
 
     #[test]

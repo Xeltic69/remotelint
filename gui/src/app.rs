@@ -2,9 +2,9 @@
 //! `worker.rs`; this file only lays out widgets.
 
 use crate::state::{
-    ExportFormat, Filter, OPEN_EXTENSIONS, Settings, Sort, SortColumn, export, export_file_name,
-    finding_text, is_openable_file, location, rule_counts, snippet, source_of, summary,
-    visible_rows,
+    ExportFormat, Filter, OPEN_EXTENSIONS, Settings, Sort, SortColumn, dropped_target, export,
+    export_file_name, finding_text, is_openable_file, location, plan_scan, rule_counts, snippet,
+    source_of, summary, visible_rows,
 };
 use crate::worker::{Decoder, Outcome, ScanJob, ScanResult};
 use eframe::egui::{
@@ -80,6 +80,10 @@ impl RemotelintApp {
     /// Scan `path` (a file or folder chosen, dropped or picked from the
     /// recent list).
     pub fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        // Absolute, so that a path given by a bare name
+        // (`remotelint-gui MyGame.rbxlx`) still works from the Recent list
+        // and in the detail pane.
+        let path = std::path::absolute(&path).unwrap_or(path);
         if path.is_file() && !is_openable_file(&path) {
             self.notify(
                 format!(
@@ -89,6 +93,12 @@ impl RemotelintApp {
                 ),
                 true,
             );
+            return;
+        }
+        // A path that cannot be scanned (missing, broken remotelint.toml)
+        // leaves the current target, its result and the Recent list alone.
+        if let Err(e) = plan_scan(&path, self.settings.include_client) {
+            self.notify(format!("Cannot scan: {e}"), true);
             return;
         }
         self.settings.remember(&path);
@@ -113,7 +123,7 @@ impl RemotelintApp {
         self.notice = None;
     }
 
-    fn poll_job(&mut self) {
+    fn poll_job(&mut self, ctx: &egui::Context) {
         let Some(job) = &self.job else {
             return;
         };
@@ -132,14 +142,29 @@ impl RemotelintApp {
                     ),
                     false,
                 );
+                let stale = result.include_client != self.settings.include_client;
                 self.result = Some(result);
                 self.selected = None;
                 self.source = None;
                 self.rows_dirty = true;
                 self.tab = Tab::Findings;
+                // The result must match the checkbox: scan again if it
+                // changed while this scan ran.
+                if stale {
+                    self.start_scan(ctx);
+                }
             }
             Outcome::Cancelled => self.notify("Scan cancelled", false),
-            Outcome::Failed(e) => self.notify(format!("Scan failed: {e}"), true),
+            Outcome::Failed(e) => {
+                // Never show a result under another target's name.
+                if self.result.as_ref().map(|r| &r.target) != self.target.as_ref() {
+                    self.result = None;
+                    self.rows_dirty = true;
+                    self.selected = None;
+                    self.source = None;
+                }
+                self.notify(format!("Scan failed: {e}"), true);
+            }
         }
     }
 
@@ -165,8 +190,13 @@ impl RemotelintApp {
                 .map(|f| f.path().to_path_buf())
                 .collect()
         });
-        if let Some(first) = dropped.into_iter().find(|p| !p.as_os_str().is_empty()) {
+        if let Some((first, note)) = dropped_target(&dropped) {
             self.open(ctx, first);
+            if let Some(note) = note
+                && !self.notice.as_ref().is_some_and(|n| n.error)
+            {
+                self.notify(note, false);
+            }
         }
     }
 
@@ -196,7 +226,7 @@ impl RemotelintApp {
     /// headless test.
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        self.poll_job();
+        self.poll_job(&ctx);
         self.handle_drops(&ctx);
         self.refresh_rows();
         if let Some(n) = &self.notice
@@ -281,8 +311,13 @@ impl RemotelintApp {
             if let Some(p) = chosen {
                 self.open(ctx, p);
             }
+            // Disabled while scanning, like the other controls: the result
+            // on screen always matches the checkbox.
             if ui
-                .checkbox(&mut self.settings.include_client, "Include client scripts")
+                .add_enabled(
+                    !busy,
+                    egui::Checkbox::new(&mut self.settings.include_client, "Include client scripts"),
+                )
                 .on_hover_text("Also scan LocalScripts and client folders (--include-client)")
                 .changed()
                 && self.target.is_some()
@@ -826,7 +861,10 @@ mod tests {
 
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/rojo-game");
         app.open(&ctx, target.clone());
-        assert_eq!(app.settings.recent.first().map(PathBuf::from), Some(target));
+        assert_eq!(
+            app.settings.recent.first().map(PathBuf::from),
+            Some(std::path::absolute(&target).unwrap())
+        );
         let deadline = Instant::now() + Duration::from_secs(60);
         while app.job.is_some() && Instant::now() < deadline {
             run_frames(&mut app, &ctx, 1);
@@ -856,6 +894,56 @@ mod tests {
 
         app.tab = Tab::NotAnalysed;
         run_frames(&mut app, &ctx, 1);
+    }
+
+    fn wait_for_scan(app: &mut RemotelintApp, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while app.job.is_some() && Instant::now() < deadline {
+            run_frames(app, ctx, 1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.job.is_none(), "scan did not end");
+    }
+
+    /// Opening a folder whose remotelint.toml is broken must not show the
+    /// previous result under the new folder's name.
+    #[test]
+    fn a_target_that_cannot_be_scanned_keeps_the_previous_one() {
+        let ctx = egui::Context::default();
+        let mut app = RemotelintApp::new(Settings::default(), Decoder::InProcess);
+        let good = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/rojo-game");
+        let good = std::path::absolute(good).unwrap();
+        app.open(&ctx, good.clone());
+        wait_for_scan(&mut app, &ctx);
+        assert!(app.result.is_some());
+
+        let bad = std::env::temp_dir().join(format!("rlgui-badcfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bad);
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("remotelint.toml"), "this is not toml").unwrap();
+        app.open(&ctx, bad.clone());
+        assert!(app.job.is_none());
+        assert!(app.notice.as_ref().is_some_and(|n| n.error));
+        assert_eq!(app.target.as_ref(), Some(&good));
+        assert_eq!(app.result.as_ref().map(|r| &r.target), Some(&good));
+        assert_eq!(app.settings.recent, [good.to_string_lossy()]);
+        let _ = std::fs::remove_dir_all(&bad);
+    }
+
+    /// The checkbox changed while a scan ran: the finished result is
+    /// replaced by a scan with the new setting.
+    #[test]
+    fn include_client_changed_during_a_scan_rescans() {
+        let ctx = egui::Context::default();
+        let mut app = RemotelintApp::new(Settings::default(), Decoder::InProcess);
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/rojo-game");
+        app.open(&ctx, target);
+        assert!(app.job.is_some());
+        app.settings.include_client = true;
+        wait_for_scan(&mut app, &ctx);
+        let r = app.result.as_ref().expect("scan finished");
+        assert!(r.include_client);
+        assert!(r.report.files_skipped_client == 0);
     }
 
     #[test]

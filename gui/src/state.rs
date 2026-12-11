@@ -139,10 +139,32 @@ pub fn place_key(file: &Path, instance: &str) -> String {
     format!("{}\u{0}{instance}", normalize(file))
 }
 
-/// Path as a string with `/` separators, for comparing paths built from
-/// walked directories with paths built from report paths.
+/// Path as a string with `/` separators and without `.` components, for
+/// comparing paths built from walked directories (`MyGame.rbxlx`, opened by
+/// a bare name) with paths built from report paths (`./MyGame.rbxlx`).
 pub fn normalize(p: &Path) -> String {
+    let p: PathBuf = p
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
     p.to_string_lossy().replace('\\', "/")
+}
+
+/// The path to scan from files dropped on the window: the first one, and a
+/// note for the status line when more were dropped (only one target is
+/// scanned at a time).
+pub fn dropped_target(paths: &[PathBuf]) -> Option<(PathBuf, Option<String>)> {
+    let mut usable = paths.iter().filter(|p| !p.as_os_str().is_empty());
+    let first = usable.next()?.clone();
+    let rest = usable.count();
+    let note = (rest > 0).then(|| {
+        format!(
+            "{} dropped: only {} is scanned (drop one file or folder at a time)",
+            plural(rest + 1, "item"),
+            first.display()
+        )
+    });
+    Some((first, note))
 }
 
 /// Sources of the scripts decoded from place/model files during a scan,
@@ -591,6 +613,36 @@ mod tests {
         assert!(snippet(src, 0, 2).is_empty());
         assert!(snippet(src, 99, 2).is_empty());
         assert!(snippet("", 1, 2).is_empty());
+    }
+
+    #[test]
+    fn place_sources_of_a_file_opened_by_a_bare_name() {
+        // `remotelint-gui MyGame.rbxlx` from the file's folder: the walk keys
+        // the scripts by `MyGame.rbxlx`, the report base is `.`.
+        let mut sources = ScanSources::new();
+        sources.insert(
+            place_key(Path::new("MyGame.rbxlx"), "ServerScriptService.Main"),
+            "print(1)".to_string(),
+        );
+        let mut f = finding("RL001", Level::Error, "MyGame.rbxlx", 1, "m");
+        f.instance = Some("ServerScriptService.Main".to_string());
+        assert_eq!(
+            source_of(&f, Path::new("."), &sources).as_deref(),
+            Ok("print(1)")
+        );
+        assert_eq!(normalize(Path::new("./a/./b.rbxl")), "a/b.rbxl");
+    }
+
+    #[test]
+    fn several_dropped_files_scan_the_first_and_say_so() {
+        assert!(dropped_target(&[]).is_none());
+        assert!(dropped_target(&[PathBuf::new()]).is_none());
+        let one = dropped_target(&[PathBuf::from("a.rbxl")]).unwrap();
+        assert_eq!(one, (PathBuf::from("a.rbxl"), None));
+        let (first, note) =
+            dropped_target(&[PathBuf::from("a.rbxl"), PathBuf::from("b.rbxl")]).unwrap();
+        assert_eq!(first, PathBuf::from("a.rbxl"));
+        assert!(note.unwrap().starts_with("2 items dropped: only a.rbxl"));
     }
 
     #[test]

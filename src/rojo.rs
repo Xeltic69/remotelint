@@ -139,11 +139,39 @@ fn collect(node: &Value, ctx: Context, base: &Path, out: &mut Vec<(PathBuf, Cont
     }
 }
 
+std::thread_local! {
+    /// Set by [`with_display_dir`] for the scan running on this thread.
+    static DISPLAY_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` (a scan on this thread) with Rojo project paths in the report
+/// (`rojo_projects`) and in warnings shown relative to `dir` instead of the
+/// current directory. A program whose current directory is not the scanned
+/// folder (the desktop app, started from a file manager) uses this to write
+/// the same report as `cd <dir> && remotelint ...`, without absolute paths
+/// that name the user's home folder.
+pub fn with_display_dir<R>(dir: &Path, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let old = self.0.take();
+            DISPLAY_DIR.with(|d| *d.borrow_mut() = old);
+        }
+    }
+    let old = DISPLAY_DIR.with(|d| d.borrow_mut().replace(dir.to_path_buf()));
+    let _restore = Restore(old);
+    f()
+}
+
 /// Project file path for reports and messages: relative to the current
-/// directory when possible, `/`-separated, without the Windows verbatim prefix
-/// (`\\?\C:\...` as returned by `canonicalize`).
+/// directory (or the [`with_display_dir`] folder) when possible,
+/// `/`-separated, without the Windows verbatim prefix (`\\?\C:\...` as
+/// returned by `canonicalize`).
 pub(crate) fn plain_display(file: &Path) -> String {
-    let rel = std::env::current_dir()
+    let dir = DISPLAY_DIR.with(|d| d.borrow().clone());
+    let rel = dir
+        .map_or_else(std::env::current_dir, Ok)
         .ok()
         .and_then(|d| std::fs::canonicalize(d).ok())
         .and_then(|d| {
@@ -279,6 +307,27 @@ pub fn find_project(start: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_dir_overrides_the_current_directory() {
+        let game = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/rojo-game");
+        let file = game.join(DEFAULT_PROJECT_NAMES[0]);
+        assert_eq!(
+            with_display_dir(&game, || plain_display(&file)),
+            DEFAULT_PROJECT_NAMES[0]
+        );
+        // Nested calls restore the outer folder; afterwards the current
+        // directory (the crate root under `cargo test`) is used again.
+        let outer = with_display_dir(&game, || {
+            with_display_dir(&game.join("src"), || ());
+            plain_display(&file)
+        });
+        assert_eq!(outer, DEFAULT_PROJECT_NAMES[0]);
+        assert_eq!(
+            plain_display(&file),
+            "examples/rojo-game/default.project.json"
+        );
+    }
 
     #[test]
     fn classifies_services() {

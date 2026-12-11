@@ -43,6 +43,8 @@ pub struct ScanResult {
     pub target: PathBuf,
     pub base: PathBuf,
     pub config_file: Option<PathBuf>,
+    /// Client scripts were scanned too (the checkbox when the scan started).
+    pub include_client: bool,
     pub report: Report,
     pub sources: ScanSources,
     pub elapsed: Duration,
@@ -176,13 +178,20 @@ fn run_scan(
             ControlFlow::Continue(())
         }
     };
-    let report = lint_roots_with_progress(&plan.roots, &plan.config, &decode, &mut on_progress);
+    // Rojo project paths relative to the scanned folder, as
+    // `cd <base> && remotelint <target>` writes them: the app's current
+    // directory is wherever it was started from (often the user's home or
+    // the app's own folder), which must not end up in an exported report.
+    let report = remotelint::rojo::with_display_dir(&plan.base, || {
+        lint_roots_with_progress(&plan.roots, &plan.config, &decode, &mut on_progress)
+    });
     match report {
         Some(report) if !cancel.load(Ordering::Relaxed) => {
             Outcome::Finished(Box::new(ScanResult {
                 target: target.to_path_buf(),
                 base: plan.base,
                 config_file: plan.config_file,
+                include_client,
                 report,
                 sources: sources.into_inner(),
                 elapsed: start.elapsed(),
@@ -213,14 +222,23 @@ mod tests {
         let target = repo().join("examples/rojo-game");
         let r = scan(&target);
         assert!(!r.report.findings.is_empty());
-        let lib = remotelint::lint_paths(
-            std::slice::from_ref(&target),
-            &remotelint::Config::default(),
-        );
-        assert_eq!(
-            export(&r.report, ExportFormat::Json).unwrap(),
-            export(&lib, ExportFormat::Json).unwrap()
-        );
+        let lib = remotelint::rojo::with_display_dir(&target, || {
+            remotelint::lint_paths(
+                std::slice::from_ref(&target),
+                &remotelint::Config::default(),
+            )
+        });
+        let json = export(&r.report, ExportFormat::Json).unwrap();
+        assert_eq!(json, export(&lib, ExportFormat::Json).unwrap());
+        // `cd examples/rojo-game && remotelint . --format json` writes
+        // "rojo_projects": ["default.project.json"]. The test runs in gui/,
+        // not in the scanned folder, like the app started from a file
+        // manager: no absolute path may leak into the export.
+        assert_eq!(r.report.rojo_projects, ["default.project.json"]);
+        let abs = std::fs::canonicalize(&target).unwrap();
+        let abs = abs.to_string_lossy().replace('\\', "/");
+        let abs = abs.trim_start_matches("//?/");
+        assert!(!json.replace("\\\\", "/").contains(abs), "{json}");
         // Every finding of a Luau file has its source on disk.
         for f in &r.report.findings {
             let src = source_of(f, &r.base, &r.sources).unwrap();
