@@ -44,6 +44,13 @@
     },
     {
       "column": 2,
+      "level": "note",
+      "line": 53,
+      "param": null,
+      "rule": "RL005"
+    },
+    {
+      "column": 2,
       "level": "warning",
       "line": 60,
       "param": "recipient",

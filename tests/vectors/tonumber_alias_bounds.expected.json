@@ -62,6 +62,13 @@
       "line": 32,
       "param": "n",
       "rule": "RL004"
+    },
+    {
+      "column": 1,
+      "level": "note",
+      "line": 37,
+      "param": null,
+      "rule": "RL005"
     }
   ],
   "handlers": 5,

@@ -1457,15 +1457,6 @@ impl<'c> HandlerAnalysis<'c> {
         let target = compact(var);
         let prop = last_segment(&target).to_string();
         let Some(rhs) = rhs else { return };
-        let rhs_params: Vec<String> = self
-            .params
-            .iter()
-            .filter(|p| flows_directly(rhs, p))
-            .cloned()
-            .collect();
-        if rhs_params.is_empty() {
-            return;
-        }
         let rhs_op = match strip(rhs) {
             Expression::BinaryOperator { binop, .. } => binop.token().token().to_string(),
             _ => String::new(),
@@ -1474,6 +1465,39 @@ impl<'c> HandlerAnalysis<'c> {
         // costs (`-=`, `x.Value - p * price`) only without a bounds check.
         let is_gain = compound_op == Some("+=") || (compound_op.is_none() && rhs_op == "+");
         let is_change = compound_op.is_some() || rhs_op == "+" || rhs_op == "-";
+        let rhs_params: Vec<String> = self
+            .params
+            .iter()
+            .filter(|p| flows_directly(rhs, p))
+            .cloned()
+            .collect();
+        if rhs_params.is_empty() {
+            // RL005 counts `Health` changes and `.Value` increments as
+            // state-changing even when no client argument reaches them:
+            // `leaderstats.Coins.Value += 1000` in a handler without a limit
+            // is free currency for anyone who fires the remote in a loop.
+            match prop.as_str() {
+                "Health" | "MaxHealth" => {
+                    // Like `:TakeDamage()` on the sender: lowering the
+                    // sender's own health (`player.Character.Humanoid.Health
+                    // = 0`, a reset button) is not an abuse vector.
+                    let root = target.split(['.', ':', '[']).next().unwrap_or_default();
+                    let own = self.sender.as_deref() == Some(root);
+                    let lowers = compound_op == Some("-=") || rhs_op == "-" || compact(rhs) == "0";
+                    if !(own && lowers) {
+                        self.mark_costly(&format!("{prop} change"), pos, false);
+                    }
+                }
+                "Value" => {
+                    let self_ref = compact(rhs).contains(target.as_str());
+                    if compound_op.is_some() || (is_change && self_ref) {
+                        self.mark_costly("value change", pos, false);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         for p in rhs_params {
             match prop.as_str() {
                 "Health" | "MaxHealth" => {
@@ -3470,8 +3494,10 @@ end)";
 	local n = 5
 	player.leaderstats.Coins.Value -= n
 end)";
+        // No RL004 (`n` is the literal 5). The unlimited `-=` is still a
+        // state change for RL005 (since 0.6.2).
         let r = rules_of(src);
-        assert!(r.is_empty(), "{r:?}");
+        assert_eq!(r, [("RL005".to_string(), 1)], "{r:?}");
     }
 
     #[test]
