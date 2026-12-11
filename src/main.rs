@@ -205,12 +205,9 @@ fn run(cli: Cli) -> Result<bool, String> {
             }
             remotelint::rojo::RojoProject::load(p)?;
             if let Some(other) = &cfg.rojo_project
-                && !same_file(Path::new(other), p)
+                && !remotelint::rojo::same_project_file(Path::new(other), p)
             {
-                warnings.push(format!(
-                    "{} is scanned with its own project file; the project from --project or rojo_project ({other}) applies to the other paths only",
-                    p.display()
-                ));
+                warnings.push(remotelint::rojo::own_project_warning(p, other));
             }
             paths.push((dir, Some(p.clone())));
             continue;
@@ -282,16 +279,6 @@ fn write_stdout_styled(text: &str, choice: anstream::ColorChoice) -> Result<(), 
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(format!("cannot write to stdout: {e}")),
         _ => Ok(()),
-    }
-}
-
-/// True if both paths name the same file (`rojo_project` may be a directory,
-/// which means its default.project.json(c)).
-fn same_file(configured: &Path, file: &Path) -> bool {
-    let a = remotelint::rojo::locate(configured).unwrap_or_else(|| configured.to_path_buf());
-    match (a.canonicalize(), file.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == file,
     }
 }
 

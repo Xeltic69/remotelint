@@ -186,7 +186,10 @@ fn run_scan(
         lint_roots_with_progress(&plan.roots, &plan.config, &decode, &mut on_progress)
     });
     match report {
-        Some(report) if !cancel.load(Ordering::Relaxed) => {
+        Some(mut report) if !cancel.load(Ordering::Relaxed) => {
+            let mut warnings = plan.warnings;
+            warnings.append(&mut report.warnings);
+            report.warnings = warnings;
             Outcome::Finished(Box::new(ScanResult {
                 target: target.to_path_buf(),
                 base: plan.base,

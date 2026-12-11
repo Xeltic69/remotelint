@@ -67,6 +67,8 @@ pub struct ScanPlan {
     pub config_file: Option<PathBuf>,
     /// Folder that report paths are relative to.
     pub base: PathBuf,
+    /// Warnings the CLI adds before the scan's own (`report.warnings`).
+    pub warnings: Vec<String>,
 }
 
 /// Plan a scan of `target` (a file or a folder) like
@@ -116,11 +118,25 @@ pub fn plan_scan(target: &Path, include_client: bool) -> Result<ScanPlan, String
         };
         remotelint::rojo::RojoProject::load(&file)?;
     }
+    let mut warnings = Vec::new();
     let roots = if is_file && is_rojo_project_file(target) {
         if config.ignore_rojo_project {
             vec![(base.clone(), None)]
         } else {
             remotelint::rojo::RojoProject::load(target)?;
+            // Like `cd <base> && remotelint <file>` with another project
+            // named by `rojo_project`: the CLI warns (src/main.rs), so the
+            // exported JSON must carry the same warning. Paths as the CLI
+            // shows them there: relative to the scanned folder.
+            if let Some(other) = &config.rojo_project
+                && !remotelint::rojo::same_project_file(Path::new(other), target)
+            {
+                let file = target.file_name().map_or(target, Path::new);
+                let shown = Path::new(other)
+                    .strip_prefix(&base)
+                    .map_or_else(|_| other.clone(), |p| p.to_string_lossy().into_owned());
+                warnings.push(remotelint::rojo::own_project_warning(file, &shown));
+            }
             vec![(base.clone(), Some(target.to_path_buf()))]
         }
     } else {
@@ -131,6 +147,7 @@ pub fn plan_scan(target: &Path, include_client: bool) -> Result<ScanPlan, String
         config,
         config_file,
         base,
+        warnings,
     })
 }
 
@@ -742,6 +759,29 @@ mod tests {
                 .unwrap_err()
                 .contains("Rojo project not found")
         );
+        std::fs::remove_file(dir.join(CONFIG_FILE_NAME)).unwrap();
+
+        // Another project file configured than the one opened: the same
+        // warning as `cd <dir> && remotelint b.project.json` (0.6.2; before,
+        // the exported JSON had `warnings: []`).
+        let project = r#"{"name":"x","tree":{"$className":"DataModel"}}"#;
+        std::fs::write(dir.join("a.project.json"), project).unwrap();
+        std::fs::write(dir.join("b.project.json"), project).unwrap();
+        std::fs::write(
+            dir.join(CONFIG_FILE_NAME),
+            "rojo_project = \"a.project.json\"\n",
+        )
+        .unwrap();
+        let plan = plan_scan(&dir.join("b.project.json"), false).unwrap();
+        assert_eq!(
+            plan.warnings,
+            [remotelint::rojo::own_project_warning(
+                Path::new("b.project.json"),
+                "a.project.json"
+            )]
+        );
+        let plan = plan_scan(&dir.join("a.project.json"), false).unwrap();
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
         std::fs::remove_file(dir.join(CONFIG_FILE_NAME)).unwrap();
 
         std::fs::write(dir.join("notes.txt"), "x").unwrap();

@@ -282,6 +282,25 @@ fn jsonc_to_json(text: &str) -> String {
 /// Look for `default.project.json` / `default.project.jsonc` in `start` and
 /// its ancestors, stopping at the first directory that contains `.git` (the
 /// repository root).
+/// Whether the configured project file (`--project` or `rojo_project`; a
+/// directory means its default.project.json(c)) is the same file as `file`.
+pub fn same_project_file(configured: &Path, file: &Path) -> bool {
+    let a = locate(configured).unwrap_or_else(|| configured.to_path_buf());
+    match (a.canonicalize(), file.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == file,
+    }
+}
+
+/// The warning for a project file given as a scan path while another one is
+/// configured: the CLI and the desktop app report the same text.
+pub fn own_project_warning(file: &Path, configured: &str) -> String {
+    format!(
+        "{} is scanned with its own project file; the project from --project or rojo_project ({configured}) applies to the other paths only",
+        file.display()
+    )
+}
+
 pub fn find_project(start: &Path) -> Option<PathBuf> {
     let start = std::fs::canonicalize(start).ok()?;
     let mut dir = if start.is_file() {
