@@ -31,6 +31,21 @@ jobs:
           code=$?
           test "$code" -eq 1 || { echo "expected exit 1 (findings), got $code"; exit 1; }
 
+  # The CLI must build with the rust-version in Cargo.toml (README: "requires
+  # Rust 1.89+"); `cargo install --git` users may have an older toolchain.
+  msrv:
+    name: CLI builds with the minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: echo "version=$(grep -m1 '^rust-version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - run: cargo build --locked -p remotelint
+
   gui:
     name: desktop app (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
