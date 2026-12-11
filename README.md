@@ -139,8 +139,7 @@ about 1 finding in 8 wrong, about 1 in 3 really abusable, and real bugs
 missed. Details: [docs/real-world-check.md](docs/real-world-check.md).
 
 It is a heuristic, syntactic check. See [Limitations](#limitations).
-Status: **alpha**. The latest published release is v0.4.1; 0.7.0 (described
-here) is not released yet.
+Status: **alpha**. Latest release: v0.7.0.
 
 ## Why this exists / what exists already
 
