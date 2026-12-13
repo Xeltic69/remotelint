@@ -1771,6 +1771,16 @@ fn teleport_player_arg(m: &str) -> Option<usize> {
     }
 }
 
+/// `x or {}` / `x or default`: the operand the default stands in for.
+fn or_default_operand(e: &Expression) -> &Expression {
+    if let Expression::BinaryOperator { lhs, binop, .. } = strip(e)
+        && binop.token().token().to_string() == "or"
+    {
+        return strip(lhs);
+    }
+    e
+}
+
 fn range_of(node: &impl Node) -> (Pos, Pos) {
     let at = |p: Option<full_moon::tokenizer::Position>| {
         p.map(|p| (p.line(), p.character())).unwrap_or((0, 0))
@@ -3527,6 +3537,25 @@ impl Visitor for HandlerAnalysis<'_> {
                     }
                 }
             }
+            // A client-chosen class name or module path.
+            let first_flows: Vec<(String, bool)> = args
+                .first()
+                .map(|a| self.flows_of(a))
+                .unwrap_or_default();
+            if matches!(call.callee.as_str(), "Instance.new" | "require") {
+                let what = if call.callee == "require" {
+                    "`require()` as its module path"
+                } else {
+                    "`Instance.new()` as its class name"
+                };
+                for hit in first_flows {
+                    self.sink(hit, what, call.pos, SinkCond::IfUnbounded, None);
+                }
+            }
+            // Relaying client data to every player is amplification.
+            if method == "FireAllClients" && !flows.is_empty() {
+                self.mark_costly("relay to all clients", call.pos, false);
+            }
             for hit in flows.iter().cloned() {
                 if method == "TakeDamage" {
                     self.sink(
@@ -4125,6 +4154,8 @@ impl Visitor for HandlerAnalysis<'_> {
                 }
                 other => Some(other),
             };
+            // `data or {}` still iterates whatever the client sent.
+            let source = source.map(or_default_operand);
             if let Some(src) = source {
                 if let Some(p) = self.param_of(src) {
                     self.use_direct(&p, pos_of(e), "iterated");
@@ -5346,13 +5377,17 @@ fn analyze_handler(
             continue;
         }
         if hb.start_position() == body.start_position()
-            || any_ident(hb.block(), |n| {
-                let l = n.to_ascii_lowercase();
-                RATE_WORDS.iter().any(|w| l.contains(w))
-            })
             || reads_time(hb.block())
             || flag_guarded(hb.block())
         {
+            continue;
+        }
+        // A wrapper that calls into a limiter (`Cooldown.active(p)`) is one.
+        if any_ident(hb.block(), |n| {
+            let l = n.to_ascii_lowercase();
+            RATE_WORDS.iter().any(|w| l.contains(w))
+        }) {
+            ha.rate_at.push(at);
             continue;
         }
         let mut h = HandlerAnalysis::new(cfg, None, Vec::new());

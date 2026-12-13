@@ -11,15 +11,16 @@ R.Place.OnServerEvent:Connect(function(player, pos)
 end)
 
 -- M12: relaying client data to every client.
-R.Chat.OnServerEvent:Connect(function(player, msg)
-	R.Chat:FireAllClients(player, msg) --@known-miss RL004
+-- (RL005 since 0.8.0: relaying client data to everyone is costly work.)
+R.Chat.OnServerEvent:Connect(function(player, msg) --@expect RL005
+	R.Chat:FireAllClients(player, msg)
 end)
 
 -- M13: a client-chosen class name.
 R.Make.OnServerEvent:Connect(function(player, className)
 	if Cooldown.active(player) then return end
 	if typeof(className) ~= "string" then return end
-	local x = Instance.new(className) --@known-miss RL004
+	local x = Instance.new(className) --@expect RL004
 	x.Parent = workspace
 end)
 
