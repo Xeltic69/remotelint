@@ -1424,6 +1424,14 @@ struct HandlerAnalysis<'c> {
     leaves: HashMap<Pos, LeafCtx>,
     /// `local copy = x`: the name stands for the argument itself.
     copy_of: HashMap<String, String>,
+    /// Source ranges of all blocks (a rate limit covers the rest of its block).
+    blocks: Vec<Range>,
+    /// Sender-keyed reads (`last[player]`) and the condition ranges of `if`s:
+    /// a read inside a condition is a check of per-player state.
+    rate_reads: Vec<Pos>,
+    cond_ranges: Vec<Range>,
+    /// Start of every assignment target (those are writes, not reads).
+    write_targets: HashSet<Pos>,
     /// `local dist = (a - b).Magnitude`: the arguments the distance is of.
     dist_locals: HashMap<String, HashSet<String>>,
     /// Same-file functions, to look into validators (the file's own).
@@ -1829,10 +1837,52 @@ impl<'c> HandlerAnalysis<'c> {
             block_ends: Vec::new(),
             leaves: HashMap::new(),
             copy_of: HashMap::new(),
+            blocks: Vec::new(),
+            rate_reads: Vec::new(),
+            cond_ranges: Vec::new(),
+            write_targets: HashSet::new(),
             dist_locals: HashMap::new(),
             functions: None,
             depth: 0,
         }
+    }
+
+    /// An index expression keyed by the sender (`player`, `player.UserId`,
+    /// `tostring(player.UserId)`).
+    fn sender_keyed(&self, key: &Expression) -> bool {
+        let names = referenced_names(key);
+        self.sender.as_ref().is_some_and(|s| names.contains(s))
+            && !names.iter().any(|n| self.tracked(n))
+    }
+
+    /// End of the smallest block around `pos` (what a check there dominates).
+    fn enclosing_end(&self, pos: Pos) -> Pos {
+        self.blocks
+            .iter()
+            .filter(|(s, e)| *s <= pos && pos <= *e)
+            .map(|(_, e)| *e)
+            .min()
+            .unwrap_or(ALL.1)
+    }
+
+    /// Whether a rate limit is in force at the costly work at `at`: state
+    /// written before it in a block that still holds, or state written later
+    /// but checked before it.
+    fn rate_limited_at(&self, at: Pos, branches: &[Vec<(Pos, Pos)>]) -> bool {
+        let checked_before = self.rate_reads.iter().any(|r| {
+            *r < at
+                && at <= self.enclosing_end(*r)
+                && within(*r, &self.cond_ranges)
+                && !in_sibling_branches(branches, *r, at)
+        });
+        self.rate_at.iter().any(|e| {
+            !in_sibling_branches(branches, *e, at)
+                && if *e <= at {
+                    at <= self.enclosing_end(*e)
+                } else {
+                    checked_before
+                }
+        })
     }
 
     /// A tracked name, or a field path of one (`target.Position`).
@@ -2896,6 +2946,7 @@ impl Visitor for HandlerAnalysis<'_> {
     fn visit_block(&mut self, b: &Block) {
         self.scopes.push(Vec::new());
         self.block_ends.push(range_of(b).1);
+        self.blocks.push(range_of(b));
     }
 
     fn visit_block_end(&mut self, _: &Block) {
@@ -3485,6 +3536,13 @@ impl Visitor for HandlerAnalysis<'_> {
     fn visit_var(&mut self, var: &Var) {
         if let Var::Expression(ve) = var {
             let suffixes: Vec<&Suffix> = ve.suffixes().collect();
+            // `last[player]` read inside a condition: a check of per-player state.
+            if !self.write_targets.contains(&pos_of(var))
+                && let Some(Suffix::Index(Index::Brackets { expression, .. })) = suffixes.last()
+                && self.sender_keyed(expression)
+            {
+                self.rate_reads.push(pos_of(var));
+            }
             if let Prefix::Name(t) = ve.prefix()
                 && let Some(n) = ident(t)
                 && self.tracked(n)
@@ -3553,6 +3611,12 @@ impl Visitor for HandlerAnalysis<'_> {
     }
 
     fn visit_if(&mut self, node: &If) {
+        self.cond_ranges.push(range_of(node.condition()));
+        if let Some(ei) = node.else_if() {
+            for e in ei {
+                self.cond_ranges.push(range_of(e.condition()));
+            }
+        }
         self.guard_if(node);
         // `local stats = getComponent(instance, Stats)` then `if not stats
         // then return end`: the client value is one the server registered.
@@ -3585,6 +3649,9 @@ impl Visitor for HandlerAnalysis<'_> {
     fn visit_assignment(&mut self, a: &Assignment) {
         let exprs: Vec<&Expression> = a.expressions().iter().collect();
         let vars: Vec<&Var> = a.variables().iter().collect();
+        for v in &vars {
+            self.write_targets.insert(pos_of(*v));
+        }
         for var in &vars {
             // `Instance.new("Part").Parent = workspace`: the call is part of
             // the assignment target, not a separate FunctionCall node.
@@ -3655,6 +3722,7 @@ impl Visitor for HandlerAnalysis<'_> {
     }
 
     fn visit_compound_assignment(&mut self, c: &full_moon::ast::CompoundAssignment) {
+        self.write_targets.insert(pos_of(c.lhs()));
         let op = c.compound_operator().token().token().to_string();
         if let Some(p) = self.param_of(c.rhs()) {
             let pos = pos_of(c.rhs());
@@ -4476,14 +4544,43 @@ fn analyze_handler(
     }
 
     // Rate-limit evidence from identifier names.
+    // A name alone proves nothing (`lastCall[player]` that is only read
+    // limits nothing): it counts when it is called or used as an object
+    // (`Cooldown.active(player)`, `limiter:Check()`), or written.
+    let tokens: Vec<&TokenReference> = body.block().tokens().collect();
+    let text_at = |i: usize| tokens.get(i).map(|t| t.token().to_string()).unwrap_or_default();
     let mut prev_is_access = false;
-    for t in body.block().tokens() {
+    for (i, t) in tokens.iter().enumerate() {
         if let Some(name) = ident(t)
             && !prev_is_access
         {
             let l = name.to_ascii_lowercase();
             if RATE_WORDS.iter().any(|w| l.contains(w)) {
-                ha.rate_at.push(pos_of(t));
+                let next = text_at(i + 1);
+                let mut after = i + 1;
+                if next == "[" {
+                    let mut depth = 0usize;
+                    while after < tokens.len() {
+                        match text_at(after).as_str() {
+                            "[" => depth += 1,
+                            "]" => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        after += 1;
+                    }
+                    after += 1;
+                }
+                let following = text_at(after);
+                let used = matches!(next.as_str(), "(" | ":" | ".");
+                let written = matches!(following.as_str(), "=" | "+=" | "-=" | "..=");
+                if used || written {
+                    ha.rate_at.push(pos_of(*t));
+                }
             }
         }
         let text = t.token().to_string();
@@ -4811,10 +4908,7 @@ fn analyze_handler(
             .iter()
             .any(|g| (g.all_work || *creation) && g.from <= *pos && *pos <= g.to)
             && !ha.rate_evidence
-            && !ha
-                .rate_at
-                .iter()
-                .any(|e| !in_sibling_branches(&branches, *e, *pos))
+            && !ha.rate_limited_at(*pos, &branches)
     });
     if let Some((what, _, _)) = unguarded {
         out.push(make_finding(
