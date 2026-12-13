@@ -1,0 +1,118 @@
+-- DataStore calls with client-chosen keys or values. A key needs a membership
+-- check (a table lookup also settles the type); a value needs type, finite and
+-- bounds; every call needs a rate limit.
+
+--@@ save-score style=plain vuln=member
+--# guard rate RL005
+--# guard member RL004 var=slotName tbl=SLOTS
+--# guard type RL001 var=score ty=number
+--# guard finite RL002 var=score
+--# guard bound RL004 var=score lo=0 hi=1000000
+local store = game:GetService("DataStoreService"):GetDataStore("Scores")
+local SLOTS = { A = true, B = true, C = true }
+local lastSave = {}
+game.ReplicatedStorage.Remotes.SaveScore.OnServerEvent:Connect(function(player, slotName, score)
+	local now = os.clock() --#g:rate
+	if lastSave[player] and now - lastSave[player] < 5 then return end --#g:rate
+	lastSave[player] = now --#g:rate
+	if not SLOTS[slotName] then return end --#g:member
+	if typeof(score) ~= "number" then return end --#g:type
+	if not math.isfinite(score) then return end --#g:finite
+	if score < 0 or score > 1000000 then return end --#g:bound
+	store:SetAsync(player.UserId .. "_" .. slotName, score) --#u
+end)
+
+--@@ reset-slot-invoke style=invoke vuln=member
+--# guard rate RL005
+--# guard member RL004 var=slotName tbl=SLOTS
+local store = game:GetService("DataStoreService"):GetDataStore("Saves")
+local SLOTS = { Main = true, Backup = true }
+local stamps = {}
+game.ReplicatedStorage.Remotes.ResetSlot.OnServerInvoke = function(player, slotName)
+	local now = os.clock() --#g:rate
+	if stamps[player] and now - stamps[player] < 3 then return false end --#g:rate
+	stamps[player] = now --#g:rate
+	if not SLOTS[slotName] then return false end --#g:member
+	store:SetAsync(player.UserId .. "_" .. slotName, {}) --#u
+	return true
+end
+
+--@@ remove-slot style=plain vuln=member
+--# guard rate RL005
+--# guard member RL004 var=slotName tbl=SLOTS
+local store = game:GetService("DataStoreService"):GetDataStore("Saves")
+local SLOTS = { Main = true, Backup = true }
+local lastDelete = {}
+game.ReplicatedStorage.Remotes.DeleteSlot.OnServerEvent:Connect(function(player, slotName)
+	local now = os.clock() --#g:rate
+	if lastDelete[player] and now - lastDelete[player] < 10 then return end --#g:rate
+	lastDelete[player] = now --#g:rate
+	if SLOTS[slotName] == nil then return end --#g:member
+	store:RemoveAsync(player.UserId .. "_" .. slotName) --#u
+end)
+
+--@@ increment-points style=plain vuln=bound
+--# guard rate RL005
+--# guard type RL001 var=delta ty=number
+--# guard finite RL002 var=delta
+--# guard bound RL004 var=delta lo=1 hi=10
+local store = game:GetService("DataStoreService"):GetDataStore("Points")
+local lastPoints = {}
+game.ReplicatedStorage.Remotes.AddPoints.OnServerEvent:Connect(function(player, delta)
+	local now = os.clock() --#g:rate
+	if lastPoints[player] and now - lastPoints[player] < 2 then return end --#g:rate
+	lastPoints[player] = now --#g:rate
+	if typeof(delta) ~= "number" then return end --#g:type
+	if not math.isfinite(delta) then return end --#g:finite
+	if delta < 1 or delta > 10 then return end --#g:bound
+	store:IncrementAsync(tostring(player.UserId), delta) --#u
+end)
+
+--@@ save-knit style=knit vuln=member
+--# guard rate RL005
+--# guard member RL004 var=slotName tbl=SLOTS
+local Knit = require(game.ReplicatedStorage.Packages.Knit)
+local DataService = Knit.CreateService({ Name = "DataService", Client = {} })
+local store = game:GetService("DataStoreService"):GetDataStore("Saves")
+local SLOTS = { Main = true, Backup = true }
+local lastSave = {}
+function DataService.Client:SaveSlot(player, slotName)
+	local now = os.clock() --#g:rate
+	if lastSave[player] and now - lastSave[player] < 5 then return end --#g:rate
+	lastSave[player] = now --#g:rate
+	if not SLOTS[slotName] then return end --#g:member
+	store:SetAsync(player.UserId .. "_" .. slotName, { saved = os.time() }) --#u
+end
+return DataService
+
+--@@ save-helper style=helper vuln=member
+--# guard rate RL005
+--# guard member RL004 var=slotName tbl=SLOTS
+local store = game:GetService("DataStoreService"):GetDataStore("Saves")
+local SLOTS = { Main = true, Backup = true }
+local function write(player, slotName)
+	store:SetAsync(player.UserId .. "_" .. slotName, { saved = true }) --#u
+end
+local lastSave = {}
+game.ReplicatedStorage.Remotes.Save.OnServerEvent:Connect(function(player, slotName)
+	local now = os.clock() --#g:rate
+	if lastSave[player] and now - lastSave[player] < 5 then return end --#g:rate
+	lastSave[player] = now --#g:rate
+	if not SLOTS[slotName] then return end --#g:member
+	write(player, slotName)
+end)
+
+--@@ points-blink style=blink vuln=bound sender=Player
+--# guard rate RL005
+--# guard bound RL004 var=Delta lo=1 hi=10
+-- Schema: the number fields are declared as integer types, so they are never NaN.
+local store = game:GetService("DataStoreService"):GetDataStore("Points")
+local Net = require(game:GetService("ServerScriptService").Network.Server)
+local lastPoints = {}
+Net.AddPoints.On(function(Player, Delta)
+	local now = os.clock() --#g:rate
+	if lastPoints[Player] and now - lastPoints[Player] < 2 then return end --#g:rate
+	lastPoints[Player] = now --#g:rate
+	if Delta < 1 or Delta > 10 then return end --#g:bound
+	store:IncrementAsync(tostring(Player.UserId), Delta) --#u
+end)

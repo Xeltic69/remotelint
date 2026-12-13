@@ -1,0 +1,142 @@
+-- Client numbers that set positions, speeds, sizes or loop counts need a
+-- type check, a finite check and a bound.
+
+--@@ teleport-pivot style=plain vuln=bound.x
+--# guard type.x RL001 var=x ty=number
+--# guard type.z RL001 var=z ty=number
+--# guard finite.x RL002 var=x
+--# guard finite.z RL002 var=z
+--# guard bound.x RL004 var=x lo=-500 hi=500
+--# guard bound.z RL004 var=z lo=-500 hi=500
+game.ReplicatedStorage.Remotes.Teleport.OnServerEvent:Connect(function(player, x, z)
+	if typeof(x) ~= "number" then return end --#g:type.x
+	if typeof(z) ~= "number" then return end --#g:type.z
+	if not math.isfinite(x) then return end --#g:finite.x
+	if not math.isfinite(z) then return end --#g:finite.z
+	if x < -500 or x > 500 then return end --#g:bound.x
+	if z < -500 or z > 500 then return end --#g:bound.z
+	player.Character:PivotTo(CFrame.new(x, 5, z)) --#u
+end)
+
+--@@ walkspeed-set style=plain vuln=bound
+--# guard type RL001 var=speed ty=number
+--# guard finite RL002 var=speed
+--# guard bound RL004 var=speed lo=8 hi=32
+game.ReplicatedStorage.Remotes.SetSpeed.OnServerEvent:Connect(function(player, speed)
+	if typeof(speed) ~= "number" then return end --#g:type
+	if not math.isfinite(speed) then return end --#g:finite
+	if speed < 8 or speed > 32 then return end --#g:bound
+	player.Character.Humanoid.WalkSpeed = speed --#u
+end)
+
+--@@ jump-knit style=knit vuln=bound
+--# guard type RL001 var=power ty=number
+--# guard finite RL002 var=power
+--# guard bound RL004 var=power lo=20 hi=60
+local Knit = require(game.ReplicatedStorage.Packages.Knit)
+local MoveService = Knit.CreateService({ Name = "MoveService", Client = {} })
+function MoveService.Client:SetJump(player, power)
+	if typeof(power) ~= "number" then return end --#g:type
+	if not math.isfinite(power) then return end --#g:finite
+	if power < 20 or power > 60 then return end --#g:bound
+	player.Character.Humanoid.JumpPower = power --#u
+end
+return MoveService
+
+--@@ resize-part-invoke style=invoke vuln=bound
+--# guard type RL001 var=s ty=number
+--# guard finite RL002 var=s
+--# guard bound RL004 var=s lo=1 hi=20
+game.ReplicatedStorage.Remotes.Resize.OnServerInvoke = function(player, s)
+	if typeof(s) ~= "number" then return false end --#g:type
+	if not math.isfinite(s) then return false end --#g:finite
+	if s < 1 or s > 20 then return false end --#g:bound
+	workspace.Plots[player.Name].Block.Size = Vector3.new(s, s, s) --#u
+	return true
+end
+
+--@@ place-block style=plain vuln=bound
+--# guard rate RL005
+--# guard type RL001 var=x ty=number
+--# guard finite RL002 var=x
+--# guard bound RL004 var=x lo=-100 hi=100
+local lastPlace = {}
+game.ReplicatedStorage.Remotes.PlaceBlock.OnServerEvent:Connect(function(player, x)
+	local now = os.clock() --#g:rate
+	if lastPlace[player] and now - lastPlace[player] < 0.5 then return end --#g:rate
+	lastPlace[player] = now --#g:rate
+	if typeof(x) ~= "number" then return end --#g:type
+	if not math.isfinite(x) then return end --#g:finite
+	if x < -100 or x > 100 then return end --#g:bound
+	local part = Instance.new("Part")
+	part.Position = Vector3.new(x, 5, 0) --#u
+	part.Parent = workspace
+end)
+
+--@@ spawn-many-loop style=plain vuln=bound
+--# guard rate RL005
+--# guard type RL001 var=count ty=number
+--# guard finite RL002 var=count
+--# guard bound RL004 var=count lo=1 hi=10
+local lastSpawn = {}
+game.ReplicatedStorage.Remotes.SpawnMany.OnServerEvent:Connect(function(player, count)
+	local now = os.clock() --#g:rate
+	if lastSpawn[player] and now - lastSpawn[player] < 2 then return end --#g:rate
+	lastSpawn[player] = now --#g:rate
+	if typeof(count) ~= "number" then return end --#g:type
+	if not math.isfinite(count) then return end --#g:finite
+	if count < 1 or count > 10 then return end --#g:bound
+	for i = 1, count do
+		local part = Instance.new("Part")
+		part.Parent = workspace
+	end
+	player:SetAttribute("Spawned", true) --#u
+end)
+
+--@@ zoom-setting style=plain vuln=bound
+--# guard type RL001 var=zoom ty=number
+--# guard finite RL002 var=zoom
+--# guard bound RL004 var=zoom lo=1 hi=5
+game.ReplicatedStorage.Remotes.SetZoom.OnServerEvent:Connect(function(player, zoom)
+	if typeof(zoom) ~= "number" then return end --#g:type
+	if not math.isfinite(zoom) then return end --#g:finite
+	if zoom < 1 or zoom > 5 then return end --#g:bound
+	player.leaderstats.Zoom.Value = zoom --#u
+end)
+
+--@@ teleport-blink style=blink vuln=bound.x sender=Player
+--# guard bound.x RL004 var=X lo=-500 hi=500
+--# guard bound.z RL004 var=Z lo=-500 hi=500
+-- Schema: the number fields are declared as integer types, so they are never NaN.
+local Net = require(game:GetService("ServerScriptService").Network.Server)
+Net.Teleport.On(function(Player, X, Z)
+	if X < -500 or X > 500 then return end --#g:bound.x
+	if Z < -500 or Z > 500 then return end --#g:bound.z
+	Player.Character:PivotTo(CFrame.new(X, 5, Z)) --#u
+end)
+
+--@@ resize-zap style=zap vuln=bound
+--# guard bound RL004 var=size lo=1 hi=20
+-- Schema: the number fields are declared as integer types, so they are never NaN.
+local Net = require(game:GetService("ServerScriptService").Network.Server)
+Net.Resize.SetCallback(function(player, size)
+	if size < 1 or size > 20 then return end --#g:bound
+	workspace.Plots[player.Name].Block.Size = Vector3.new(size, size, size) --#u
+end)
+
+--@@ walkspeed-helper-nested style=helper vuln=bound
+--# guard type RL001 var=speed ty=number
+--# guard finite RL002 var=speed
+--# guard bound RL004 var=speed lo=8 hi=32
+local function apply(player, speed)
+	local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.WalkSpeed = speed --#u
+	end
+end
+game.ReplicatedStorage.Remotes.Sprint.OnServerEvent:Connect(function(player, speed)
+	if typeof(speed) ~= "number" then return end --#g:type
+	if not math.isfinite(speed) then return end --#g:finite
+	if speed < 8 or speed > 32 then return end --#g:bound
+	apply(player, speed)
+end)

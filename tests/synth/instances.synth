@@ -1,0 +1,113 @@
+-- Client-chosen Instances that the server modifies need an ownership check. The
+-- ownership check itself rejects non-Instance values (they have no such method).
+
+--@@ destroy-tool style=plain vuln=own
+--# guard own RL003 var=tool
+game.ReplicatedStorage.Remotes.DropTool.OnServerEvent:Connect(function(player, tool)
+	if not tool:IsDescendantOf(player.Character) then return end --#g:own
+	tool:Destroy() --#u
+end)
+
+--@@ unparent-tool style=plain vuln=own
+--# guard own RL003 var=tool
+game.ReplicatedStorage.Remotes.Throw.OnServerEvent:Connect(function(player, tool)
+	if not tool:IsDescendantOf(player.Character) then return end --#g:own
+	tool.Parent = workspace --#u
+end)
+
+--@@ anchor-part-invoke style=invoke vuln=own
+--# guard own RL003 var=part owner=workspace.Plots[player.Name]
+game.ReplicatedStorage.Remotes.Anchor.OnServerInvoke = function(player, part)
+	if not part:IsDescendantOf(workspace.Plots[player.Name]) then return false end --#g:own
+	part.Anchored = true --#u
+	return true
+end
+
+--@@ paint-attribute style=plain vuln=own
+--# guard own RL003 var=obj owner=workspace.Plots[player.Name]
+game.ReplicatedStorage.Remotes.Paint.OnServerEvent:Connect(function(player, obj)
+	if not obj:IsDescendantOf(workspace.Plots[player.Name]) then return end --#g:own
+	obj:SetAttribute("Painted", true) --#u
+end)
+
+--@@ move-prop style=plain vuln=own
+--# guard own RL003 var=prop owner=workspace.Plots[player.Name]
+game.ReplicatedStorage.Remotes.MoveProp.OnServerEvent:Connect(function(player, prop)
+	if not prop:IsDescendantOf(workspace.Plots[player.Name]) then return end --#g:own
+	prop:PivotTo(CFrame.new(0, 10, 0)) --#u
+end)
+
+--@@ clone-prop style=plain vuln=own
+--# guard rate RL005
+--# guard own RL003 var=prop owner=workspace.Plots[player.Name]
+local lastClone = {}
+game.ReplicatedStorage.Remotes.Duplicate.OnServerEvent:Connect(function(player, prop)
+	local now = os.clock() --#g:rate
+	if lastClone[player] and now - lastClone[player] < 1 then return end --#g:rate
+	lastClone[player] = now --#g:rate
+	if not prop:IsDescendantOf(workspace.Plots[player.Name]) then return end --#g:own
+	prop:Clone().Parent = workspace.Plots[player.Name] --#u
+end)
+
+--@@ drop-knit style=knit vuln=own
+--# guard own RL003 var=tool
+local Knit = require(game.ReplicatedStorage.Packages.Knit)
+local ItemService = Knit.CreateService({ Name = "ItemService", Client = {} })
+function ItemService.Client:Drop(player, tool)
+	if not tool:IsDescendantOf(player.Character) then return end --#g:own
+	tool:Destroy() --#u
+end
+return ItemService
+
+--@@ destroy-helper style=helper vuln=own
+--# guard own RL003 var=item
+local function removeItem(item)
+	item:Destroy() --#u
+end
+game.ReplicatedStorage.Remotes.Discard.OnServerEvent:Connect(function(player, item)
+	if not item:IsDescendantOf(player.Character) then return end --#g:own
+	removeItem(item)
+end)
+
+--@@ destroy-pcall style=wrapped-call vuln=own
+--# guard own RL003 var=tool
+game.ReplicatedStorage.Remotes.Trash.OnServerEvent:Connect(function(player, tool)
+	if not tool:IsDescendantOf(player.Character) then return end --#g:own
+	pcall(function()
+		tool:Destroy() --#u
+	end)
+end)
+
+--@@ destroy-zap-typed style=zap vuln=own
+--# guard own RL003 var=tool
+local Net = require(game:GetService("ServerScriptService").Network.Server)
+Net.Drop.SetCallback(function(player, tool)
+	if not tool:IsDescendantOf(player.Character) then return end --#g:own
+	tool:Destroy() --#u
+end)
+
+--@@ destroy-bytenet style=bytenet vuln=own
+--# guard own RL003 var=tool
+local ByteNet = require(game.ReplicatedStorage.Packages.ByteNet)
+local packets = require(game.ReplicatedStorage.Packets)
+packets.dropTool.listen(function(tool, player)
+	if not tool:IsDescendantOf(player.Character) then return end --#g:own
+	tool:Destroy() --#u
+end)
+
+--@@ destroy-early-assert style=plain vuln=own
+--# guard own RL003 var=tool
+game.ReplicatedStorage.Remotes.Sell.OnServerEvent:Connect(function(player, tool)
+	local char = player.Character
+	if not char then return end
+	if tool.Parent ~= char then return end --#g:own
+	tool:Destroy() --#u
+end)
+
+--@@ destroy-nested-wrap style=nested vuln=own
+--# guard own RL003 var=tool wrap=1
+game.ReplicatedStorage.Remotes.Burn.OnServerEvent:Connect(function(player, tool)
+		if tool:IsDescendantOf(player.Character) then --#g:own
+			tool:Destroy() --#u
+		end --#g:own
+end)

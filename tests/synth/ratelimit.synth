@@ -1,0 +1,167 @@
+-- Handlers whose only issue is a missing rate limit: costly or state-changing
+-- server work reachable by firing the remote in a loop.
+
+--@@ spawn-part style=plain
+--# guard rate RL005
+local lastSpawn = {}
+game.ReplicatedStorage.Remotes.SpawnPart.OnServerEvent:Connect(function(player)
+	local now = os.clock() --#g:rate
+	if lastSpawn[player] and now - lastSpawn[player] < 1 then return end --#g:rate
+	lastSpawn[player] = now --#g:rate
+	local part = Instance.new("Part")
+	part.Position = Vector3.new(0, 10, 0)
+	part.Parent = workspace --#u
+end)
+
+--@@ clone-pet style=plain
+--# guard rate RL005
+local lastPet = {}
+game.ReplicatedStorage.Remotes.SummonPet.OnServerEvent:Connect(function(player)
+	local now = os.clock() --#g:rate
+	if lastPet[player] and now - lastPet[player] < 3 then return end --#g:rate
+	lastPet[player] = now --#g:rate
+	local pet = game.ServerStorage.Pets.Dog:Clone()
+	pet.Parent = workspace --#u
+end)
+
+--@@ raycast-shoot style=plain
+--# guard rate RL005
+local lastShot = {}
+game.ReplicatedStorage.Remotes.Shoot.OnServerEvent:Connect(function(player)
+	local now = os.clock() --#g:rate
+	if lastShot[player] and now - lastShot[player] < 0.2 then return end --#g:rate
+	lastShot[player] = now --#g:rate
+	local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+	if not root then return end
+	local hit = workspace:Raycast(root.Position, root.CFrame.LookVector * 100) --#u
+	return hit
+end)
+
+--@@ datastore-save-self style=plain
+--# guard rate RL005
+local store = game:GetService("DataStoreService"):GetDataStore("Saves")
+local lastSave = {}
+game.ReplicatedStorage.Remotes.SaveNow.OnServerEvent:Connect(function(player)
+	local now = os.clock() --#g:rate
+	if lastSave[player] and now - lastSave[player] < 30 then return end --#g:rate
+	lastSave[player] = now --#g:rate
+	store:SetAsync(tostring(player.UserId), { coins = player.leaderstats.Coins.Value }) --#u
+end)
+
+--@@ respawn-self style=plain
+--# guard rate RL005
+local lastRespawn = {}
+game.ReplicatedStorage.Remotes.RespawnMe.OnServerEvent:Connect(function(player)
+	local now = os.clock() --#g:rate
+	if lastRespawn[player] and now - lastRespawn[player] < 5 then return end --#g:rate
+	lastRespawn[player] = now --#g:rate
+	player:LoadCharacter() --#u
+end)
+
+--@@ http-report style=plain
+--# guard rate RL005
+local HttpService = game:GetService("HttpService")
+local lastReport = {}
+game.ReplicatedStorage.Remotes.Report.OnServerEvent:Connect(function(player)
+	local now = os.clock() --#g:rate
+	if lastReport[player] and now - lastReport[player] < 60 then return end --#g:rate
+	lastReport[player] = now --#g:rate
+	HttpService:PostAsync("https://example.invalid/report", "ping") --#u
+end)
+
+--@@ daily-bonus-increment style=plain
+--# guard rate RL005
+local lastClaim = {}
+game.ReplicatedStorage.Remotes.Claim.OnServerEvent:Connect(function(player)
+	local now = os.clock() --#g:rate
+	if lastClaim[player] and now - lastClaim[player] < 60 then return end --#g:rate
+	lastClaim[player] = now --#g:rate
+	player.leaderstats.Coins.Value += 100 --#u
+end)
+
+--@@ full-heal style=plain
+--# guard rate RL005
+local lastHeal = {}
+game.ReplicatedStorage.Remotes.FullHeal.OnServerEvent:Connect(function(player)
+	local now = os.clock() --#g:rate
+	if lastHeal[player] and now - lastHeal[player] < 10 then return end --#g:rate
+	lastHeal[player] = now --#g:rate
+	local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+	if not hum then return end
+	hum.Health = hum.MaxHealth --#u
+end)
+
+--@@ spawn-invoke style=invoke
+--# guard rate RL005
+local stamps = {}
+game.ReplicatedStorage.Remotes.SpawnFn.OnServerInvoke = function(player)
+	local now = os.clock() --#g:rate
+	if stamps[player] and now - stamps[player] < 1 then return false end --#g:rate
+	stamps[player] = now --#g:rate
+	local crate = Instance.new("Part")
+	crate.Parent = workspace --#u
+	return true
+end
+
+--@@ spawn-knit style=knit
+--# guard rate RL005
+local Knit = require(game.ReplicatedStorage.Packages.Knit)
+local WorldService = Knit.CreateService({ Name = "WorldService", Client = {} })
+local lastSpawn = {}
+function WorldService.Client:SpawnCrate(player)
+	local now = os.clock() --#g:rate
+	if lastSpawn[player] and now - lastSpawn[player] < 2 then return end --#g:rate
+	lastSpawn[player] = now --#g:rate
+	local crate = Instance.new("Part")
+	crate.Parent = workspace --#u
+end
+return WorldService
+
+--@@ pathfind-compute style=plain
+--# guard rate RL005
+local PathfindingService = game:GetService("PathfindingService")
+local lastPath = {}
+game.ReplicatedStorage.Remotes.GoHome.OnServerEvent:Connect(function(player)
+	local now = os.clock() --#g:rate
+	if lastPath[player] and now - lastPath[player] < 3 then return end --#g:rate
+	lastPath[player] = now --#g:rate
+	local path = PathfindingService:CreatePath()
+	path:ComputeAsync(Vector3.new(0, 0, 0), Vector3.new(50, 0, 50)) --#u
+end)
+
+--@@ spawn-blink style=blink sender=Player
+--# guard rate RL005
+local Net = require(game:GetService("ServerScriptService").Network.Server)
+local lastSpawn = {}
+Net.SpawnCrate.On(function(Player)
+	local now = os.clock() --#g:rate
+	if lastSpawn[Player] and now - lastSpawn[Player] < 2 then return end --#g:rate
+	lastSpawn[Player] = now --#g:rate
+	local crate = Instance.new("Part")
+	crate.Parent = workspace --#u
+end)
+
+--@@ spawn-named-handler style=named-function
+--# guard rate RL005
+local lastSpawn = {}
+local function onSpawn(player)
+	local now = os.clock() --#g:rate
+	if lastSpawn[player] and now - lastSpawn[player] < 2 then return end --#g:rate
+	lastSpawn[player] = now --#g:rate
+	local crate = Instance.new("Part")
+	crate.Parent = workspace --#u
+end
+game.ReplicatedStorage.Remotes.SpawnCrate.OnServerEvent:Connect(onSpawn)
+
+--@@ spawn-nested-guard style=nested
+--# guard rate RL005 wrap=1
+game.ReplicatedStorage.Remotes.Crate.OnServerEvent:Connect(function(player)
+	if not player:GetAttribute("Busy") then --#g:rate
+		player:SetAttribute("Busy", true) --#g:rate
+		task.delay(2, function() --#g:rate
+			player:SetAttribute("Busy", nil) --#g:rate
+		end) --#g:rate
+		local crate = Instance.new("Part")
+		crate.Parent = workspace --#u
+	end --#g:rate
+end)

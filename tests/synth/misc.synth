@@ -1,0 +1,147 @@
+-- RL001 on strings, tables and vectors, purchase prompts, InvokeClient, and
+-- handlers reached through wrappers.
+
+--@@ nickname-string style=plain
+--# guard type RL001 var=name ty=string
+local Names = {}
+game.ReplicatedStorage.Remotes.SetNickname.OnServerEvent:Connect(function(player, name)
+	if typeof(name) ~= "string" then return end --#g:type
+	Names[player] = name:sub(1, 12) --#u
+end)
+
+--@@ vector-magnitude style=plain
+--# guard type RL001 var=dir ty=Vector3
+game.ReplicatedStorage.Remotes.Aim.OnServerEvent:Connect(function(player, dir)
+	if typeof(dir) ~= "Vector3" then return end --#g:type
+	player:SetAttribute("AimLength", dir.Magnitude) --#u
+end)
+
+--@@ inventory-slot-key style=plain
+--# guard type RL001 var=slot ty=number
+local Inventory = {}
+game.ReplicatedStorage.Remotes.Pick.OnServerEvent:Connect(function(player, slot)
+	if typeof(slot) ~= "number" then return end --#g:type
+	Inventory[slot] = player.Name --#u
+end)
+
+--@@ list-iteration style=plain
+--# guard type RL001 var=list ty=table
+game.ReplicatedStorage.Remotes.Batch.OnServerEvent:Connect(function(player, list)
+	if typeof(list) ~= "table" then return end --#g:type
+	for _, entry in pairs(list) do --#u
+		player:SetAttribute("Last", tostring(entry))
+	end
+end)
+
+--@@ chat-length-invoke style=invoke
+--# guard type RL001 var=msg ty=string
+game.ReplicatedStorage.Remotes.Say.OnServerInvoke = function(player, msg)
+	if type(msg) ~= "string" then return false end --#g:type
+	return #msg < 100 --#u
+end
+
+--@@ speed-multiplier-finite style=plain vuln=finite
+--# guard type RL001 var=factor ty=number
+--# guard finite RL002 var=factor
+local factors = {}
+game.ReplicatedStorage.Remotes.SetFactor.OnServerEvent:Connect(function(player, factor)
+	if typeof(factor) ~= "number" then return end --#g:type
+	if not math.isfinite(factor) then return end --#g:finite
+	factors[player] = factor * 2 --#u
+end)
+
+--@@ product-prompt style=plain vuln=member
+--# guard member RL004 var=productId tbl=PRODUCTS
+local MarketplaceService = game:GetService("MarketplaceService")
+local PRODUCTS = { [111] = true, [222] = true }
+game.ReplicatedStorage.Remotes.PromptProduct.OnServerEvent:Connect(function(player, productId)
+	if not PRODUCTS[productId] then return end --#g:member
+	MarketplaceService:PromptProductPurchase(player, productId) --#u
+end)
+
+--@@ gamepass-prompt-invoke style=invoke vuln=member
+--# guard member RL004 var=passId tbl=PASSES
+local MarketplaceService = game:GetService("MarketplaceService")
+local PASSES = { [333] = true }
+game.ReplicatedStorage.Remotes.PromptPass.OnServerInvoke = function(player, passId)
+	if not PASSES[passId] then return false end --#g:member
+	MarketplaceService:PromptGamePassPurchase(player, passId) --#u
+	return true
+end
+
+--@@ destroy-lookup-plot style=plain vuln=member
+--# guard member RL004 var=plotName tbl=OWNED[player]
+local Plots = {}
+local OWNED = {}
+game.ReplicatedStorage.Remotes.ClearPlot.OnServerEvent:Connect(function(player, plotName)
+	if not OWNED[player][plotName] then return end --#g:member
+	Plots[plotName]:Destroy() --#u
+end)
+
+--@@ invoke-client-plain style=plain vuln=invoke
+--# guard invoke RL006 kind=custom
+local Ask = game.ReplicatedStorage.Remotes.Ask
+game.ReplicatedStorage.Remotes.Join.OnServerEvent:Connect(function(player)
+	Ask:FireClient(player, "welcome") --#g:invoke
+end)
+--# bad invoke :: local answer = Ask:InvokeClient(player, "welcome")
+
+--@@ invoke-client-helper style=helper vuln=invoke
+--# guard invoke RL006 kind=custom
+local Ask = game.ReplicatedStorage.Remotes.Ask
+local function greet(player)
+	Ask:FireClient(player, "welcome") --#g:invoke
+end
+game.ReplicatedStorage.Remotes.Join.OnServerEvent:Connect(function(player)
+	greet(player)
+end)
+--# bad invoke :: local answer = Ask:InvokeClient(player, "welcome")
+
+--@@ invoke-client-pcall style=wrapped-call vuln=invoke
+--# guard invoke RL006 kind=custom
+local Ask = game.ReplicatedStorage.Remotes.Ask
+game.ReplicatedStorage.Remotes.Join.OnServerEvent:Connect(function(player)
+	pcall(function()
+		Ask:FireClient(player, "welcome") --#g:invoke
+	end)
+end)
+--# bad invoke :: local ok, answer = pcall(function() return Ask:InvokeClient(player, "welcome") end)
+
+--@@ buy-via-connect-wrapper style=wrapper vuln=low
+--# guard rate RL005
+--# guard type RL001,RL004 var=qty ty=number
+--# guard finite RL002 var=qty
+--# guard low RL004 var=qty lo=1 hi=9
+local Remotes = game.ReplicatedStorage.Remotes
+local lastBuy = {}
+local function listen(remote, fn)
+	remote.OnServerEvent:Connect(fn)
+end
+listen(Remotes.Buy, function(player, qty)
+	local now = os.clock() --#g:rate
+	if lastBuy[player] and now - lastBuy[player] < 1 then return end --#g:rate
+	lastBuy[player] = now --#g:rate
+	if typeof(qty) ~= "number" then return end --#g:type
+	if not math.isfinite(qty) then return end --#g:finite
+	if qty < 1 or qty > 9 then return end --#g:low
+	player.leaderstats.Coins.Value -= 9 * qty --#u
+end)
+
+--@@ buy-handler-table style=table-of-handlers vuln=low
+--# guard rate RL005
+--# guard type RL001,RL004 var=qty ty=number
+--# guard finite RL002 var=qty
+--# guard low RL004 var=qty lo=1 hi=9
+local Remotes = game.ReplicatedStorage.Remotes
+local lastBuy = {}
+local Handlers = {}
+function Handlers.Buy(player, qty)
+	local now = os.clock() --#g:rate
+	if lastBuy[player] and now - lastBuy[player] < 1 then return end --#g:rate
+	lastBuy[player] = now --#g:rate
+	if typeof(qty) ~= "number" then return end --#g:type
+	if not math.isfinite(qty) then return end --#g:finite
+	if qty < 1 or qty > 9 then return end --#g:low
+	player.leaderstats.Coins.Value -= 9 * qty --#u
+end
+Remotes.Buy.OnServerEvent:Connect(Handlers.Buy)
