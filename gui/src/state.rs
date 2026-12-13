@@ -672,7 +672,7 @@ mod tests {
         f.column = 9;
         let t = finding_text(&f);
         assert!(t.starts_with(
-            "Game.rbxl:ServerScriptService.Shop:4:9: warning[RL004/client-value-to-sink] msg\nHow to fix: "
+            "Game.rbxl:ServerScriptService.Shop:4:9: warning[RL004/client-value-to-sink] msg (high confidence)\nHow to fix: "
         ));
         assert!(t.ends_with("docs/rules/RL004.md"));
     }
