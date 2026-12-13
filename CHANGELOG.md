@@ -6,6 +6,38 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+Detection engine (0.8.0 line):
+
+- **Checks must dominate the use they protect.** A type, range, NaN,
+  ownership, distance or admin check now counts only where it holds: before
+  the use, in a block that still applies there, and in the right direction
+  (`if typeof(x) == "number" then return end` no longer counts as a type
+  check; a check in a sibling branch or after the use does not cover it).
+  Same-file helper functions are judged by what their body checks, not by
+  their name; `assert(...)`, `else` exits, local copies, `rawget` and
+  distances kept in locals are understood.
+- **Confidence levels** (`high`, `medium`, `low`) on every finding, shown in
+  text, JSON (`confidence`), SARIF (`properties.confidence`, `rank`) and the
+  desktop app (column and filter). Only high-confidence definite shapes stay
+  errors; uncertain shapes are capped at warning or note. New
+  `min_confidence` setting and `--min-confidence` option. See
+  `docs/confidence.md`.
+- RL005: a limiter must come before the costly work and hold there; names
+  such as `cooldown` count only when called or written; limiter helpers with
+  any name are recognised by their body (clock plus stored timestamp);
+  costly work in same-file helpers is reported at the call; remotes
+  registered by a same-file wrapper (`listen(remote, fn)`) are found.
+- New findings: a raw client value stored into a table slot (RL001), a
+  client string as `Instance.new` class name (RL004), a client value relayed
+  with `FireAllClients` and no limiter (RL005), `for ... in data or {}`
+  (RL001), damage or actions through a member found on a client-chosen
+  Instance (`target:FindFirstChildOfClass("Humanoid")`, RL003), and the
+  credit side of a transfer needs both bounds (RL004).
+- Fewer false findings: remotes registered only under
+  `if RunService:IsStudio()`, ownership checked against `workspace`/`game`,
+  and distance measured from a fixed world point are no longer counted as
+  protection or as exploits where they are not.
+
 - Test tooling: a synthetic mutation benchmark (`tests/synth.rs`, 82 handler
   templates, about 3500 generated files with known truth). It removes,
   displaces, branches or breaks one guard at a time and swaps guards for

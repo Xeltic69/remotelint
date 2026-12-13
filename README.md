@@ -444,6 +444,7 @@ rate_limiters = ["RateLimiter.consume"]       # silence RL005
 exclude = ["**/Vendor/**"]                     # globs relative to the scanned root
 client_dirs = ["UI"]                           # extra client-only folder names
 include_client = false
+min_confidence = "low"                         # low / medium / high: hide uncertain findings
 [rules]
 RL005 = "off"                                  # off / note / warning / error
 ```
@@ -710,10 +711,11 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
 
 ## Limitations
 
-* Syntactic and mostly flow-insensitive within a handler: an RL001 type
-  check must come before the use, but other checks count anywhere in the
-  handler, regardless of branch (RL005 rate-limit evidence is the exception:
-  evidence in one branch of an `if` does not cover a sibling branch). RL004 follows local copies, arithmetic,
+* Syntactic, but position-aware within a handler (0.8.0): a check counts
+  only where it dominates the use (before it, in a block that still holds,
+  rejecting in the right direction; see [docs/confidence.md](docs/confidence.md)).
+  Conditions that can never both hold (`x ~= x and x == math.huge`) and
+  one-sided bounds are not reasoned about. RL004 follows local copies, arithmetic,
   fields of client tables, loop variables and one level of same-file helper
   functions; deeper call chains and other modules are not followed.
 * Validation done in another function is invisible; arguments that are only

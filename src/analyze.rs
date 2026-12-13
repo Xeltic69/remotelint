@@ -1,8 +1,10 @@
 //! Core analysis: find server handlers in one Luau file and apply the rules.
 //!
-//! The analysis is purely syntactic and flow-insensitive inside a handler:
-//! a check anywhere in the handler counts, regardless of order. That keeps
-//! false positives low at the cost of missing some real issues (see README).
+//! The analysis is syntactic but position-aware inside a handler: a check
+//! protects a use only when it dominates it (it comes before the use, in a
+//! block that still holds there, and rejects in the right direction), and
+//! same-file helper functions are judged by what their bodies check. Every
+//! finding carries a confidence (see docs/confidence.md).
 
 use crate::config::{Config, RuleSetting, last_segment};
 use crate::rules::{Confidence, Level, find_rule};
@@ -17,6 +19,9 @@ use full_moon::tokenizer::{TokenReference, TokenType};
 use full_moon::visitors::{Visit, Visitor};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Facts a guard leaf establishes (name, signature) and the positions it covers.
+type LeafSigs = (BTreeSet<(String, Sig)>, Vec<Pos>);
 
 /// One reported problem.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1982,9 +1987,9 @@ fn mirrored_lower(reject_op: &str, value_on_left: bool) -> bool {
 fn pure_value_path(e: &Expression) -> bool {
     match strip(e) {
         Expression::Var(Var::Name(_)) => true,
-        Expression::Var(Var::Expression(ve)) => {
-            ve.suffixes().all(|s| matches!(s, Suffix::Index(Index::Dot { .. })))
-        }
+        Expression::Var(Var::Expression(ve)) => ve
+            .suffixes()
+            .all(|s| matches!(s, Suffix::Index(Index::Dot { .. }))),
         _ => false,
     }
 }
@@ -2112,7 +2117,9 @@ impl<'c> HandlerAnalysis<'c> {
             && let Prefix::Name(t) = ve.prefix()
             && let Some(n) = ident(t)
             && self.tracked(n)
-            && ve.suffixes().all(|s| matches!(s, Suffix::Index(Index::Dot { .. })))
+            && ve
+                .suffixes()
+                .all(|s| matches!(s, Suffix::Index(Index::Dot { .. })))
         {
             return Some(n.to_string());
         }
@@ -2477,11 +2484,9 @@ impl<'c> HandlerAnalysis<'c> {
                 if matches!(last.as_str(), "Health" | "MaxHealth")
                     && (prop.contains("Humanoid") || prop.contains("Character"))
                 {
-                    f.hostiles
-                        .push((pos, format!("assignment to `{prop}`")));
+                    f.hostiles.push((pos, format!("assignment to `{prop}`")));
                 } else {
-                    f.mutations
-                        .push((pos, format!("assignment to `{prop}`")));
+                    f.mutations.push((pos, format!("assignment to `{prop}`")));
                 }
                 self.escaped.insert(n);
             } else {
@@ -2860,7 +2865,7 @@ impl<'c> HandlerAnalysis<'c> {
     /// The facts one condition leaf implies when it is `t`. `None` for
     /// leaves that are not understood (their checks keep the plain rule:
     /// valid from the check to the end of its block).
-    fn leaf_sigs(&self, e: &Expression, t: bool) -> Option<(BTreeSet<(String, Sig)>, Vec<Pos>)> {
+    fn leaf_sigs(&self, e: &Expression, t: bool) -> Option<LeafSigs> {
         let mut out: BTreeSet<(String, Sig)> = BTreeSet::new();
         let mut extra: Vec<Pos> = Vec::new();
         let add = |this: &Self, p: &str, sig: Sig, out: &mut BTreeSet<(String, Sig)>| {
@@ -2887,7 +2892,8 @@ impl<'c> HandlerAnalysis<'c> {
                 if matches!(op.as_str(), "==" | "~=") {
                     let eq = (op == "==") == t;
                     let mut classified = false;
-                    for (side, other) in [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())]
+                    for (side, other) in
+                        [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())]
                     {
                         // `T[x] == nil` / `T[x] ~= nil`: membership.
                         if let Some((key, key_pos)) = bracket_key(side)
@@ -2983,15 +2989,25 @@ impl<'c> HandlerAnalysis<'c> {
                 }
                 // Ordering comparison: the constraint that holds when it is `t`.
                 let mut classified = false;
-                for (side, other, on_left) in [(lhs.as_ref(), rhs.as_ref(), true), (rhs.as_ref(), lhs.as_ref(), false)]
-                {
+                for (side, other, on_left) in [
+                    (lhs.as_ref(), rhs.as_ref(), true),
+                    (rhs.as_ref(), lhs.as_ref(), false),
+                ] {
                     let ps = self.params_in(side);
                     if ps.is_empty() {
                         continue;
                     }
                     classified = true;
-                    let oriented = if on_left { op.clone() } else { mirror_cmp(&op).to_string() };
-                    let eff = if t { oriented } else { negate_cmp(&oriented).to_string() };
+                    let oriented = if on_left {
+                        op.clone()
+                    } else {
+                        mirror_cmp(&op).to_string()
+                    };
+                    let eff = if t {
+                        oriented
+                    } else {
+                        negate_cmp(&oriented).to_string()
+                    };
                     let upper = matches!(eff.as_str(), "<" | "<=");
                     let text = compact(side);
                     let dist = text.contains(".Magnitude")
@@ -3147,8 +3163,16 @@ impl<'c> HandlerAnalysis<'c> {
                     "<" | ">" | "<=" | ">=" => {
                         // The side that carries the rights (rank, level).
                         let rights_left = any_ident(lhs.as_ref(), admin_word);
-                        let oriented = if rights_left { op.clone() } else { mirror_cmp(&op).to_string() };
-                        let eff = if t { oriented } else { negate_cmp(&oriented).to_string() };
+                        let oriented = if rights_left {
+                            op.clone()
+                        } else {
+                            mirror_cmp(&op).to_string()
+                        };
+                        let eff = if t {
+                            oriented
+                        } else {
+                            negate_cmp(&oriented).to_string()
+                        };
                         let _ = rhs;
                         Some(matches!(eff.as_str(), ">" | ">="))
                     }
@@ -3340,8 +3364,7 @@ impl Visitor for HandlerAnalysis<'_> {
                     }
                     if OWNERSHIP_METHODS.contains(&m.as_str())
                         && !within(pos_of(fc), &self.void_ranges)
-                        && !(m == "IsDescendantOf"
-                            && mc_first_arg(s).is_some_and(world_root))
+                        && !(m == "IsDescendantOf" && mc_first_arg(s).is_some_and(world_root))
                     {
                         self.mark(&n, Chk::Owned, pos_of(fc));
                     }
@@ -3482,16 +3505,13 @@ impl Visitor for HandlerAnalysis<'_> {
                         _ => {}
                     }
                     if is_t_lib || is_validator {
-                        self.validate_as(
-                            p,
-                            is_validator || t_checks_number(&call.callee),
-                            leaf,
-                        );
+                        self.validate_as(p, is_validator || t_checks_number(&call.callee), leaf);
                         if is_validator || t_checks_lower(&call.callee) {
                             self.mark(p, Chk::Lower, leaf);
                         }
                     }
-                    if OWNERSHIP_METHODS.contains(&last.as_str()) && !world_ownership(&call, &args) {
+                    if OWNERSHIP_METHODS.contains(&last.as_str()) && !world_ownership(&call, &args)
+                    {
                         self.mark(p, Chk::Owned, leaf);
                     }
                 }
@@ -3503,7 +3523,8 @@ impl Visitor for HandlerAnalysis<'_> {
                     }
                 }
             }
-            if OWNERSHIP_METHODS.contains(&last.as_str()) && !void && !world_ownership(&call, &args) {
+            if OWNERSHIP_METHODS.contains(&last.as_str()) && !void && !world_ownership(&call, &args)
+            {
                 for p in self.facts.keys().cloned().collect::<Vec<_>>() {
                     if call.receiver_names.contains(&p) {
                         self.mark(&p, Chk::Owned, leaf);
@@ -3538,10 +3559,8 @@ impl Visitor for HandlerAnalysis<'_> {
                 }
             }
             // A client-chosen class name or module path.
-            let first_flows: Vec<(String, bool)> = args
-                .first()
-                .map(|a| self.flows_of(a))
-                .unwrap_or_default();
+            let first_flows: Vec<(String, bool)> =
+                args.first().map(|a| self.flows_of(a)).unwrap_or_default();
             if matches!(call.callee.as_str(), "Instance.new" | "require") {
                 let what = if call.callee == "require" {
                     "`require()` as its module path"
@@ -4970,7 +4989,12 @@ fn analyze_handler(
     // limits nothing): it counts when it is called or used as an object
     // (`Cooldown.active(player)`, `limiter:Check()`), or written.
     let tokens: Vec<&TokenReference> = body.block().tokens().collect();
-    let text_at = |i: usize| tokens.get(i).map(|t| t.token().to_string()).unwrap_or_default();
+    let text_at = |i: usize| {
+        tokens
+            .get(i)
+            .map(|t| t.token().to_string())
+            .unwrap_or_default()
+    };
     let mut prev_is_access = false;
     for (i, t) in tokens.iter().enumerate() {
         if let Some(name) = ident(t)
@@ -5063,36 +5087,33 @@ fn analyze_handler(
     let mut rl003_params = HashSet::new();
     let mut reported_sinks = HashSet::new();
 
-    let mut report_sink = |found: &mut Vec<Finding>,
-                           param: &str,
-                           hit: &SinkHit,
-                           msg: String,
-                           conf: Confidence| {
-        // One report per argument and movement property: a client CFrame
-        // written to every limb is one problem.
-        let prop = last_segment(hit.sink.trim_matches('`')).to_string();
-        let key = if MOVEMENT_PROPS.contains(&prop.as_str()) {
-            prop
-        } else {
-            hit.sink.clone()
+    let mut report_sink =
+        |found: &mut Vec<Finding>, param: &str, hit: &SinkHit, msg: String, conf: Confidence| {
+            // One report per argument and movement property: a client CFrame
+            // written to every limb is one problem.
+            let prop = last_segment(hit.sink.trim_matches('`')).to_string();
+            let key = if MOVEMENT_PROPS.contains(&prop.as_str()) {
+                prop
+            } else {
+                hit.sink.clone()
+            };
+            if !reported_sinks.insert((param.to_string(), key)) {
+                return;
+            }
+            let mut fd = make_finding(
+                "RL004",
+                msg,
+                path,
+                hit.pos,
+                Some(param.to_string()),
+                remote.clone(),
+            );
+            if let Some(l) = hit.level {
+                fd.level = l;
+            }
+            fd.confidence = conf;
+            found.push(fd);
         };
-        if !reported_sinks.insert((param.to_string(), key)) {
-            return;
-        }
-        let mut fd = make_finding(
-            "RL004",
-            msg,
-            path,
-            hit.pos,
-            Some(param.to_string()),
-            remote.clone(),
-        );
-        if let Some(l) = hit.level {
-            fd.level = l;
-        }
-        fd.confidence = conf;
-        found.push(fd);
-    };
 
     for hit in &ha.sinks {
         for (p, names) in ha.roots(&hit.name) {
@@ -5147,9 +5168,8 @@ fn analyze_handler(
         let helper_name = last_segment(&call.callee).to_string();
         for hit in &h.sinks {
             for (hp_name, h_names) in h.roots(&hit.name) {
-                let h_facts: Vec<(&Facts, Pos)> = path_facts(&h, &h_names)
-                    .map(|f| (f, hit.pos))
-                    .collect();
+                let h_facts: Vec<(&Facts, Pos)> =
+                    path_facts(&h, &h_names).map(|f| (f, hit.pos)).collect();
                 let h_field =
                     hit.via_field || h_names.iter().any(|n| h.alias_via_field.contains(n));
                 for (src, src_field) in sources[&hp_name] {
@@ -5168,12 +5188,8 @@ fn analyze_handler(
                             continue;
                         }
                         let msg = sink_message(&p, "", &origin(&p), hit, Some(&helper_name));
-                        let conf = sink_confidence(
-                            hit,
-                            via_field,
-                            true,
-                            facts.iter().map(|(f, _)| *f),
-                        );
+                        let conf =
+                            sink_confidence(hit, via_field, true, facts.iter().map(|(f, _)| *f));
                         report_sink(&mut found, &p, hit, msg, conf);
                     }
                 }
@@ -5328,7 +5344,10 @@ fn analyze_handler(
         {
             let mut fd = make_finding(
                 "RL002",
-                format!("number argument `{p}`{} is used without a NaN/infinity check (`{p} ~= {p}` or math.isfinite); NaN passes every range check", origin(p)),
+                format!(
+                    "number argument `{p}`{} is used without a NaN/infinity check (`{p} ~= {p}` or math.isfinite); NaN passes every range check",
+                    origin(p)
+                ),
                 path,
                 pos,
                 Some(p.clone()),
@@ -5453,7 +5472,10 @@ fn analyze_handler(
     if let Some((what, _, _)) = unguarded {
         let mut fd = make_finding(
             "RL005",
-            format!("{label} handler for `{}` does costly or state-changing work ({what}) with no visible rate limit or debounce", site.remote),
+            format!(
+                "{label} handler for `{}` does costly or state-changing work ({what}) with no visible rate limit or debounce",
+                site.remote
+            ),
             path,
             site.pos,
             None,
@@ -5568,8 +5590,8 @@ fn studio_only_ranges(node: &impl Visit) -> Vec<(Pos, Pos)> {
                 .map(|t| t.token().to_string())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let positive = cond.contains("IsStudio ( )")
-                && !cond.split(' ').any(|w| w == "not" || w == "or");
+            let positive =
+                cond.contains("IsStudio ( )") && !cond.split(' ').any(|w| w == "not" || w == "or");
             if positive {
                 let mut end = pos_of(node.end_token());
                 if let Some(ei) = node.else_if()
