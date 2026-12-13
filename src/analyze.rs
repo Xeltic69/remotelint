@@ -5549,9 +5549,10 @@ fn nested_function_ranges(block: &Block) -> Vec<(Pos, Pos)> {
     n.0
 }
 
-/// A helper that tests a field flag in an `if` and writes the same field
-/// (`if not Tool.Enabled then return end ... Tool.Enabled = false`): its own
-/// debounce, whatever the field is called.
+/// A helper that tests a flag in an `if` and writes the same flag
+/// (`if not Tool.Enabled then return end ... Tool.Enabled = false`, or a
+/// plain `if not jumpEnabled ... jumpEnabled = false`): its own debounce,
+/// whatever the flag is called.
 fn flag_guarded(block: &Block) -> bool {
     #[derive(Default)]
     struct F {
@@ -5560,12 +5561,17 @@ fn flag_guarded(block: &Block) -> bool {
     }
     impl Visitor for F {
         fn visit_if(&mut self, node: &If) {
-            self.conds.push(compact(node.condition()));
+            let text: Vec<String> = node
+                .condition()
+                .tokens()
+                .map(|t| t.token().to_string())
+                .collect();
+            self.conds.push(text.join(" ").replace(" . ", "."));
         }
         fn visit_assignment(&mut self, a: &Assignment) {
             for v in a.variables() {
                 let t = compact(v);
-                if t.contains('.') && !t.contains(['(', '[']) {
+                if !t.contains(['(', '[']) {
                     self.writes.insert(t);
                 }
             }
@@ -5573,9 +5579,19 @@ fn flag_guarded(block: &Block) -> bool {
     }
     let mut f = F::default();
     block.visit(&mut f);
+    // The written name must stand alone in the condition (`Enabled` in
+    // `Tool.Enabled` counts, `Jump` inside `JumpEnabled` does not).
+    let standalone = |c: &str, w: &str| {
+        c.match_indices(w).any(|(i, _)| {
+            let before = c[..i].chars().next_back();
+            let after = c[i + w.len()..].chars().next();
+            let word = |ch: Option<char>| ch.is_some_and(|x| x.is_alphanumeric() || x == '_');
+            !word(before) && !word(after)
+        })
+    };
     f.writes
         .iter()
-        .any(|w| f.conds.iter().any(|c| c.contains(w.as_str())))
+        .any(|w| f.conds.iter().any(|c| standalone(c, w)))
 }
 
 /// Source ranges of `if RunService:IsStudio() then ... end` blocks (a plain

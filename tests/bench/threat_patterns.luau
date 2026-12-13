@@ -94,3 +94,25 @@ if RunService:IsStudio() then
 		end
 	end)
 end
+
+-- Costly work in a helper that debounces itself with a flag stays silent;
+-- the same helper without the flag is reported at the handler.
+local ready = true
+local function spawnBolt()
+	if not ready then return end
+	ready = false
+	local b = Instance.new("Part")
+	b.Parent = workspace
+	task.delay(1, function() ready = true end)
+end
+R.BoltGood.OnServerEvent:Connect(function(player)
+	spawnBolt()
+end)
+
+local function spawnRock()
+	local b = Instance.new("Part")
+	b.Parent = workspace
+end
+R.RockBad.OnServerEvent:Connect(function(player) --@expect RL005
+	spawnRock()
+end)
