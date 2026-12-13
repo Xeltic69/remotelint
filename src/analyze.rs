@@ -16,7 +16,7 @@ use full_moon::node::Node;
 use full_moon::tokenizer::{TokenReference, TokenType};
 use full_moon::visitors::{Visit, Visitor};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// One reported problem.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1203,46 +1203,117 @@ const TIME_CALLS: &[&str] = &[
     "Workspace:GetServerTimeNow",
 ];
 
-#[derive(Default, Debug)]
-struct Facts {
-    typed: bool,
-    /// Earliest position of a type check: RL001 only counts a check that
-    /// comes before the use.
-    typed_at: Option<Pos>,
-    number_typed: bool,
-    /// Checked to be a number value (`typeof(p) == "number"` or a validator);
-    /// unlike `number_typed`, `tonumber(p)` does not set it.
-    number_checked: bool,
-    finite: bool,
-    bounded: bool,
-    /// The value itself is range-limited (`p > 5`, `math.clamp(p, ..)`, a
-    /// lookup, a number validator), not only its length (`#p > 5`) or a
-    /// non-number validator (`t.string(p)`). Only this kind of bound carries
-    /// over to `tonumber(p)`.
-    value_bounded: bool,
+/// A source range `(start, end)` in `(line, column)` positions.
+type Range = (Pos, Pos);
+
+/// The whole handler (checks that hold from the first line on).
+const ALL: Range = ((0, 0), (usize::MAX, usize::MAX));
+
+/// The checks a client argument can pass. Each one holds only over the
+/// source ranges it dominates: from the check to the end of the block it
+/// stands in (an early-exit guard), or the branch it guards.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Chk {
+    /// A type check (`typeof`, `type`, `tonumber`, `assert`, a validator).
+    Typed,
+    /// `tonumber(p)` (not a typeof check of the value itself).
+    NumberTyped,
+    /// Checked to be a number value (`typeof(p) == "number"` or a validator).
+    NumberChecked,
+    Finite,
+    /// A bound that limits the value (an upper limit, a lookup, a distance).
+    Bounded,
+    /// The value itself is range-limited, not only its length.
+    ValueBounded,
     /// A check rejects values <= 0 (`p < 1`, `p <= 0`, `p > 0`, a lookup or
     /// a validator). `p < 0` is not enough: 0 is still allowed.
-    lower_bounded: bool,
-    owned: bool,
+    Lower,
+    Owned,
     /// Passed to a validator (by name, config, `t` or a wrapper schema).
-    validated: bool,
-    /// Compared through `.Magnitude` / `DistanceFromCharacter` (directly or
-    /// through a local computed from it): a hit-range check.
-    distance_checked: bool,
+    Validated,
+    /// Compared through `.Magnitude` / `DistanceFromCharacter`.
+    Distance,
+}
+
+const CHECKS: usize = 10;
+
+impl Chk {
+    /// What a condition must establish for this check to count.
+    fn sigs(self) -> &'static [Sig] {
+        match self {
+            Chk::Typed => &[Sig::Type, Sig::Call, Sig::Eq],
+            Chk::NumberTyped | Chk::NumberChecked => &[Sig::Type, Sig::Call],
+            Chk::Finite => &[Sig::Finite, Sig::Call],
+            Chk::Bounded | Chk::ValueBounded => &[Sig::Upper, Sig::Eq, Sig::Call, Sig::Dist],
+            Chk::Lower => &[Sig::Lower, Sig::Eq, Sig::Call],
+            Chk::Owned => &[Sig::Own, Sig::Eq, Sig::Call],
+            Chk::Validated => &[Sig::Call],
+            Chk::Distance => &[Sig::Dist],
+        }
+    }
+}
+
+/// A fact a guard condition establishes about a client value.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Sig {
+    Type,
+    Finite,
+    Upper,
+    Lower,
+    /// Equal to a known value, or a member of a server table.
+    Eq,
+    Own,
+    /// A validator call that passed.
+    Call,
+    Dist,
+}
+
+#[derive(Default, Debug, Clone)]
+struct Cov(Vec<Range>);
+
+impl Cov {
+    fn any(&self) -> bool {
+        !self.0.is_empty()
+    }
+    fn covers(&self, pos: Pos) -> bool {
+        self.0.iter().any(|(s, e)| *s <= pos && pos <= *e)
+    }
+    fn add(&mut self, r: Range) {
+        if !self.0.contains(&r) {
+            self.0.push(r);
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct Facts {
+    c: [Cov; CHECKS],
     instance_evidence: bool,
-    direct_use: Option<(Pos, &'static str)>,
-    numeric_use: Option<Pos>,
-    /// A numeric use outside a comparison (NaN inside a comparison only
-    /// makes the comparison false).
-    numeric_outside: bool,
-    /// First non-hostile change of a client-chosen Instance.
-    mutation: Option<(Pos, String)>,
-    /// First damage or health change of a client-chosen target.
-    hostile: Option<(Pos, String)>,
+    /// Every use of the value that needs a type check.
+    direct_uses: Vec<(Pos, &'static str)>,
+    /// Numeric uses; the flag says the use is outside a comparison (NaN
+    /// inside a comparison only makes the comparison false).
+    numeric_uses: Vec<(Pos, bool)>,
+    /// Non-hostile changes of a client-chosen Instance.
+    mutations: Vec<(Pos, String)>,
+    /// Damage or health changes of a client-chosen target.
+    hostiles: Vec<(Pos, String)>,
     /// First action on a client-chosen Player (kick, respawn, teleport, ban).
     player_action: Option<(Pos, String)>,
     /// `not typeof(p) == "T"`, which is always false.
     broken_guard: Option<(Pos, String)>,
+}
+
+impl Facts {
+    fn has(&self, c: Chk) -> bool {
+        self.c[c as usize].any()
+    }
+    fn at(&self, c: Chk, pos: Pos) -> bool {
+        self.c[c as usize].covers(pos)
+    }
+    fn set_all(&mut self, c: Chk) {
+        self.c[c as usize].add(ALL);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1269,6 +1340,8 @@ struct SinkHit {
 /// into a same-file function for RL004.
 struct HelperCall {
     callee: String,
+    /// Where the call stands (the caller's checks must dominate it).
+    pos: Pos,
     /// Tracked names flowing into each argument.
     args: Vec<Vec<(String, bool)>>,
     /// Index of the argument that is the sender itself.
@@ -1295,8 +1368,9 @@ struct HandlerAnalysis<'c> {
     /// Positions of time reads (`tick()`, `os.clock()`): evidence only when
     /// a timestamp is also written somewhere in the file.
     time_at: Vec<Pos>,
-    /// Positions of `T[p]` reads, and of `T[p] = v` writes (writes are not lookups).
-    lookups: Vec<(String, Pos)>,
+    /// `T[p]` reads (the argument, the key's position and the end of its
+    /// block), and the positions of `T[p] = v` writes (writes are not lookups).
+    lookups: Vec<(String, Pos, Pos)>,
     key_writes: HashSet<Pos>,
     /// Local aliases of client values: name -> tracked names its value
     /// comes from (`local a = amount`, `local cost = price * qty`, loop
@@ -1343,6 +1417,27 @@ struct HandlerAnalysis<'c> {
     created: Vec<(String, (Pos, Pos))>,
     /// First `x.Parent = ...` per local.
     parented: HashMap<String, Pos>,
+    /// End of every open block: a check dominates the rest of its block.
+    block_ends: Vec<Pos>,
+    /// Condition leaves understood by [`HandlerAnalysis::guard_if`]: what the
+    /// leaf's `if` establishes and where.
+    leaves: HashMap<Pos, LeafCtx>,
+    /// `local copy = x`: the name stands for the argument itself.
+    copy_of: HashMap<String, String>,
+    /// Same-file functions, to look into validators (the file's own).
+    functions: Option<&'c Functions>,
+    /// Nesting of helper analyses (a helper's helpers are not followed).
+    depth: u8,
+}
+
+/// What the `if` around a condition leaf establishes.
+struct LeafCtx {
+    /// Facts the whole condition implies in the region it guards.
+    allowed: std::rc::Rc<BTreeSet<(String, Sig)>>,
+    /// Last position the guard covers.
+    end: Pos,
+    /// The truth value the leaf has in that region.
+    truth: bool,
 }
 
 /// State of a name before a `local` in a nested block shadowed it.
@@ -1561,6 +1656,107 @@ fn number_literal(e: &Expression) -> Option<f64> {
 /// `x < lit` (or the mirrored forms) is a check that rejects values <= 0:
 /// `x < 1`, `x <= 0`, `x > 0`, `x >= 1` with a small literal. Larger
 /// literals are upper bounds; `x < 0` and `x >= 0` still allow 0.
+fn mirror_cmp(op: &str) -> &'static str {
+    match op {
+        "<" => ">",
+        ">" => "<",
+        "<=" => ">=",
+        ">=" => "<=",
+        "==" => "==",
+        _ => "~=",
+    }
+}
+
+/// Whether a block ends by leaving the handler or the loop iteration.
+fn exits(b: &Block) -> bool {
+    match b.last_stmt() {
+        Some(LastStmt::Return(_) | LastStmt::Break(_)) => true,
+        Some(other) => matches!(other, LastStmt::Continue(_)),
+        None => matches!(b.stmts().last(), Some(Stmt::FunctionCall(fc))
+            if compact(fc.prefix()) == "error"),
+    }
+}
+
+/// `T[key]` as the last step of a variable expression: the key and its position.
+fn bracket_key(e: &Expression) -> Option<(&Expression, Pos)> {
+    let Expression::Var(Var::Expression(ve)) = strip(e) else {
+        return None;
+    };
+    match ve.suffixes().last() {
+        Some(Suffix::Index(Index::Brackets { expression, .. })) => {
+            Some((expression.as_ref(), pos_of(expression.as_ref())))
+        }
+        _ => None,
+    }
+}
+
+/// Names assigned (not declared) in a block.
+#[derive(Default)]
+struct AssignedNames(HashSet<String>);
+
+impl Visitor for AssignedNames {
+    fn visit_assignment(&mut self, a: &Assignment) {
+        for v in a.variables() {
+            if let Var::Name(t) = v
+                && let Some(n) = ident(t)
+            {
+                self.0.insert(n.to_string());
+            }
+        }
+    }
+}
+
+fn sigs_of_check(c: Chk) -> &'static [Sig] {
+    match c {
+        Chk::Typed | Chk::NumberTyped | Chk::NumberChecked => &[Sig::Type],
+        Chk::Finite => &[Sig::Finite],
+        Chk::Bounded | Chk::ValueBounded => &[Sig::Upper],
+        Chk::Lower => &[Sig::Lower],
+        Chk::Owned => &[Sig::Own],
+        Chk::Distance => &[Sig::Dist],
+        Chk::Validated => &[Sig::Call],
+    }
+}
+
+fn negate_cmp(op: &str) -> &'static str {
+    match op {
+        "<" => ">=",
+        "<=" => ">",
+        ">" => "<=",
+        ">=" => "<",
+        "==" => "~=",
+        _ => "==",
+    }
+}
+
+/// Whether the comparison, in its rejecting form, leaves the value at or
+/// above something (`x < m` rejects below `m`).
+fn mirrored_lower(reject_op: &str, value_on_left: bool) -> bool {
+    let op = if value_on_left {
+        reject_op
+    } else {
+        match reject_op {
+            "<" => ">",
+            ">" => "<",
+            "<=" => ">=",
+            ">=" => "<=",
+            o => o,
+        }
+    };
+    matches!(op, "<" | "<=")
+}
+
+/// A plain path such as `MIN_QTY` or `Config.MinQty` (no calls).
+fn pure_value_path(e: &Expression) -> bool {
+    match strip(e) {
+        Expression::Var(Var::Name(_)) => true,
+        Expression::Var(Var::Expression(ve)) => {
+            ve.suffixes().all(|s| matches!(s, Suffix::Index(Index::Dot { .. })))
+        }
+        _ => false,
+    }
+}
+
 fn lower_bound_check(op: &str, lit: f64, value_on_left: bool) -> bool {
     if !(0.0..=1.0).contains(&lit) {
         return false;
@@ -1620,6 +1816,11 @@ impl<'c> HandlerAnalysis<'c> {
             decrements: HashMap::new(),
             created: Vec::new(),
             parented: HashMap::new(),
+            block_ends: Vec::new(),
+            leaves: HashMap::new(),
+            copy_of: HashMap::new(),
+            functions: None,
+            depth: 0,
         }
     }
 
@@ -1647,52 +1848,96 @@ impl<'c> HandlerAnalysis<'c> {
             .collect()
     }
 
+    /// The name an argument or copy of it stands for.
+    fn canon(&self, p: &str) -> String {
+        let mut n = p;
+        for _ in 0..16 {
+            match self.copy_of.get(n) {
+                Some(next) => n = next,
+                None => break,
+            }
+        }
+        n.to_string()
+    }
+
     fn f(&mut self, p: &str) -> &mut Facts {
-        self.facts.get_mut(p).expect("param")
+        let p = self.canon(p);
+        self.facts.get_mut(&p).expect("param")
+    }
+
+    /// The range a check at `leaf` covers, or `None` when the condition it
+    /// stands in does not establish it (an inverted or partial guard).
+    fn cover_range(&self, p: &str, chk: Chk, leaf: Pos) -> Option<Range> {
+        if leaf == (0, 0) {
+            return Some(ALL);
+        }
+        match self.leaf_range(p, chk, leaf) {
+            Some(r) => r,
+            None => {
+                let end = self.block_ends.last().copied().unwrap_or(ALL.1);
+                Some((leaf, end))
+            }
+        }
+    }
+
+    /// For a leaf of a recognised guard condition: the range it covers
+    /// (`Some(Some)`), or that the condition does not establish the check
+    /// (`Some(None)`). `None` for leaves outside such conditions.
+    fn leaf_range(&self, p: &str, chk: Chk, leaf: Pos) -> Option<Option<Range>> {
+        let lc = self.leaves.get(&leaf)?;
+        let p = self.canon(p);
+        let ok = lc
+            .allowed
+            .iter()
+            .any(|(v, s)| *v == p && chk.sigs().contains(s));
+        Some(ok.then_some((leaf, lc.end)))
+    }
+
+    /// Record that `p` passes check `chk` at `leaf`.
+    fn mark(&mut self, p: &str, chk: Chk, leaf: Pos) {
+        if let Some(r) = self.cover_range(p, chk, leaf) {
+            self.f(p).c[chk as usize].add(r);
+        }
+    }
+
+    fn mark_all(&mut self, p: &str, chk: Chk) {
+        self.f(p).set_all(chk);
     }
 
     fn mark_typed(&mut self, p: &str, pos: Pos) {
-        let f = self.f(p);
-        f.typed = true;
-        if f.typed_at.is_none_or(|t| pos < t) {
-            f.typed_at = Some(pos);
-        }
+        self.mark(p, Chk::Typed, pos);
     }
 
     fn use_direct(&mut self, p: &str, pos: Pos, kind: &'static str) {
-        let f = self.f(p);
-        if f.direct_use.is_none() {
-            f.direct_use = Some((pos, kind));
-        }
+        self.f(p).direct_uses.push((pos, kind));
     }
 
     fn use_numeric(&mut self, p: &str, pos: Pos) {
         let outside = !within(pos, &self.cmp_ranges);
-        let f = self.f(p);
-        if f.numeric_use.is_none() {
-            f.numeric_use = Some(pos);
-        }
-        f.numeric_outside |= outside;
+        self.f(p).numeric_uses.push((pos, outside));
     }
 
     fn validate_fully(&mut self, p: &str) {
         self.validate_as(p, true, (0, 0));
-        self.f(p).lower_bounded = true;
+        self.mark_all(p, Chk::Lower);
     }
 
     /// A passing validator. `number` is false for validators known to check
     /// for a non-number type (`t.string`): the argument itself is then still
     /// considered validated, but nothing carries over to `tonumber(p)`.
     fn validate_as(&mut self, p: &str, number: bool, pos: Pos) {
-        self.mark_typed(p, pos);
-        let f = self.f(p);
-        f.finite = true;
-        f.bounded = true;
-        f.owned = true;
-        f.validated = true;
+        for c in [
+            Chk::Typed,
+            Chk::Finite,
+            Chk::Bounded,
+            Chk::Owned,
+            Chk::Validated,
+        ] {
+            self.mark(p, c, pos);
+        }
         if number {
-            f.number_checked = true;
-            f.value_bounded = true;
+            self.mark(p, Chk::NumberChecked, pos);
+            self.mark(p, Chk::ValueBounded, pos);
         }
     }
 
@@ -1937,11 +2182,11 @@ impl<'c> HandlerAnalysis<'c> {
                 if matches!(last.as_str(), "Health" | "MaxHealth")
                     && (prop.contains("Humanoid") || prop.contains("Character"))
                 {
-                    if f.hostile.is_none() {
-                        f.hostile = Some((pos, format!("assignment to `{prop}`")));
-                    }
-                } else if f.mutation.is_none() {
-                    f.mutation = Some((pos, format!("assignment to `{prop}`")));
+                    f.hostiles
+                        .push((pos, format!("assignment to `{prop}`")));
+                } else {
+                    f.mutations
+                        .push((pos, format!("assignment to `{prop}`")));
                 }
                 self.escaped.insert(n);
             } else {
@@ -2159,9 +2404,393 @@ impl<'c> HandlerAnalysis<'c> {
         }
     }
 
+    /// What a same-file function checks about each of its parameters, judged
+    /// by its body (`None` when `callee` is not a function of this file).
+    fn helper_checks(&self, callee: &str) -> Option<Vec<Vec<Chk>>> {
+        if self.depth > 0 {
+            return None;
+        }
+        let hb = resolve_helper(self.functions?, callee)?;
+        let names: Vec<Option<String>> = hb
+            .parameters()
+            .iter()
+            .map(|p| match p {
+                Parameter::Name(t) => ident(t).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        const KINDS: [Chk; 9] = [
+            Chk::Typed,
+            Chk::NumberTyped,
+            Chk::NumberChecked,
+            Chk::Finite,
+            Chk::Bounded,
+            Chk::ValueBounded,
+            Chk::Lower,
+            Chk::Owned,
+            Chk::Distance,
+        ];
+        let mut out = Vec::new();
+        for n in &names {
+            let Some(n) = n else {
+                out.push(Vec::new());
+                continue;
+            };
+            let mut h = HandlerAnalysis::new(self.cfg, None, vec![n.clone()]);
+            h.depth = self.depth + 1;
+            hb.visit(&mut h);
+            let f = &h.facts[n];
+            out.push(KINDS.iter().copied().filter(|c| f.has(*c)).collect());
+        }
+        Some(out)
+    }
+
+    /// Names a check of `p` also establishes facts about: the argument it
+    /// was copied or computed from.
+    fn names_for(&self, p: &str) -> Vec<String> {
+        let mut roots = HashSet::new();
+        self.loose_roots(p, 0, &mut roots);
+        roots.insert(self.canon(p));
+        roots.insert(p.to_string());
+        roots.into_iter().collect()
+    }
+
+    /// Facts a condition implies in a region where it is known to be `t`
+    /// (`or` of failures when `t` is false, `and` of successes when true).
+    /// Understood leaves are recorded in `leaves` with their own truth value.
+    fn implied(
+        &self,
+        e: &Expression,
+        t: bool,
+        leaves: &mut Vec<(Pos, bool, Vec<Pos>)>,
+    ) -> BTreeSet<(String, Sig)> {
+        let e = strip(e);
+        if let Some(inner) = negated(e) {
+            return self.implied(inner, !t, leaves);
+        }
+        if let Expression::BinaryOperator { lhs, binop, rhs } = e {
+            let op = binop.token().token().to_string();
+            if op == "and" || op == "or" {
+                let a = self.implied(lhs, t, leaves);
+                let b = self.implied(rhs, t, leaves);
+                return if (op == "and") == t {
+                    a.union(&b).cloned().collect()
+                } else {
+                    a.intersection(&b).cloned().collect()
+                };
+            }
+        }
+        match self.leaf_sigs(e, t) {
+            Some((sigs, extra)) => {
+                leaves.push((pos_of(e), t, extra));
+                sigs
+            }
+            None => BTreeSet::new(),
+        }
+    }
+
+    /// The facts one condition leaf implies when it is `t`. `None` for
+    /// leaves that are not understood (their checks keep the plain rule:
+    /// valid from the check to the end of its block).
+    fn leaf_sigs(&self, e: &Expression, t: bool) -> Option<(BTreeSet<(String, Sig)>, Vec<Pos>)> {
+        let mut out: BTreeSet<(String, Sig)> = BTreeSet::new();
+        let mut extra: Vec<Pos> = Vec::new();
+        let add = |this: &Self, p: &str, sig: Sig, out: &mut BTreeSet<(String, Sig)>| {
+            for n in this.names_for(p) {
+                out.insert((this.canon(&n), sig));
+            }
+        };
+        match e {
+            Expression::BinaryOperator { lhs, binop, rhs } => {
+                let op = binop.token().token().to_string();
+                if !matches!(op.as_str(), "<" | ">" | "<=" | ">=" | "==" | "~=") {
+                    return None;
+                }
+                // `not typeof(x) == "T"` is the broken guard of RL001.
+                if negated(lhs).is_some() || negated(rhs).is_some() {
+                    return None;
+                }
+                if matches!(op.as_str(), "==" | "~=") {
+                    let eq = (op == "==") == t;
+                    let mut classified = false;
+                    for (side, other) in [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())]
+                    {
+                        // `T[x] == nil` / `T[x] ~= nil`: membership.
+                        if let Some((key, key_pos)) = bracket_key(side)
+                            && let Some(p) = self.param_of(key)
+                            && matches!(literal(other), Some(Literal::Nil))
+                        {
+                            classified = true;
+                            extra.push(key_pos);
+                            if !eq {
+                                add(self, &p, Sig::Eq, &mut out);
+                            }
+                            continue;
+                        }
+                        let ps = self.params_in(side);
+                        if ps.is_empty() {
+                            continue;
+                        }
+                        classified = true;
+                        let other_text = compact(other);
+                        let side_is_type_call = matches!(strip(side), Expression::FunctionCall(fc)
+                            if matches!(compact(fc.prefix()).as_str(), "typeof" | "type"));
+                        let direct = self.param_of(side);
+                        let other_sender = self.sender_based(other);
+                        let zero_div_zero = other_text == "0/0";
+                        for p in ps {
+                            let is_direct = direct.as_deref() == Some(p.as_str());
+                            match literal(other) {
+                                Some(Literal::Nil) => {}
+                                Some(Literal::Str(_)) if side_is_type_call => {
+                                    if eq {
+                                        add(self, &p, Sig::Type, &mut out);
+                                    }
+                                }
+                                Some(_) => {
+                                    if is_direct && eq {
+                                        add(self, &p, Sig::Eq, &mut out);
+                                    }
+                                }
+                                None => {
+                                    if other_text.contains("math.huge") {
+                                        if !eq {
+                                            add(self, &p, Sig::Finite, &mut out);
+                                        }
+                                    } else if side_is_type_call {
+                                        if eq {
+                                            add(self, &p, Sig::Type, &mut out);
+                                        }
+                                    } else if let (Some(a), Some(b)) =
+                                        (self.param_of(lhs), self.param_of(rhs))
+                                        && a == b
+                                    {
+                                        // `x ~= x` is false only for numbers
+                                        // that are not NaN.
+                                        if eq {
+                                            add(self, &a, Sig::Finite, &mut out);
+                                        }
+                                    } else if is_direct && !zero_div_zero {
+                                        if eq {
+                                            add(self, &p, Sig::Eq, &mut out);
+                                        }
+                                    } else if other_sender && eq {
+                                        add(self, &p, Sig::Own, &mut out);
+                                    }
+                                }
+                            }
+                        }
+                        // `x % 1 == 0` and `x - x == 0` hold only for finite numbers.
+                        if number_literal(other) == Some(0.0)
+                            && eq
+                            && let Expression::BinaryOperator {
+                                lhs: m_lhs,
+                                binop: m_op,
+                                rhs: m_rhs,
+                            } = strip(side)
+                        {
+                            let mop = m_op.token().token().to_string();
+                            if mop == "%"
+                                && number_literal(m_rhs) == Some(1.0)
+                                && let Some(p) = self.param_of(m_lhs)
+                            {
+                                add(self, &p, Sig::Finite, &mut out);
+                            }
+                            if mop == "-"
+                                && let (Some(a), Some(b)) =
+                                    (self.param_of(m_lhs), self.param_of(m_rhs))
+                                && a == b
+                            {
+                                add(self, &a, Sig::Finite, &mut out);
+                            }
+                        }
+                    }
+                    return classified.then_some((out, extra));
+                }
+                // Ordering comparison: the constraint that holds when it is `t`.
+                let mut classified = false;
+                for (side, other, on_left) in [(lhs.as_ref(), rhs.as_ref(), true), (rhs.as_ref(), lhs.as_ref(), false)]
+                {
+                    let ps = self.params_in(side);
+                    if ps.is_empty() {
+                        continue;
+                    }
+                    classified = true;
+                    let oriented = if on_left { op.clone() } else { mirror_cmp(&op).to_string() };
+                    let eff = if t { oriented } else { negate_cmp(&oriented).to_string() };
+                    let upper = matches!(eff.as_str(), "<" | "<=");
+                    let text = compact(side);
+                    let dist = text.contains(".Magnitude")
+                        || text.contains(".magnitude")
+                        || text.contains("DistanceFromCharacter");
+                    let huge = compact(other).contains("math.huge");
+                    for p in ps {
+                        if upper {
+                            add(self, &p, Sig::Upper, &mut out);
+                            if dist {
+                                add(self, &p, Sig::Dist, &mut out);
+                            }
+                        } else {
+                            add(self, &p, Sig::Lower, &mut out);
+                        }
+                        if huge {
+                            add(self, &p, Sig::Finite, &mut out);
+                        }
+                    }
+                }
+                classified.then_some((out, extra))
+            }
+            Expression::FunctionCall(fc) => {
+                let chain = call_chain(fc);
+                let [call] = chain.as_slice() else {
+                    return None;
+                };
+                let args = arg_exprs(call.args);
+                let last = last_segment(&call.callee).to_string();
+                let arg_params = self.params_in(call.args);
+                match call.callee.as_str() {
+                    "typeof" | "type" | "assert" => return None,
+                    "math.isfinite" => {
+                        if t {
+                            for p in &arg_params {
+                                add(self, p, Sig::Finite, &mut out);
+                            }
+                        }
+                        return Some((out, extra));
+                    }
+                    "tonumber" => {
+                        if t {
+                            for p in &arg_params {
+                                add(self, p, Sig::Type, &mut out);
+                            }
+                        }
+                        return Some((out, extra));
+                    }
+                    _ => {}
+                }
+                if call.method.as_deref() == Some("IsA") {
+                    if t {
+                        for p in self.facts.keys() {
+                            if call.receiver_names.contains(p) && self.tracked(p) {
+                                add(self, p, Sig::Type, &mut out);
+                            }
+                        }
+                    }
+                    return Some((out, extra));
+                }
+                if OWNERSHIP_METHODS.contains(&last.as_str()) {
+                    if t {
+                        let mut named: Vec<String> = arg_params.clone();
+                        named.extend(
+                            self.facts
+                                .keys()
+                                .filter(|p| call.receiver_names.contains(*p) && self.tracked(p))
+                                .cloned(),
+                        );
+                        for p in named {
+                            add(self, &p, Sig::Own, &mut out);
+                        }
+                    }
+                    return Some((out, extra));
+                }
+                if !self.cfg.is_validator(&call.callee)
+                    && let Some(h) = self.helper_checks(&call.callee)
+                {
+                    if t {
+                        for (i, a) in args.iter().enumerate() {
+                            if let (Some(p), Some(checks)) = (self.param_of(a), h.get(i)) {
+                                for c in checks {
+                                    for sig in sigs_of_check(*c) {
+                                        add(self, &p, *sig, &mut out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Some((out, extra));
+                }
+                let is_t_lib = call.callee.starts_with("t.") && call.method.is_none();
+                let is_validator = self.cfg.is_validator(&call.callee)
+                    || (call.method.is_none() || !call.receiver_is_root)
+                        && validator_by_name(&last)
+                        && !is_t_lib;
+                if is_t_lib || is_validator {
+                    if t {
+                        let mut named = arg_params.clone();
+                        if args.iter().any(|a| is_varargs(a)) {
+                            named.extend(self.vararg_params.iter().cloned());
+                        }
+                        for p in &named {
+                            add(self, p, Sig::Call, &mut out);
+                        }
+                    }
+                    return Some((out, extra));
+                }
+                None
+            }
+            Expression::Var(Var::Expression(_)) => {
+                // `if not Items[x] then return end`: membership.
+                let (key, key_pos) = bracket_key(e)?;
+                let p = self.param_of(key)?;
+                extra.push(key_pos);
+                if t {
+                    add(self, &p, Sig::Eq, &mut out);
+                }
+                Some((out, extra))
+            }
+            _ => None,
+        }
+    }
+
+    /// Register the leaves of the condition of `node` when it is a guard:
+    /// an early exit (`if bad then return end`), a positive branch or an
+    /// `else` that leaves. Conditions with `elseif` and branches that repair
+    /// the value (`if typeof(x) ~= "number" then x = 0 end`) keep the plain
+    /// rule.
+    fn guard_if(&mut self, node: &If) {
+        if node.else_if().is_some() {
+            return;
+        }
+        let enclosing = self.block_ends.last().copied().unwrap_or(ALL.1);
+        let else_block = node.else_block();
+        let (truth, end) = if exits(node.block()) {
+            (false, enclosing)
+        } else if else_block.is_some_and(exits) {
+            (true, enclosing)
+        } else {
+            let repaired = |b: &Block| {
+                let mut a = AssignedNames::default();
+                b.visit(&mut a);
+                a.0.iter().any(|n| self.tracked(n))
+            };
+            if repaired(node.block()) || else_block.is_some_and(repaired) {
+                return;
+            }
+            (true, range_of(node.block()).1)
+        };
+        self.register_guard(node.condition(), truth, end);
+    }
+
+    fn register_guard(&mut self, cond: &Expression, truth: bool, end: Pos) {
+        let mut leaves = Vec::new();
+        let allowed = std::rc::Rc::new(self.implied(cond, truth, &mut leaves));
+        for (pos, truth, extra) in leaves {
+            for at in std::iter::once(pos).chain(extra) {
+                self.leaves.insert(
+                    at,
+                    LeafCtx {
+                        allowed: allowed.clone(),
+                        end,
+                        truth,
+                    },
+                );
+            }
+        }
+    }
+
     /// A comparison through `.Magnitude` (or `DistanceFromCharacter`) is a
     /// hit-range check of every client value it is computed from.
-    fn distance_check(&mut self, side: &Expression) {
+    fn distance_check(&mut self, side: &Expression, leaf: Pos) {
         let text = compact(side);
         if !(text.contains(".Magnitude")
             || text.contains(".magnitude")
@@ -2174,17 +2803,19 @@ impl<'c> HandlerAnalysis<'c> {
             self.loose_roots(&n, 0, &mut roots);
         }
         for p in roots {
-            self.f(&p).distance_checked = true;
+            self.mark(&p, Chk::Distance, leaf);
         }
     }
 }
 
 impl Visitor for HandlerAnalysis<'_> {
-    fn visit_block(&mut self, _: &Block) {
+    fn visit_block(&mut self, b: &Block) {
         self.scopes.push(Vec::new());
+        self.block_ends.push(range_of(b).1);
     }
 
     fn visit_block_end(&mut self, _: &Block) {
+        self.block_ends.pop();
         // Locals of the block go out of scope: a later use of the name is
         // another variable (or a global).
         // Aliases are kept for reporting (sinks resolve them later); the name
@@ -2243,9 +2874,7 @@ impl Visitor for HandlerAnalysis<'_> {
                     if matches!(m.as_str(), "TakeDamage" | "BreakJoints") {
                         let f = self.f(&n);
                         f.instance_evidence = true;
-                        if f.hostile.is_none() {
-                            f.hostile = Some((pos, format!("`:{m}()`")));
-                        }
+                        f.hostiles.push((pos, format!("`:{m}()`")));
                     } else if matches!(m.as_str(), "Kick" | "LoadCharacter") {
                         let f = self.f(&n);
                         f.instance_evidence = true;
@@ -2256,12 +2885,10 @@ impl Visitor for HandlerAnalysis<'_> {
                         let f = self.f(&n);
                         // Only Instances have these methods.
                         f.instance_evidence = true;
-                        if f.mutation.is_none() {
-                            f.mutation = Some((pos, format!("`:{m}()`")));
-                        }
+                        f.mutations.push((pos, format!("`:{m}()`")));
                     }
                     if OWNERSHIP_METHODS.contains(&m.as_str()) {
-                        self.f(&n).owned = true;
+                        self.mark(&n, Chk::Owned, pos_of(fc));
                     }
                 }
             }
@@ -2270,7 +2897,8 @@ impl Visitor for HandlerAnalysis<'_> {
         for s in &suffixes {
             if let Suffix::Index(Index::Brackets { expression, .. }) = s {
                 if let Some(p) = self.param_of(expression) {
-                    self.lookups.push((p, pos_of(expression.as_ref())));
+                    let end = self.block_ends.last().copied().unwrap_or(ALL.1);
+                    self.lookups.push((p, pos_of(expression.as_ref()), end));
                 } else {
                     // A key computed from a client value (`self["Get" ..
                     // action]`) picks any member: not a membership check.
@@ -2318,22 +2946,40 @@ impl Visitor for HandlerAnalysis<'_> {
             }
 
             // Validation-like calls.
+            let leaf = pos_of(fc);
             let is_t_lib = call.callee.starts_with("t.") && call.method.is_none();
-            let is_validator = self.cfg.is_validator(&call.callee)
-                || (call.method.is_none() || !call.receiver_is_root)
-                    && validator_by_name(&last)
-                    && !is_t_lib;
+            // A same-file function is judged by what its body checks, not by
+            // its name (`isValid` that returns true checks nothing).
+            let helper = if self.cfg.is_validator(&call.callee) {
+                None
+            } else {
+                self.helper_checks(&call.callee)
+            };
+            let is_validator = helper.is_none()
+                && (self.cfg.is_validator(&call.callee)
+                    || (call.method.is_none() || !call.receiver_is_root)
+                        && validator_by_name(&last)
+                        && !is_t_lib);
             if !void {
                 let first_arg = args.first().map(|a| self.params_in(*a)).unwrap_or_default();
+                if let Some(h) = &helper {
+                    for (i, a) in args.iter().enumerate() {
+                        if let (Some(p), Some(checks)) = (self.param_of(a), h.get(i)) {
+                            for c in checks {
+                                self.mark(&p, *c, leaf);
+                            }
+                        }
+                    }
+                }
                 for p in &arg_params {
                     match call.callee.as_str() {
-                        "typeof" | "type" => self.mark_typed(p, call.pos),
-                        "assert" if first_arg.contains(p) => self.mark_typed(p, call.pos),
+                        "typeof" | "type" => self.mark_typed(p, leaf),
+                        "assert" if first_arg.contains(p) => self.mark_typed(p, leaf),
                         "tonumber" => {
-                            self.mark_typed(p, call.pos);
-                            self.f(p).number_typed = true;
+                            self.mark_typed(p, leaf);
+                            self.mark(p, Chk::NumberTyped, leaf);
                         }
-                        "math.isfinite" => self.f(p).finite = true,
+                        "math.isfinite" => self.mark(p, Chk::Finite, leaf),
                         // `math.min(r, -q + r)` limits nothing: a bound needs
                         // an argument free of client values.
                         "math.min" | "math.max"
@@ -2351,10 +2997,13 @@ impl Visitor for HandlerAnalysis<'_> {
                                     .any(|l| l > 0.0),
                                 _ => false,
                             };
-                            let f = self.f(p);
-                            f.bounded = true;
-                            f.value_bounded |= direct;
-                            f.lower_bounded |= lower;
+                            self.mark(p, Chk::Bounded, leaf);
+                            if direct {
+                                self.mark(p, Chk::ValueBounded, leaf);
+                            }
+                            if lower {
+                                self.mark(p, Chk::Lower, leaf);
+                            }
                         }
                         _ => {}
                     }
@@ -2362,28 +3011,28 @@ impl Visitor for HandlerAnalysis<'_> {
                         self.validate_as(
                             p,
                             is_validator || t_checks_number(&call.callee),
-                            call.pos,
+                            leaf,
                         );
                         if is_validator || t_checks_lower(&call.callee) {
-                            self.f(p).lower_bounded = true;
+                            self.mark(p, Chk::Lower, leaf);
                         }
                     }
                     if OWNERSHIP_METHODS.contains(&last.as_str()) {
-                        self.f(p).owned = true;
+                        self.mark(p, Chk::Owned, leaf);
                     }
                 }
                 // `check(...)`: the locals unpacked from `...` are validated.
                 if (is_t_lib || is_validator) && args.iter().any(|a| is_varargs(a)) {
                     for p in self.vararg_params.clone() {
-                        self.validate_as(&p, true, call.pos);
-                        self.f(&p).lower_bounded = true;
+                        self.validate_as(&p, true, leaf);
+                        self.mark(&p, Chk::Lower, leaf);
                     }
                 }
             }
             if OWNERSHIP_METHODS.contains(&last.as_str()) {
                 for p in self.facts.keys().cloned().collect::<Vec<_>>() {
                     if call.receiver_names.contains(&p) {
-                        self.f(&p).owned = true;
+                        self.mark(&p, Chk::Owned, leaf);
                     }
                 }
             }
@@ -2500,6 +3149,7 @@ impl Visitor for HandlerAnalysis<'_> {
                 if per_arg.iter().any(|a| !a.is_empty()) {
                     self.helper_calls.push(HelperCall {
                         callee: call.callee.clone(),
+                        pos: call.pos,
                         args: per_arg,
                         sender_arg,
                     });
@@ -2541,9 +3191,19 @@ impl Visitor for HandlerAnalysis<'_> {
                         }
                     }
                     "<" | ">" | "<=" | ">=" => {
+                        // The form of the check that rejects: `if x < 1 then
+                        // return end` rejects with `<`; when the guard is
+                        // assumed true (`if x >= 1 then ... end`) the
+                        // comparison is the accepting form.
+                        let truth = self.leaves.get(&check_pos).map(|l| l.truth);
+                        let reject_op = if truth == Some(true) {
+                            negate_cmp(&op).to_string()
+                        } else {
+                            op.clone()
+                        };
                         for (i, (side, other)) in sides.into_iter().enumerate() {
                             if !void {
-                                self.distance_check(side);
+                                self.distance_check(side, check_pos);
                             }
                             let direct = self.param_of(side);
                             let checked = if deep_operands || void {
@@ -2552,17 +3212,25 @@ impl Visitor for HandlerAnalysis<'_> {
                                 self.params_in(side)
                             };
                             for p in checked {
-                                self.f(&p).bounded = true;
+                                self.mark(&p, Chk::Bounded, check_pos);
                                 if direct.as_deref() == Some(p.as_str()) {
-                                    self.f(&p).value_bounded = true;
-                                    if let Some(l) = number_literal(other)
-                                        && lower_bound_check(&op, l, i == 0)
+                                    self.mark(&p, Chk::ValueBounded, check_pos);
+                                    if let Some(l) = number_literal(other) {
+                                        if lower_bound_check(&reject_op, l, i == 0) {
+                                            self.mark(&p, Chk::Lower, check_pos);
+                                        }
+                                    } else if mirrored_lower(&reject_op, i == 0)
+                                        && self.params_in(other).is_empty()
+                                        && !self.sender_based(other)
+                                        && pure_value_path(other)
                                     {
-                                        self.f(&p).lower_bounded = true;
+                                        // `if qty < MIN_QTY then return end`: a
+                                        // configured minimum is taken to be positive.
+                                        self.mark(&p, Chk::Lower, check_pos);
                                     }
                                 }
                                 if compact(other).contains("math.huge") {
-                                    self.f(&p).finite = true;
+                                    self.mark(&p, Chk::Finite, check_pos);
                                 }
                             }
                             if let Some(p) = self.param_of(side) {
@@ -2575,7 +3243,7 @@ impl Visitor for HandlerAnalysis<'_> {
                         if let (Some(a), Some(b)) = (self.param_of(lhs), self.param_of(rhs))
                             && a == b
                         {
-                            self.f(&a).finite = true;
+                            self.mark(&a, Chk::Finite, check_pos);
                             return;
                         }
                         if deep_operands || void {
@@ -2594,7 +3262,21 @@ impl Visitor for HandlerAnalysis<'_> {
                                 && number_literal(m_rhs) == Some(1.0)
                                 && let Some(p) = self.param_of(m_lhs)
                             {
-                                self.f(&p).finite = true;
+                                self.mark(&p, Chk::Finite, check_pos);
+                            }
+                            // `x - x ~= 0`: NaN and infinity make it NaN.
+                            if number_literal(other) == Some(0.0)
+                                && let Expression::BinaryOperator {
+                                    lhs: s_lhs,
+                                    binop: s_op,
+                                    rhs: s_rhs,
+                                } = strip(side)
+                                && s_op.token().token().to_string() == "-"
+                                && let (Some(a), Some(b)) =
+                                    (self.param_of(s_lhs), self.param_of(s_rhs))
+                                && a == b
+                            {
+                                self.mark(&a, Chk::Finite, check_pos);
                             }
                         }
                         // `not typeof(x) == "T"` is `(not typeof(x)) == "T"`:
@@ -2638,52 +3320,52 @@ impl Visitor for HandlerAnalysis<'_> {
                                     Some(Literal::Str(s)) => {
                                         if side_is_type_call {
                                             self.mark_typed(&p, check_pos);
-                                            let f = self.f(&p);
                                             if s == "number" {
-                                                f.number_typed = true;
-                                                f.number_checked = true;
+                                                self.mark(&p, Chk::NumberTyped, check_pos);
+                                                self.mark(&p, Chk::NumberChecked, check_pos);
                                             } else if s == "Instance" {
-                                                f.instance_evidence = true;
+                                                self.f(&p).instance_evidence = true;
                                             }
                                         } else if is_direct {
                                             self.mark_typed(&p, check_pos);
-                                            let f = self.f(&p);
-                                            f.bounded = true;
-                                            f.value_bounded = true;
+                                            self.mark(&p, Chk::Bounded, check_pos);
+                                            self.mark(&p, Chk::ValueBounded, check_pos);
                                             // `if p ~= 1 then return end`; `p == 0`
                                             // in a branch says nothing about the rest.
-                                            f.lower_bounded |= op == "~=";
+                                            if op == "~=" {
+                                                self.mark(&p, Chk::Lower, check_pos);
+                                            }
                                         }
                                     }
                                     Some(Literal::Other) => {
                                         if is_direct {
                                             self.mark_typed(&p, check_pos);
-                                            let f = self.f(&p);
-                                            f.bounded = true;
-                                            f.value_bounded = true;
+                                            self.mark(&p, Chk::Bounded, check_pos);
+                                            self.mark(&p, Chk::ValueBounded, check_pos);
                                             // `if p ~= 1 then return end`; `p == 0`
                                             // in a branch says nothing about the rest.
-                                            f.lower_bounded |= op == "~=";
+                                            if op == "~=" {
+                                                self.mark(&p, Chk::Lower, check_pos);
+                                            }
                                         }
                                     }
                                     None => {
                                         if other_text.contains("math.huge") {
-                                            self.f(&p).finite = true;
+                                            self.mark(&p, Chk::Finite, check_pos);
                                         } else if side_is_type_call {
                                             self.mark_typed(&p, check_pos);
                                         } else if is_direct {
                                             // Equal to a server value (or the
                                             // sender's): limited to that value.
-                                            let f = self.f(&p);
-                                            f.bounded = true;
-                                            f.value_bounded = true;
+                                            self.mark(&p, Chk::Bounded, check_pos);
+                                            self.mark(&p, Chk::ValueBounded, check_pos);
                                             if !other_client {
-                                                f.owned = true;
+                                                self.mark(&p, Chk::Owned, check_pos);
                                             }
                                         } else if other_sender {
                                             // `part.Owner.Value == player`:
                                             // ownership needs a sender side.
-                                            self.f(&p).owned = true;
+                                            self.mark(&p, Chk::Owned, check_pos);
                                         }
                                     }
                                 }
@@ -2723,7 +3405,8 @@ impl Visitor for HandlerAnalysis<'_> {
             for s in &suffixes {
                 if let Suffix::Index(Index::Brackets { expression, .. }) = s {
                     if let Some(p) = self.param_of(expression) {
-                        self.lookups.push((p, pos_of(expression.as_ref())));
+                        let end = self.block_ends.last().copied().unwrap_or(ALL.1);
+                        self.lookups.push((p, pos_of(expression.as_ref()), end));
                     } else {
                         self.escape(expression);
                     }
@@ -2779,6 +3462,7 @@ impl Visitor for HandlerAnalysis<'_> {
     }
 
     fn visit_if(&mut self, node: &If) {
+        self.guard_if(node);
         // `local stats = getComponent(instance, Stats)` then `if not stats
         // then return end`: the client value is one the server registered.
         if node.else_if().is_some()
@@ -2800,7 +3484,7 @@ impl Visitor for HandlerAnalysis<'_> {
             if let Some(args) = tested.and_then(|n| self.call_derived.get(n)).cloned() {
                 for p in args {
                     if self.tracked(&p) {
-                        self.f(&p).owned = true;
+                        self.mark(&p, Chk::Owned, pos_of(node));
                     }
                 }
             }
@@ -2848,9 +3532,9 @@ impl Visitor for HandlerAnalysis<'_> {
                         && matches!(ve.suffixes().last(),
                             Some(Suffix::Index(Index::Dot { name, .. })) if matches!(name.token().to_string().as_str(), "Unit" | "unit"))
                     {
-                        let f = self.f(&n);
-                        f.bounded = true;
-                        f.value_bounded = true;
+                        let at = pos_of(*var);
+                        self.mark(&n, Chk::Bounded, at);
+                        self.mark(&n, Chk::ValueBounded, at);
                     }
                 } else if self.locals.contains(&n) {
                     if let Some(r) = rhs
@@ -3494,12 +4178,16 @@ fn path_facts<'a>(
     path.iter().filter_map(|n| ha.facts.get(n))
 }
 
-fn sink_fires<'a>(cond: SinkCond, facts: impl Iterator<Item = &'a Facts> + Clone) -> bool {
+/// Whether a sink fires: no check of the facts (each with the position the
+/// check must dominate) covers it.
+fn sink_fires<'a>(cond: SinkCond, facts: impl Iterator<Item = (&'a Facts, Pos)> + Clone) -> bool {
     match cond {
         SinkCond::Always => true,
-        SinkCond::IfUnbounded => !facts.clone().any(|f| f.bounded),
-        SinkCond::IfUnboundedAndUnowned => !facts.clone().any(|f| f.bounded || f.owned),
-        SinkCond::IfNoLowerBound => !facts.clone().any(|f| f.lower_bounded),
+        SinkCond::IfUnbounded => !facts.clone().any(|(f, at)| f.at(Chk::Bounded, at)),
+        SinkCond::IfUnboundedAndUnowned => !facts
+            .clone()
+            .any(|(f, at)| f.at(Chk::Bounded, at) || f.at(Chk::Owned, at)),
+        SinkCond::IfNoLowerBound => !facts.clone().any(|(f, at)| f.at(Chk::Lower, at)),
     }
 }
 
@@ -3651,16 +4339,17 @@ fn analyze_handler(
     }
 
     let mut ha = HandlerAnalysis::new(cfg, sender, params);
+    ha.functions = Some(functions);
     // Vararg arguments come into scope at their `local x = ...` declaration.
     ha.dead.extend(vararg_params.iter().cloned());
     ha.vararg_params = vararg_params;
     ha.vararg_decls = varargs.decls;
     for a in &aliases {
-        let f = ha.f(&a.alias);
-        f.typed = true;
-        f.typed_at = Some((0, 0));
-        f.number_typed = true;
-        f.finite |= a.finite;
+        ha.mark_all(&a.alias, Chk::Typed);
+        ha.mark_all(&a.alias, Chk::NumberTyped);
+        if a.finite {
+            ha.mark_all(&a.alias, Chk::Finite);
+        }
     }
     for t in &vararg_tables {
         // Built by the handler itself: always a table.
@@ -3721,13 +4410,17 @@ fn analyze_handler(
         ha.rate_at.extend(t);
     }
     // Lookups `T[p]` (reads only) count as membership validation.
-    for (p, pos) in std::mem::take(&mut ha.lookups) {
+    for (p, pos, end) in std::mem::take(&mut ha.lookups) {
         if !ha.key_writes.contains(&pos) {
-            ha.mark_typed(&p, pos);
-            let f = ha.f(&p);
-            f.bounded = true;
-            f.value_bounded = true;
-            f.lower_bounded = true;
+            for c in [Chk::Typed, Chk::Bounded, Chk::ValueBounded, Chk::Lower] {
+                let r = match ha.leaf_range(&p, c, pos) {
+                    Some(r) => r,
+                    None => Some((pos, end)),
+                };
+                if let Some(r) = r {
+                    ha.f(&p).c[c as usize].add(r);
+                }
+            }
         }
     }
     // A bound on the source value makes the alias bounded too (comparing a
@@ -3739,14 +4432,19 @@ fn analyze_handler(
     for a in &aliases {
         let s = &ha.facts[&a.source];
         let (finite, bounded, lower) = (
-            s.finite && s.number_checked,
-            s.value_bounded,
-            s.value_bounded && s.lower_bounded,
+            s.has(Chk::Finite) && s.has(Chk::NumberChecked),
+            s.has(Chk::ValueBounded),
+            s.has(Chk::ValueBounded) && s.has(Chk::Lower),
         );
-        let f = ha.f(&a.alias);
-        f.finite |= finite;
-        f.bounded |= bounded;
-        f.lower_bounded |= lower;
+        for (on, c) in [
+            (finite, Chk::Finite),
+            (bounded, Chk::Bounded),
+            (lower, Chk::Lower),
+        ] {
+            if on {
+                ha.mark_all(&a.alias, c);
+            }
+        }
     }
     // Client arguments whose value leaves the handler.
     let escaped: HashSet<String> = ha
@@ -3800,7 +4498,7 @@ fn analyze_handler(
             if via_field && facts.clone().any(|f| f.instance_evidence) {
                 continue;
             }
-            if !sink_fires(hit.cond, facts) {
+            if !sink_fires(hit.cond, facts.map(|f| (f, hit.pos))) {
                 continue;
             }
             let msg = sink_message(&p, &hit.name, &origin(&p), hit, None);
@@ -3844,18 +4542,21 @@ fn analyze_handler(
         let helper_name = last_segment(&call.callee).to_string();
         for hit in &h.sinks {
             for (hp_name, h_names) in h.roots(&hit.name) {
-                let h_facts: Vec<&Facts> = path_facts(&h, &h_names).collect();
+                let h_facts: Vec<(&Facts, Pos)> = path_facts(&h, &h_names)
+                    .map(|f| (f, hit.pos))
+                    .collect();
                 let h_field =
                     hit.via_field || h_names.iter().any(|n| h.alias_via_field.contains(n));
                 for (src, src_field) in sources[&hp_name] {
                     for (p, names) in ha.roots(src) {
-                        let facts: Vec<&Facts> = path_facts(&ha, &names)
+                        let facts: Vec<(&Facts, Pos)> = path_facts(&ha, &names)
+                            .map(|f| (f, call.pos))
                             .chain(h_facts.iter().copied())
                             .collect();
                         let via_field = h_field
                             || *src_field
                             || names.iter().any(|n| ha.alias_via_field.contains(n));
-                        if via_field && facts.iter().any(|f| f.instance_evidence) {
+                        if via_field && facts.iter().any(|(f, _)| f.instance_evidence) {
                             continue;
                         }
                         if !sink_fires(hit.cond, facts.iter().copied()) {
@@ -3872,6 +4573,14 @@ fn analyze_handler(
     let admin = admin_evidence(body.block());
     for p in &ha.params {
         let f = &ha.facts[p];
+        let hostile = f
+            .hostiles
+            .iter()
+            .find(|(at, _)| !(f.at(Chk::Distance, *at) || f.at(Chk::Validated, *at)));
+        let mutation = f
+            .mutations
+            .iter()
+            .find(|(at, _)| !(f.at(Chk::Owned, *at) || f.at(Chk::Distance, *at)));
         let finding = if let Some((pos, what)) = &f.player_action
             && !admin
         {
@@ -3881,9 +4590,7 @@ fn analyze_handler(
                     "client-chosen Player `{p}` is the target of {what} without an admin or permission check: any player can do this to any other player"
                 ),
             ))
-        } else if let Some((pos, what)) = &f.hostile
-            && !(f.distance_checked || f.validated)
-        {
+        } else if let Some((pos, what)) = hostile {
             Some((
                 *pos,
                 format!(
@@ -3891,8 +4598,7 @@ fn analyze_handler(
                 ),
             ))
         } else if f.instance_evidence
-            && !(f.owned || f.distance_checked)
-            && let Some((pos, what)) = &f.mutation
+            && let Some((pos, what)) = mutation
         {
             Some((
                 *pos,
@@ -3918,9 +4624,9 @@ fn analyze_handler(
     for p in &ha.params {
         let f = &ha.facts[p];
         let escapes = escaped.contains(p);
-        if !f.owned && !rl003_params.contains(p) {
+        if !rl003_params.contains(p) {
             if let Some((pos, text)) = &f.broken_guard
-                && f.typed_at.is_none()
+                && !f.has(Chk::Typed)
             {
                 found.push(make_finding(
                     "RL001",
@@ -3930,10 +4636,13 @@ fn analyze_handler(
                     Some(p.clone()),
                     remote.clone(),
                 ));
-            } else if let Some((pos, kind)) = f.direct_use
-                && f.typed_at.is_none_or(|t| t > pos)
+            } else if let Some((pos, kind)) = f
+                .direct_uses
+                .iter()
+                .find(|(at, _)| !(f.at(Chk::Typed, *at) || f.at(Chk::Owned, *at)))
+                .copied()
             {
-                let check = if f.typed_at.is_some() {
+                let check = if f.has(Chk::Typed) {
                     "before its type check (move the check before the first use)"
                 } else {
                     "without a type check (typeof/type/tonumber/assert/t/validator)"
@@ -3961,10 +4670,15 @@ fn analyze_handler(
                 found.push(fd);
             }
         }
-        if f.number_typed
-            && !f.finite
-            && let Some(pos) = f.numeric_use
-            && (f.numeric_outside || stored.contains(p))
+        if let Some((pos, _)) = f
+            .numeric_uses
+            .iter()
+            .find(|(at, outside)| {
+                (*outside || stored.contains(p))
+                    && !f.at(Chk::Finite, *at)
+                    && (f.at(Chk::NumberTyped, *at) || f.at(Chk::NumberChecked, *at))
+            })
+            .copied()
         {
             found.push(make_finding(
                 "RL002",
@@ -4001,7 +4715,7 @@ fn analyze_handler(
     let free: Vec<String> = ha
         .params
         .iter()
-        .filter(|p| !ha.facts[*p].value_bounded)
+        .filter(|p| !ha.facts[*p].has(Chk::ValueBounded))
         .cloned()
         .collect();
     let guards = cost_guards(
