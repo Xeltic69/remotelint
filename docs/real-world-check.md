@@ -546,3 +546,25 @@ limit. Rescan with the fixed build:
 * Tuning repositories (41): 156 findings; 3 low-impact RL005 notes on
   purchases bounded by the money they spend (`Throw` CarryUpgrade,
   CheckMoney, Rebirth) are gone, nothing else changed.
+
+## 0.8.0 line: independent check on 26 unseen repositories
+
+The detection engine changes of the 0.8.0 line (checks must dominate the use
+they protect, confidence levels, limiter and wrapper discovery) were
+developed against the synthetic benchmark and 104 tuning repositories. They
+were then run once, without any further change, on 26 other public Roblox
+repositories that were never used for tuning (a snapshot of each default
+branch at scan time).
+
+* Findings: 53 with 0.7.0, 59 with the 0.8.0 line (7 added, 1 replaced by a
+  finding of another rule on the same line). Only the difference was
+  reviewed; the 52 findings both builds report were not re-labelled.
+* The 7 added findings, read in the source: 1 false positive (an argument
+  checked through a checker object's `:assert(target)` method, not
+  recognised as a type check), 2 abusable (an unthrottled HTTP call with
+  client-built URL parts, and a client table key written before any check),
+  4 low impact (respawn spam, a comparison that only throws, an unthrottled
+  relay, an arithmetic use before the type check).
+* No finding that 0.7.0 reported was dropped without a replacement.
+
+This is a small sample; it shows no large regression, not an accuracy figure.
