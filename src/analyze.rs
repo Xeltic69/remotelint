@@ -1402,6 +1402,8 @@ enum Sig {
     /// A validator call that passed.
     Call,
     Dist,
+    /// The sender passed an admin or permission check.
+    Admin,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -1562,6 +1564,10 @@ struct HandlerAnalysis<'c> {
     copy_of: HashMap<String, String>,
     /// Source ranges of all blocks (a rate limit covers the rest of its block).
     blocks: Vec<Range>,
+    /// Where the sender has passed an admin or permission check.
+    admin: Cov,
+    /// Calls that may be same-file helpers: callee and position.
+    plain_calls: Vec<(String, Pos)>,
     /// Sender-keyed reads (`last[player]`) and the condition ranges of `if`s:
     /// a read inside a condition is a check of per-player state.
     rate_reads: Vec<Pos>,
@@ -1872,6 +1878,58 @@ fn sigs_of_check(c: Chk) -> &'static [Sig] {
     }
 }
 
+/// First argument of a method call suffix.
+fn mc_first_arg(s: &Suffix) -> Option<&Expression> {
+    match s {
+        Suffix::Call(Call::MethodCall(mc)) => arg_exprs(mc.args()).first().copied(),
+        _ => None,
+    }
+}
+
+/// `x:IsDescendantOf(workspace)` / `workspace:IsAncestorOf(x)`.
+fn world_ownership(call: &CallInfo, args: &[&Expression]) -> bool {
+    match call.method.as_deref() {
+        Some("IsDescendantOf") => args.first().is_some_and(|a| world_root(a)),
+        Some("IsAncestorOf") => matches!(
+            call.callee.split(':').next().unwrap_or(""),
+            "workspace" | "Workspace" | "game" | "game.Workspace"
+        ),
+        _ => false,
+    }
+}
+
+/// `workspace`, `game` and friends: an ownership check against the whole
+/// world checks nothing.
+fn world_root(e: &Expression) -> bool {
+    matches!(
+        compact(strip(e)).as_str(),
+        "workspace" | "Workspace" | "game" | "game.Workspace" | "game.Players" | "script"
+    )
+}
+
+/// Words of identifiers that make a condition an admin or permission check.
+const ADMIN_WORDS: &[&str] = &[
+    "admin",
+    "moderator",
+    "staff",
+    "whitelist",
+    "permission",
+    "authori",
+    "creatorid",
+    "rankingroup",
+    "roleingroup",
+    "isingroup",
+    "developer",
+    "isdev",
+    "isowner",
+    "ismod",
+];
+
+fn admin_word(n: &str) -> bool {
+    let l = n.to_ascii_lowercase();
+    ADMIN_WORDS.iter().any(|w| l.contains(w))
+}
+
 fn negate_cmp(op: &str) -> &'static str {
     match op {
         "<" => ">=",
@@ -1974,6 +2032,8 @@ impl<'c> HandlerAnalysis<'c> {
             leaves: HashMap::new(),
             copy_of: HashMap::new(),
             blocks: Vec::new(),
+            admin: Cov::default(),
+            plain_calls: Vec::new(),
             rate_reads: Vec::new(),
             cond_ranges: Vec::new(),
             write_targets: HashSet::new(),
@@ -2761,6 +2821,12 @@ impl<'c> HandlerAnalysis<'c> {
                 out.insert((this.canon(&n), sig));
             }
         };
+        if let Some(valid_when) = self.admin_leaf(e, t) {
+            if valid_when {
+                out.insert(("<admin>".to_string(), Sig::Admin));
+            }
+            return Some((out, extra));
+        }
         match e {
             Expression::BinaryOperator { lhs, binop, rhs } => {
                 let op = binop.token().token().to_string();
@@ -2940,7 +3006,7 @@ impl<'c> HandlerAnalysis<'c> {
                     return Some((out, extra));
                 }
                 if OWNERSHIP_METHODS.contains(&last.as_str()) {
-                    if t {
+                    if t && !world_ownership(call, &args) {
                         let mut named: Vec<String> = arg_params.clone();
                         named.extend(
                             self.facts
@@ -3003,6 +3069,49 @@ impl<'c> HandlerAnalysis<'c> {
         }
     }
 
+    /// A leaf that checks the sender's rights: `Some(true)` when it passes in
+    /// the region where the leaf is `t`. `None` for other leaves.
+    fn admin_leaf(&self, e: &Expression, t: bool) -> Option<bool> {
+        let sender_ref = {
+            let names = referenced_names(e);
+            self.sender.as_ref().is_some_and(|s| names.contains(s))
+                || self.sender_locals.iter().any(|l| names.contains(l))
+                || compact(e).contains("game.CreatorId")
+        };
+        if !sender_ref || !self.params_in(e).is_empty() {
+            return None;
+        }
+        // A same-file function is admin-like when its body checks rights.
+        if let Expression::FunctionCall(fc) = e
+            && let [call] = call_chain(fc).as_slice()
+            && let Some(f) = self.functions
+            && let Some(hb) = resolve_helper(f, &call.callee)
+        {
+            return admin_evidence(hb.block()).then_some(t);
+        }
+        if !any_ident(e, admin_word) {
+            return None;
+        }
+        match e {
+            Expression::BinaryOperator { lhs, binop, rhs } => {
+                let op = binop.token().token().to_string();
+                match op.as_str() {
+                    "==" | "~=" => Some((op == "==") == t),
+                    "<" | ">" | "<=" | ">=" => {
+                        // The side that carries the rights (rank, level).
+                        let rights_left = any_ident(lhs.as_ref(), admin_word);
+                        let oriented = if rights_left { op.clone() } else { mirror_cmp(&op).to_string() };
+                        let eff = if t { oriented } else { negate_cmp(&oriented).to_string() };
+                        let _ = rhs;
+                        Some(matches!(eff.as_str(), ">" | ">="))
+                    }
+                    _ => None,
+                }
+            }
+            _ => Some(t),
+        }
+    }
+
     /// Register the leaves of the condition of `node` when it is a guard:
     /// an early exit (`if bad then return end`), a positive branch or an
     /// `else` that leaves. Conditions with `elseif` and branches that repair
@@ -3035,6 +3144,11 @@ impl<'c> HandlerAnalysis<'c> {
     fn register_guard(&mut self, cond: &Expression, truth: bool, end: Pos) {
         let mut leaves = Vec::new();
         let allowed = std::rc::Rc::new(self.implied(cond, truth, &mut leaves));
+        if allowed.iter().any(|(_, s)| *s == Sig::Admin)
+            && let Some(start) = leaves.iter().map(|l| l.0).min()
+        {
+            self.admin.add((start, end));
+        }
         for (pos, truth, extra) in leaves {
             for at in std::iter::once(pos).chain(extra) {
                 self.leaves.insert(
@@ -3054,6 +3168,14 @@ impl<'c> HandlerAnalysis<'c> {
     fn distance_check(&mut self, side: &Expression, leaf: Pos) {
         let text = compact(side);
         let mut roots = HashSet::new();
+        // A distance from a fixed world point (`workspace.Spawn.Position`)
+        // says nothing about the sender's reach.
+        let names = referenced_names(side);
+        let sender_ref = self.sender.as_ref().is_some_and(|s| names.contains(s))
+            || self.sender_locals.iter().any(|l| names.contains(l));
+        if (text.contains("workspace.") || text.contains("game.")) && !sender_ref {
+            return;
+        }
         // `local dist = (target.Position - root.Position).Magnitude`, then
         // `if dist > 12 then return end`.
         for n in referenced_names(side) {
@@ -3158,7 +3280,11 @@ impl Visitor for HandlerAnalysis<'_> {
                         f.instance_evidence = true;
                         f.mutations.push((pos, format!("`:{m}()`")));
                     }
-                    if OWNERSHIP_METHODS.contains(&m.as_str()) {
+                    if OWNERSHIP_METHODS.contains(&m.as_str())
+                        && !within(pos_of(fc), &self.void_ranges)
+                        && !(m == "IsDescendantOf"
+                            && mc_first_arg(s).is_some_and(world_root))
+                    {
                         self.mark(&n, Chk::Owned, pos_of(fc));
                     }
                 }
@@ -3169,7 +3295,9 @@ impl Visitor for HandlerAnalysis<'_> {
             if let Suffix::Index(Index::Brackets { expression, .. }) = s {
                 if let Some(p) = self.param_of(expression) {
                     let end = self.block_ends.last().copied().unwrap_or(ALL.1);
-                    self.lookups.push((p, pos_of(expression.as_ref()), end));
+                    if !within(pos_of(expression.as_ref()), &self.void_ranges) {
+                        self.lookups.push((p, pos_of(expression.as_ref()), end));
+                    }
                 } else {
                     // A key computed from a client value (`self["Get" ..
                     // action]`) picks any member: not a membership check.
@@ -3195,6 +3323,16 @@ impl Visitor for HandlerAnalysis<'_> {
             }
             let arg_params = self.params_in(call.args);
             let direct_args: Vec<String> = args.iter().filter_map(|e| self.param_of(e)).collect();
+            if call.callee == "assert"
+                && let Some(first) = args.first()
+            {
+                self.cond_ranges.push(range_of(*first));
+                let end = self.block_ends.last().copied().unwrap_or(ALL.1);
+                self.register_guard(first, true, end);
+            }
+            if !pure_call(&call.callee) && !call.callee.contains(['(', '[']) {
+                self.plain_calls.push((call.callee.clone(), pos_of(fc)));
+            }
             if call.callee == "rawget"
                 && let Some(key) = args.get(1)
                 && let Some(p) = self.param_of(key)
@@ -3295,7 +3433,7 @@ impl Visitor for HandlerAnalysis<'_> {
                             self.mark(p, Chk::Lower, leaf);
                         }
                     }
-                    if OWNERSHIP_METHODS.contains(&last.as_str()) {
+                    if OWNERSHIP_METHODS.contains(&last.as_str()) && !world_ownership(&call, &args) {
                         self.mark(p, Chk::Owned, leaf);
                     }
                 }
@@ -3307,7 +3445,7 @@ impl Visitor for HandlerAnalysis<'_> {
                     }
                 }
             }
-            if OWNERSHIP_METHODS.contains(&last.as_str()) {
+            if OWNERSHIP_METHODS.contains(&last.as_str()) && !void && !world_ownership(&call, &args) {
                 for p in self.facts.keys().cloned().collect::<Vec<_>>() {
                     if call.receiver_names.contains(&p) {
                         self.mark(&p, Chk::Owned, leaf);
@@ -3691,7 +3829,9 @@ impl Visitor for HandlerAnalysis<'_> {
                 if let Suffix::Index(Index::Brackets { expression, .. }) = s {
                     if let Some(p) = self.param_of(expression) {
                         let end = self.block_ends.last().copied().unwrap_or(ALL.1);
-                        self.lookups.push((p, pos_of(expression.as_ref()), end));
+                        if !within(pos_of(expression.as_ref()), &self.void_ranges) {
+                            self.lookups.push((p, pos_of(expression.as_ref()), end));
+                        }
                     } else {
                         self.escape(expression);
                     }
@@ -4545,26 +4685,7 @@ fn sink_message(
 /// handler (`isAdmin(player)`, `Admins[player.UserId]`, `game.CreatorId`,
 /// `player:GetRankInGroup(id)`).
 fn admin_evidence(block: &Block) -> bool {
-    const WORDS: &[&str] = &[
-        "admin",
-        "moderator",
-        "staff",
-        "whitelist",
-        "permission",
-        "authori",
-        "creatorid",
-        "rankingroup",
-        "roleingroup",
-        "isingroup",
-        "developer",
-        "isdev",
-        "isowner",
-        "ismod",
-    ];
-    any_ident(block, |n| {
-        let l = n.to_ascii_lowercase();
-        WORDS.iter().any(|w| l.contains(w))
-    })
+    any_ident(block, admin_word)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4909,7 +5030,22 @@ fn analyze_handler(
         }
     }
 
-    let admin = admin_evidence(body.block());
+    // Admin words outside conditions (`local isAdmin = ...`) count from there on.
+    {
+        let mut prev_is_access = false;
+        let toks: Vec<&TokenReference> = body.block().tokens().collect();
+        for t in toks {
+            if let Some(n) = ident(t)
+                && !prev_is_access
+                && admin_word(n)
+                && !within(pos_of(t), &ha.cond_ranges)
+            {
+                ha.admin.add((pos_of(t), ALL.1));
+            }
+            let text = t.token().to_string();
+            prev_is_access = text == "." || text == ":";
+        }
+    }
     for p in &ha.params {
         let f = &ha.facts[p];
         let hostile = f
@@ -4921,7 +5057,7 @@ fn analyze_handler(
             .iter()
             .find(|(at, _)| !(f.at(Chk::Owned, *at) || f.at(Chk::Distance, *at)));
         let finding = if let Some((pos, what)) = &f.player_action
-            && !admin
+            && !ha.admin.covers(*pos)
         {
             Some((
                 *pos,
@@ -5038,6 +5174,37 @@ fn analyze_handler(
     found.retain(|f| f.rule_id != "RL001" || !rl004.contains(&(f.param.clone(), f.line)));
     out.extend(found);
 
+    // Costly work in a same-file helper the handler calls counts at the call
+    // (a helper with a limiter or timestamp of its own is left alone).
+    for (callee, at) in std::mem::take(&mut ha.plain_calls) {
+        // Knit client methods that forward to `self.Server:X` are thin
+        // delegates, not the place a limiter belongs.
+        if callee.contains(':') {
+            continue;
+        }
+        let Some(hb) = resolve_helper(functions, &callee) else {
+            continue;
+        };
+        if hb.start_position() == body.start_position()
+            || any_ident(hb.block(), |n| {
+                let l = n.to_ascii_lowercase();
+                RATE_WORDS.iter().any(|w| l.contains(w))
+            })
+            || reads_time(hb.block())
+        {
+            continue;
+        }
+        let mut h = HandlerAnalysis::new(cfg, None, Vec::new());
+        h.depth = 1;
+        hb.visit(&mut h);
+        for (what, _, creation) in h.costly {
+            ha.costly.push((
+                format!("{what} in `{}()`", last_segment(&callee)),
+                at,
+                creation,
+            ));
+        }
+    }
     // An Instance created into a local takes effect when it is parented: an
     // unparented one is garbage. Its cost counts at the `x.Parent =` line.
     for (n, range) in &ha.created {
