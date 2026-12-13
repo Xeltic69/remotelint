@@ -632,8 +632,128 @@ fn string_literal(e: &Expression) -> Option<String> {
     }
 }
 
+/// A function that registers its callback argument on a remote
+/// (`local function listen(remote, fn) remote.OnServerEvent:Connect(fn) end`).
+struct RegisterWrapper {
+    remote_param: usize,
+    callback_param: usize,
+    invoke: bool,
+    /// Parameter names, to drop the wrapper's own (unresolvable) registration.
+    remote_name: String,
+    callback_name: String,
+}
+
+/// Finds [`RegisterWrapper`]s by function name.
+#[derive(Default)]
+struct WrapperScan {
+    found: HashMap<String, RegisterWrapper>,
+}
+
+struct RegisterCalls<'a> {
+    params: &'a [String],
+    hit: Option<(usize, usize, bool)>,
+}
+
+impl Visitor for RegisterCalls<'_> {
+    fn visit_function_call(&mut self, fc: &FunctionCall) {
+        let mut path = match fc.prefix() {
+            Prefix::Name(t) => ident(t).unwrap_or_default().to_string(),
+            _ => return,
+        };
+        for s in fc.suffixes() {
+            match s {
+                Suffix::Index(i) => path.push_str(&compact(i)),
+                Suffix::Call(Call::MethodCall(mc)) => {
+                    let m = mc.name().token().to_string();
+                    if matches!(m.as_str(), "Connect" | "connect" | "Once")
+                        && let Some(remote) = path.strip_suffix(".OnServerEvent")
+                        && let Some(r) = self.params.iter().position(|p| p == remote)
+                        && let Some(cb) = arg_exprs(mc.args()).first().and_then(|a| as_name(a))
+                        && let Some(c) = self.params.iter().position(|p| p == cb)
+                    {
+                        self.hit = Some((r, c, false));
+                    }
+                    path.push(':');
+                    path.push_str(&m);
+                    path.push_str("()");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn visit_assignment(&mut self, a: &Assignment) {
+        for (var, rhs) in a.variables().iter().zip(a.expressions().iter()) {
+            let target = compact(var);
+            if let Some(remote) = target.strip_suffix(".OnServerInvoke")
+                && let Some(r) = self.params.iter().position(|p| p == remote)
+                && let Some(cb) = as_name(rhs)
+                && let Some(c) = self.params.iter().position(|p| p == cb)
+            {
+                self.hit = Some((r, c, true));
+            }
+        }
+    }
+}
+
+impl WrapperScan {
+    fn check(&mut self, name: String, body: &FunctionBody) {
+        let params: Vec<String> = body
+            .parameters()
+            .iter()
+            .filter_map(|p| match p {
+                Parameter::Name(t) => ident(t).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        if params.len() < 2 {
+            return;
+        }
+        let mut rc = RegisterCalls {
+            params: &params,
+            hit: None,
+        };
+        body.block().visit(&mut rc);
+        if let Some((r, c, invoke)) = rc.hit {
+            let remote_name = params[r].clone();
+            let callback_name = params[c].clone();
+            self.found.insert(
+                name,
+                RegisterWrapper {
+                    remote_param: r,
+                    callback_param: c,
+                    invoke,
+                    remote_name,
+                    callback_name,
+                },
+            );
+        }
+    }
+}
+
+impl Visitor for WrapperScan {
+    fn visit_local_function(&mut self, lf: &LocalFunction) {
+        if let Some(n) = ident(lf.name()) {
+            self.check(n.to_string(), lf.body());
+        }
+    }
+
+    fn visit_function_declaration(&mut self, fd: &FunctionDeclaration) {
+        self.check(compact(fd.name()), fd.body());
+    }
+
+    fn visit_local_assignment(&mut self, la: &LocalAssignment) {
+        for (n, e) in la.names().iter().zip(la.expressions().iter()) {
+            if let (Some(n), Expression::Function(f)) = (ident(n), strip(e)) {
+                self.check(n.to_string(), f.body());
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Discovery {
+    wrappers: HashMap<String, RegisterWrapper>,
     handlers: Vec<HandlerSite>,
     /// Function declarations by name: (line, body).
     functions: HashMap<String, Vec<(usize, FunctionBody)>>,
@@ -961,6 +1081,22 @@ impl Visitor for Discovery {
                 Suffix::Call(Call::AnonymousCall(args)) => {
                     let args = arg_exprs(args);
                     let callee = path.clone();
+                    if let Some(w) = self.wrappers.get(&callee)
+                        && let (Some(remote), Some(cb)) =
+                            (args.get(w.remote_param), args.get(w.callback_param))
+                    {
+                        let kind = if w.invoke {
+                            HandlerKind::Invoke
+                        } else {
+                            HandlerKind::Event
+                        };
+                        self.handlers.push(HandlerSite::new(
+                            compact(*remote),
+                            kind,
+                            pos_of(fc),
+                            Discovery::target_from_expr(cb),
+                        ));
+                    }
                     self.library_call(&callee, &args, pos_of(fc));
                     path.push_str("()");
                     self.chain_call(&callee, &args, path.clone());
@@ -3610,6 +3746,15 @@ impl Visitor for HandlerAnalysis<'_> {
         }
     }
 
+    fn visit_return(&mut self, r: &full_moon::ast::Return) {
+        // A helper's `return v >= m` is a check that holds when true.
+        if self.depth > 0 {
+            for e in r.returns() {
+                self.register_guard(e, true, ALL.1);
+            }
+        }
+    }
+
     fn visit_if(&mut self, node: &If) {
         self.cond_ranges.push(range_of(node.condition()));
         if let Some(ei) = node.else_if() {
@@ -3973,11 +4118,28 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
     let ast = result.ast();
     let mut bindings = Bindings::default();
     ast.nodes().visit(&mut bindings);
+    let mut scan = WrapperScan::default();
+    ast.nodes().visit(&mut scan);
+    let wrappers = scan.found;
     let mut disc = Discovery {
         bindings,
+        wrappers,
         ..Discovery::default()
     };
     ast.nodes().visit(&mut disc);
+    // The wrapper's own `remote.OnServerEvent:Connect(fn)` is not a handler.
+    if !disc.wrappers.is_empty() {
+        let inner: Vec<(String, String)> = disc
+            .wrappers
+            .values()
+            .map(|w| (w.remote_name.clone(), w.callback_name.clone()))
+            .collect();
+        disc.handlers.retain(|h| {
+            !inner.iter().any(|(r, c)| {
+                h.remote == *r && matches!(&h.target, HandlerTarget::Named(n) if n == c)
+            })
+        });
+    }
     // `X.Client:Method` / `X.Client.Signal:Connect` only count as Knit handlers
     // in a file that uses Knit (a `Knit` name or a `CreateService` call).
     let uses_knit = ast
