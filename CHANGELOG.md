@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Test tooling: a synthetic mutation benchmark (`tests/synth.rs`, 82 handler
+  templates, about 3500 generated files with known truth). It removes,
+  displaces, branches or breaks one guard at a time and swaps guards for
+  equivalent shapes, then reports recall and false positives per rule; a
+  checked-in baseline makes the test fail when accuracy gets worse.
+
 ## [0.7.0] - 2026-12-11
 
 First release since 0.4.1 (0.5.0 to 0.6.2 were never tagged). This entry
