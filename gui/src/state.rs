@@ -3,7 +3,7 @@
 //! unit-tested; the egui code in `app.rs` only displays it.
 
 use remotelint::config::CONFIG_FILE_NAME;
-use remotelint::rules::find_rule;
+use remotelint::rules::{Confidence, find_rule};
 use remotelint::{Config, Finding, Level, Report, output};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -281,6 +281,8 @@ pub struct Filter {
     /// Case-insensitive text matched against message, location, rule,
     /// remote and argument.
     pub search: String,
+    /// Findings below this confidence are hidden.
+    pub min_confidence: Confidence,
 }
 
 impl Filter {
@@ -288,6 +290,7 @@ impl Filter {
         !self.hidden_rules.is_empty()
             || !self.hidden_levels.is_empty()
             || !self.search.trim().is_empty()
+            || self.min_confidence != Confidence::Low
     }
 
     pub fn rule_shown(&self, id: &str) -> bool {
@@ -311,7 +314,10 @@ impl Filter {
     }
 
     pub fn matches(&self, f: &Finding) -> bool {
-        if !self.rule_shown(&f.rule_id) || !self.level_shown(f.level) {
+        if !self.rule_shown(&f.rule_id)
+            || !self.level_shown(f.level)
+            || f.confidence < self.min_confidence
+        {
             return false;
         }
         let needle = self.search.trim().to_lowercase();
@@ -450,14 +456,15 @@ pub fn summary(report: &Report) -> String {
 /// Text copied by "Copy": the CLI's report line plus the fix hint.
 pub fn finding_text(f: &Finding) -> String {
     let mut s = format!(
-        "{}:{}:{}: {}[{}/{}] {}",
+        "{}:{}:{}: {}[{}/{}] {} ({} confidence)",
         location(f),
         f.line,
         f.column,
         f.level.as_str(),
         f.rule_id,
         f.rule_name,
-        f.message
+        f.message,
+        f.confidence
     );
     if let Some(rule) = find_rule(&f.rule_id) {
         s.push_str(&format!("\nHow to fix: {}\n{}", rule.fix, rule.help_uri()));
@@ -565,6 +572,7 @@ mod tests {
             rule_id: r.id.to_string(),
             rule_name: r.name.to_string(),
             level,
+            confidence: Confidence::High,
             message: msg.to_string(),
             path: path.to_string(),
             line,

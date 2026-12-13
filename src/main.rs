@@ -83,6 +83,12 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = FailOn::Note)]
     fail_on: FailOn,
 
+    /// Report only findings of at least this confidence (`low` shows
+    /// everything, `high` only definite exploit shapes). Overrides
+    /// `min_confidence` in remotelint.toml.
+    #[arg(long, value_name = "LEVEL", value_parser = ["low", "medium", "high"])]
+    min_confidence: Option<String>,
+
     /// Do not let files that could not be parsed or read make the exit code
     /// 1 (they are still reported).
     #[arg(long)]
@@ -153,6 +159,11 @@ const INIT_CONFIG: &str = r#"# remotelint.toml: settings for remotelint (https:/
 
 # Also scan client folders and LocalScripts.
 # include_client = false
+
+# Report only findings of at least this confidence: "low" (default, everything),
+# "medium" (drops notes about low-impact or indirect shapes) or "high" (only
+# definite exploit shapes with no relevant check anywhere).
+# min_confidence = "low"
 
 # Rojo project file used to tell client from server folders (default:
 # default.project.json in the scanned folder or its parents).
@@ -225,6 +236,9 @@ fn run(cli: Cli) -> Result<bool, String> {
     };
     if cli.include_client {
         cfg.include_client = true;
+    }
+    if let Some(c) = &cli.min_confidence {
+        cfg.min_confidence = Some(c.clone());
     }
     if let Some(p) = &cli.project {
         // Like Rojo, a directory means its default.project.json(c).

@@ -5,7 +5,7 @@
 //! false positives low at the cost of missing some real issues (see README).
 
 use crate::config::{Config, RuleSetting, last_segment};
-use crate::rules::{Level, find_rule};
+use crate::rules::{Confidence, Level, find_rule};
 use full_moon::LuaVersion;
 use full_moon::ast::{
     Assignment, Block, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall,
@@ -24,6 +24,8 @@ pub struct Finding {
     pub rule_id: String,
     pub rule_name: String,
     pub level: Level,
+    /// How sure the linter is that this is a real, exploitable problem.
+    pub confidence: Confidence,
     pub message: String,
     pub path: String,
     pub line: usize,
@@ -4387,6 +4389,7 @@ fn make_finding(
         rule_id: rule.id.to_string(),
         rule_name: rule.name.to_string(),
         level: rule.default_level,
+        confidence: Confidence::High,
         message,
         path: path.to_string(),
         line: pos.0,
@@ -4650,6 +4653,41 @@ fn sink_fires<'a>(cond: SinkCond, facts: impl Iterator<Item = (&'a Facts, Pos)> 
             .clone()
             .any(|(f, at)| f.at(Chk::Bounded, at) || f.at(Chk::Owned, at)),
         SinkCond::IfNoLowerBound => !facts.clone().any(|(f, at)| f.at(Chk::Lower, at)),
+    }
+}
+
+/// Confidence of an RL004 sink: a definite sink with no related check
+/// anywhere is high; a related check that does not dominate, a field of the
+/// value, or a helper in between make it medium; Marketplace calls are low.
+fn sink_confidence<'a>(
+    hit: &SinkHit,
+    via_field: bool,
+    helper: bool,
+    facts: impl Iterator<Item = &'a Facts> + Clone,
+) -> Confidence {
+    if hit.sink.contains("MarketplaceService") {
+        return Confidence::Low;
+    }
+    // Damage, health and currency gains from a client value need no check to
+    // be a bug: that is definite even through a helper or a field.
+    if hit.cond == SinkCond::Always {
+        return Confidence::High;
+    }
+    if helper || via_field {
+        return Confidence::Medium;
+    }
+    let related = match hit.cond {
+        SinkCond::Always => false,
+        SinkCond::IfUnbounded => facts.clone().any(|f| f.has(Chk::Bounded)),
+        SinkCond::IfUnboundedAndUnowned => facts
+            .clone()
+            .any(|f| f.has(Chk::Bounded) || f.has(Chk::Owned)),
+        SinkCond::IfNoLowerBound => facts.clone().any(|f| f.has(Chk::Lower)),
+    };
+    if related {
+        Confidence::Medium
+    } else {
+        Confidence::High
     }
 }
 
@@ -4924,7 +4962,11 @@ fn analyze_handler(
     let mut rl003_params = HashSet::new();
     let mut reported_sinks = HashSet::new();
 
-    let mut report_sink = |found: &mut Vec<Finding>, param: &str, hit: &SinkHit, msg: String| {
+    let mut report_sink = |found: &mut Vec<Finding>,
+                           param: &str,
+                           hit: &SinkHit,
+                           msg: String,
+                           conf: Confidence| {
         // One report per argument and movement property: a client CFrame
         // written to every limb is one problem.
         let prop = last_segment(hit.sink.trim_matches('`')).to_string();
@@ -4947,6 +4989,7 @@ fn analyze_handler(
         if let Some(l) = hit.level {
             fd.level = l;
         }
+        fd.confidence = conf;
         found.push(fd);
     };
 
@@ -4962,7 +5005,8 @@ fn analyze_handler(
                 continue;
             }
             let msg = sink_message(&p, &hit.name, &origin(&p), hit, None);
-            report_sink(&mut found, &p, hit, msg);
+            let conf = sink_confidence(hit, via_field, false, path_facts(&ha, &names));
+            report_sink(&mut found, &p, hit, msg, conf);
         }
     }
 
@@ -5023,13 +5067,20 @@ fn analyze_handler(
                             continue;
                         }
                         let msg = sink_message(&p, "", &origin(&p), hit, Some(&helper_name));
-                        report_sink(&mut found, &p, hit, msg);
+                        let conf = sink_confidence(
+                            hit,
+                            via_field,
+                            true,
+                            facts.iter().map(|(f, _)| *f),
+                        );
+                        report_sink(&mut found, &p, hit, msg, conf);
                     }
                 }
             }
         }
     }
 
+    let admin_anywhere = admin_evidence(body.block());
     // Admin words outside conditions (`local isAdmin = ...`) count from there on.
     {
         let mut prev_is_access = false;
@@ -5064,6 +5115,11 @@ fn analyze_handler(
                 format!(
                     "client-chosen Player `{p}` is the target of {what} without an admin or permission check: any player can do this to any other player"
                 ),
+                if admin_anywhere {
+                    Confidence::Medium
+                } else {
+                    Confidence::High
+                },
             ))
         } else if let Some((pos, what)) = hostile {
             Some((
@@ -5071,6 +5127,11 @@ fn analyze_handler(
                 format!(
                     "client-chosen target `{p}` is damaged ({what}) without a distance or hit check: an exploiter can hit any target anywhere (a team or self check is not a hit check)"
                 ),
+                if f.has(Chk::Distance) || f.has(Chk::Validated) {
+                    Confidence::Medium
+                } else {
+                    Confidence::High
+                },
             ))
         } else if f.instance_evidence
             && let Some((pos, what)) = mutation
@@ -5080,20 +5141,20 @@ fn analyze_handler(
                 format!(
                     "client-supplied Instance `{p}` is modified ({what}) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison with the sender)"
                 ),
+                if f.has(Chk::Owned) || f.has(Chk::Distance) {
+                    Confidence::Medium
+                } else {
+                    Confidence::High
+                },
             ))
         } else {
             None
         };
-        if let Some((pos, msg)) = finding {
+        if let Some((pos, msg, conf)) = finding {
             rl003_params.insert(p.clone());
-            found.push(make_finding(
-                "RL003",
-                msg,
-                path,
-                pos,
-                Some(p.clone()),
-                remote.clone(),
-            ));
+            let mut fd = make_finding("RL003", msg, path, pos, Some(p.clone()), remote.clone());
+            fd.confidence = conf;
+            found.push(fd);
         }
     }
     for p in &ha.params {
@@ -5117,7 +5178,8 @@ fn analyze_handler(
                 .find(|(at, _)| !(f.at(Chk::Typed, *at) || f.at(Chk::Owned, *at)))
                 .copied()
             {
-                let check = if f.has(Chk::Typed) {
+                let misplaced = f.has(Chk::Typed);
+                let check = if misplaced {
                     "before its type check (move the check before the first use)"
                 } else {
                     "without a type check (typeof/type/tonumber/assert/t/validator)"
@@ -5133,6 +5195,11 @@ fn analyze_handler(
                     Some(p.clone()),
                     remote.clone(),
                 );
+                fd.confidence = if misplaced {
+                    Confidence::Medium
+                } else {
+                    Confidence::High
+                };
                 if !escapes
                     && !matches!(
                         kind,
@@ -5140,6 +5207,7 @@ fn analyze_handler(
                     )
                 {
                     fd.level = Level::Note;
+                    fd.confidence = Confidence::Low;
                     fd.message.push_str("; the value does not leave the handler, so a wrong type only makes it throw (low impact)");
                 }
                 found.push(fd);
@@ -5155,14 +5223,21 @@ fn analyze_handler(
             })
             .copied()
         {
-            found.push(make_finding(
+            let mut fd = make_finding(
                 "RL002",
                 format!("number argument `{p}`{} is used without a NaN/infinity check (`{p} ~= {p}` or math.isfinite); NaN passes every range check", origin(p)),
                 path,
                 pos,
                 Some(p.clone()),
                 remote.clone(),
-            ));
+            );
+            // The value is kept and no finite check exists anywhere: high.
+            fd.confidence = if stored.contains(p) && !f.has(Chk::Finite) {
+                Confidence::High
+            } else {
+                Confidence::Medium
+            };
+            found.push(fd);
         }
     }
     // RL004 already reports the argument on that line.
@@ -5240,14 +5315,33 @@ fn analyze_handler(
             && !ha.rate_limited_at(*pos, &branches)
     });
     if let Some((what, _, _)) = unguarded {
-        out.push(make_finding(
+        let mut fd = make_finding(
             "RL005",
             format!("{label} handler for `{}` does costly or state-changing work ({what}) with no visible rate limit or debounce", site.remote),
             path,
             site.pos,
             None,
             remote,
-        ));
+        );
+        let strong = [
+            "SetAsync",
+            "UpdateAsync",
+            "IncrementAsync",
+            "RemoveAsync",
+            "PostAsync",
+            "RequestAsync",
+            "value change",
+            "TakeDamage",
+            "Health change",
+            "Instance.new",
+            "Clone",
+        ];
+        fd.confidence = if !what.contains(" in `") && strong.iter().any(|w| what.contains(w)) {
+            Confidence::Medium
+        } else {
+            Confidence::Low
+        };
+        out.push(fd);
     }
 }
 
@@ -6455,7 +6549,13 @@ fn cost_guards(
 
 fn apply_config_and_suppressions(findings: &mut Vec<Finding>, source: &str, cfg: &Config) {
     let sup = crate::suppress::Suppressions::parse(source);
+    let min_confidence = cfg.min_confidence();
     findings.retain_mut(|f| {
+        // Errors are for high confidence only, uncertain shapes are notes.
+        f.level = f.confidence.cap_level(f.level);
+        if f.confidence < min_confidence {
+            return false;
+        }
         match cfg.rule_setting(&f.rule_id) {
             RuleSetting::Off => return false,
             RuleSetting::Level(l) => {

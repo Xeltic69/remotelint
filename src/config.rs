@@ -1,6 +1,6 @@
 //! `remotelint.toml` configuration.
 
-use crate::rules::{Level, find_rule};
+use crate::rules::{Confidence, Level, find_rule};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -33,6 +33,9 @@ pub struct Config {
     pub rojo_project: Option<String>,
     /// Do not read any Rojo project file; use folder-name heuristics only.
     pub ignore_rojo_project: bool,
+    /// Report only findings of at least this confidence: `"low"` (default,
+    /// everything), `"medium"` or `"high"`.
+    pub min_confidence: Option<String>,
     /// Per-rule level override: `"off"`, `"note"`, `"warning"` or `"error"`.
     /// Keys are rule IDs or names.
     pub rules: BTreeMap<String, String>,
@@ -68,7 +71,22 @@ impl Config {
         Ok(cfg)
     }
 
+    /// The lowest confidence that is reported.
+    pub fn min_confidence(&self) -> Confidence {
+        self.min_confidence
+            .as_deref()
+            .and_then(Confidence::parse)
+            .unwrap_or(Confidence::Low)
+    }
+
     fn validate(&self) -> Result<(), String> {
+        if let Some(c) = &self.min_confidence
+            && Confidence::parse(c).is_none()
+        {
+            return Err(format!(
+                "invalid min_confidence `{c}` (expected low/medium/high)"
+            ));
+        }
         for (k, v) in &self.rules {
             if find_rule(k).is_none() {
                 return Err(format!("unknown rule `{k}` in [rules]"));

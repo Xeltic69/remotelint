@@ -66,7 +66,7 @@ fn text(report: &Report, st: &Styles) -> String {
             Level::Note => st.note,
         };
         s.push_str(&format!(
-            "{}{}:{}:{}{}: {colour}{}{}[{}/{}] {}\n",
+            "{}{}:{}:{}{}: {colour}{}{}[{}/{}] {} {}({} confidence){}\n",
             st.bold,
             located(&f.path, f.instance.as_deref()),
             f.line,
@@ -79,7 +79,10 @@ fn text(report: &Report, st: &Styles) -> String {
             // Messages quote source text (remote names, parser messages that
             // echo the offending character): control characters such as NUL
             // or ESC are escaped so that the text report stays plain text.
-            crate::place::display_name(&f.message)
+            crate::place::display_name(&f.message),
+            st.dim,
+            f.confidence,
+            st.reset
         ));
     }
     for p in &report.parse_failures {
@@ -287,6 +290,8 @@ pub fn to_sarif(report: &Report) -> Value {
                 "ruleId": f.rule_id,
                 "ruleIndex": rule_index(&f.rule_id).unwrap_or(0),
                 "level": f.level.as_str(),
+                "rank": f.confidence.rank(),
+                "properties": { "confidence": f.confidence.as_str() },
             });
             // A script inside a place/model file: the artifact is the place
             // file, the script is the logical location, and the region is the

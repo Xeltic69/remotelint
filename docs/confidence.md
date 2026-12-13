@@ -1,0 +1,53 @@
+# Confidence levels and what counts as a guard
+
+Every finding carries a **confidence**: how sure remotelint is that it is a real,
+exploitable problem and not a style remark.
+
+| Confidence | Meaning | Level |
+|---|---|---|
+| `high` | A definite exploit shape: no relevant check exists anywhere in the handler (a client number added to currency, damage to a client-chosen target with no distance check, a kick with no admin check). | the rule's level, `error` where the rule says so |
+| `medium` | A check exists but does not protect the reported use (it comes after it, covers only some paths, has the wrong direction, bounds one side only), or the value reaches the sink through a field or a helper. | at most `warning` |
+| `low` | Small impact or an indirect match (a wrong type only makes the handler throw, a `MarketplaceService` call, costly work behind a helper). | `note` |
+
+Only `high` findings can be errors, and uncertain shapes are never above `note`/`warning`.
+The text report ends every line with `(high confidence)`, the JSON report has a
+`confidence` field, SARIF results carry `properties.confidence` and a `rank`
+(high 90, medium 60, low 25), and the desktop app shows a Confidence column and
+a "Confidence: low+ / medium+ / high+" filter.
+
+## Choosing what you see
+
+```toml
+# remotelint.toml
+min_confidence = "medium"   # low (default) | medium | high
+```
+
+`remotelint --min-confidence high` does the same on the command line and wins over the file.
+`--fail-on` still works on levels, so `--min-confidence medium --fail-on warning`
+fails a build only on findings that are both likely and serious.
+
+## What counts as a guard (0.8.0)
+
+A check protects a use only when it **dominates** it:
+
+* it comes **before** the use (a check after the use is reported as misplaced),
+* it stands in a block that still holds at the use (a check inside
+  `if player.UserId % 2 == 0 then ... end` does not protect code after that `if`),
+* it has the **right direction**: in `if typeof(x) == "number" then return end` the
+  condition rejects numbers, `if x < 1 or x > 99 then return end` rejects what
+  is outside the range, `if x < 1 and x > 99` rejects nothing. Conditions are
+  evaluated for the branch they guard (`or` of failures after an early exit,
+  `and` of successes inside a positive branch).
+
+Equivalent shapes are understood: `assert(...)`, `error(...)` as the exit, an
+`else` that leaves, a copy of the argument (`local copy = x`), a distance kept in
+a local (`local dist = (a - b).Magnitude`), `rawget`, and a **same-file helper
+function**: a helper such as `local function inRange(v, a, b) return v >= a and v <= b end`
+is judged by what its body checks, not by its name, so `isValid` that returns
+`true` checks nothing. Validators from another file or from `remotelint.toml`
+are still trusted by name.
+
+Limits: a one-sided bound (`if x > 99 then return end` only) is accepted for the
+upper side only, `a and b` rejections that cannot both hold are not
+recognised, and the analysis stays syntactic: it does not evaluate your helper
+functions with values.
