@@ -30,7 +30,8 @@ R.M1.OnServerEvent:Connect(function(player) --@known-miss RL005
 	end
 end)
 
--- Cluster B: a client value stored into player state.
+-- Cluster B: a client value stored into player state (reported by RL001
+-- since 0.8.0: the raw value becomes server state, any type, any size).
 R.AutoDelete.OnServerEvent:Connect(function(player, content)
-	players[player].autoDelete = content --@known-miss RL004
+	players[player].autoDelete = content --@expect RL001
 end)

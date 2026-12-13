@@ -1463,6 +1463,9 @@ enum SinkCond {
     IfUnboundedAndUnowned,
     /// A decrease of player state: needs a check that rejects values <= 0.
     IfNoLowerBound,
+    /// The credit side of a transfer (the same client value was debited from
+    /// another counter first): needs a lower and an upper bound.
+    IfTransfer,
 }
 
 struct SinkHit {
@@ -1570,6 +1573,11 @@ struct HandlerAnalysis<'c> {
     admin: Cov,
     /// Calls that may be same-file helpers: callee and position.
     plain_calls: Vec<(String, Pos)>,
+    /// `local hum = target:FindFirstChildOfClass("Humanoid")`: a member of a
+    /// client-chosen Instance, by the client argument it hangs off.
+    member_of: HashMap<String, String>,
+    /// Client values already subtracted from a counter (`from.Value -= n`).
+    debited: HashSet<String>,
     /// Sender-keyed reads (`last[player]`) and the condition ranges of `if`s:
     /// a read inside a condition is a check of per-player state.
     rate_reads: Vec<Pos>,
@@ -2036,6 +2044,8 @@ impl<'c> HandlerAnalysis<'c> {
             blocks: Vec::new(),
             admin: Cov::default(),
             plain_calls: Vec::new(),
+            member_of: HashMap::new(),
+            debited: HashSet::new(),
             rate_reads: Vec::new(),
             cond_ranges: Vec::new(),
             write_targets: HashSet::new(),
@@ -2552,16 +2562,24 @@ impl<'c> HandlerAnalysis<'c> {
                     let leaderstats = target.to_ascii_lowercase().contains("leaderstats");
                     if is_gain && (compound_op.is_some() || leaderstats) {
                         self.mark_costly("value change", pos, false);
+                        // The same client amount taken from another counter
+                        // first makes this a transfer, not a free gain.
+                        let cond = if self.debited.contains(&hit.0) {
+                            SinkCond::IfTransfer
+                        } else {
+                            SinkCond::Always
+                        };
                         self.sink(
                             hit,
                             &format!("`{target}` (increment)"),
                             pos,
-                            SinkCond::Always,
+                            cond,
                             Some(Level::Error),
                         );
                     } else if is_change && (compound_op.is_some() || leaderstats) {
                         self.mark_costly("value change", pos, false);
                         if decrease {
+                            self.debited.insert(hit.0.clone());
                             self.sink(
                                 hit,
                                 &format!("`{target}` (decrease)"),
@@ -2653,6 +2671,23 @@ impl<'c> HandlerAnalysis<'c> {
         self.call_derived.remove(n);
         self.decrements.remove(n);
         self.dist_locals.remove(n);
+        self.member_of.remove(n);
+        {
+            let text = compact(e);
+            let root_end = text.find(['.', ':', '[']).unwrap_or(text.len());
+            let (root, rest) = text.split_at(root_end);
+            let finder = rest.starts_with(":FindFirstChild")
+                || rest.starts_with(":WaitForChild")
+                || (rest.starts_with('.') && !rest.contains(['(', ':']));
+            if finder
+                && self.is_param(root)
+                && self.tracked(root)
+                && rest.matches(':').count() <= 1
+                && rest.matches('(').count() <= 1
+            {
+                self.member_of.insert(n.to_string(), root.to_string());
+            }
+        }
         {
             let text = compact(e);
             if text.contains(".Magnitude")
@@ -3252,9 +3287,20 @@ impl Visitor for HandlerAnalysis<'_> {
     fn visit_function_call(&mut self, fc: &FunctionCall) {
         let suffixes: Vec<&Suffix> = fc.suffixes().collect();
         // Uses rooted at a client value: `p:Method()`, `p.Child:Method()`.
-        if let Prefix::Name(t) = fc.prefix()
+        // A member of a client-chosen Instance (`local hum =
+        // target:FindFirstChildOfClass("Humanoid")`) is that client value.
+        let member_root = if let Prefix::Name(t) = fc.prefix()
             && let Some(n) = ident(t)
-            && self.tracked(n)
+            && !self.tracked(n)
+        {
+            self.member_of.get(n).cloned()
+        } else {
+            None
+        };
+        if let Prefix::Name(t) = fc.prefix()
+            && let Some(n) = member_root
+                .as_deref()
+                .or_else(|| ident(t).filter(|n| self.tracked(n)))
             && !suffixes.is_empty()
         {
             let n = n.to_string();
@@ -4002,6 +4048,15 @@ impl Visitor for HandlerAnalysis<'_> {
                     self.store(r);
                 }
             } else if let Some(r) = rhs {
+                // `Profiles[player].Cooldown = cooldown`: the raw client
+                // value becomes server state (any type, any size).
+                // Only table slots (`T[key].field = v`), not properties of
+                // an Instance (`part.Name = name`).
+                if let Some(p) = self.param_of(r)
+                    && compact(*var).contains('[')
+                {
+                    self.use_direct(&p, pos_of(r), "stored in server state");
+                }
                 self.store(r);
             }
             self.assignment_target(var, rhs, None);
@@ -4321,9 +4376,14 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
     let file_facts = FileFacts {
         resets: reset_names(ast.nodes()),
         time_roots: time_written_roots(ast.nodes()),
+        studio_only: studio_only_ranges(ast.nodes()),
     };
 
     for site in &disc.handlers {
+        // A test remote registered only in Studio is not live.
+        if within(site.pos, &file_facts.studio_only) {
+            continue;
+        }
         let mut wrap = Wrap::default();
         let Some(body) = resolve_target(&disc, &site.target, site.pos.0, &mut wrap) else {
             if site.player_hint.is_none() {
@@ -4653,6 +4713,10 @@ fn sink_fires<'a>(cond: SinkCond, facts: impl Iterator<Item = (&'a Facts, Pos)> 
             .clone()
             .any(|(f, at)| f.at(Chk::Bounded, at) || f.at(Chk::Owned, at)),
         SinkCond::IfNoLowerBound => !facts.clone().any(|(f, at)| f.at(Chk::Lower, at)),
+        SinkCond::IfTransfer => {
+            !facts.clone().any(|(f, at)| f.at(Chk::Bounded, at))
+                || !facts.clone().any(|(f, at)| f.at(Chk::Lower, at))
+        }
     }
 }
 
@@ -4683,6 +4747,9 @@ fn sink_confidence<'a>(
             .clone()
             .any(|f| f.has(Chk::Bounded) || f.has(Chk::Owned)),
         SinkCond::IfNoLowerBound => facts.clone().any(|f| f.has(Chk::Lower)),
+        SinkCond::IfTransfer => facts
+            .clone()
+            .any(|f| f.has(Chk::Lower) || f.has(Chk::Bounded)),
     };
     if related {
         Confidence::Medium
@@ -4710,6 +4777,9 @@ fn sink_message(
         SinkCond::Always => "; the server should decide this value",
         SinkCond::IfNoLowerBound => {
             " without a check that rejects values <= 0 (a negative amount increases it, 0 makes it free)"
+        }
+        SinkCond::IfTransfer => {
+            " without both a lower and an upper bound (a transfer of a client amount: a negative amount takes from the receiver)"
         }
         _ => " without a bounds or membership check",
     };
@@ -5203,7 +5273,9 @@ fn analyze_handler(
                 if !escapes
                     && !matches!(
                         kind,
-                        "used as a table key in a write" | "used as a loop bound"
+                        "used as a table key in a write"
+                            | "used as a loop bound"
+                            | "stored in server state"
                     )
                 {
                     fd.level = Level::Note;
@@ -5260,12 +5332,26 @@ fn analyze_handler(
         let Some(hb) = resolve_helper(functions, &callee) else {
             continue;
         };
+        // A helper that reads the clock and stores a timestamp it later
+        // compares (`if now - stamps[p] < gap then return false end`,
+        // `stamps[p] = now`) is a limiter whatever its name.
+        if hb.start_position() != body.start_position()
+            && reads_time(hb.block())
+            && (file.time_roots.contains("*")
+                || referenced_names(hb.block())
+                    .iter()
+                    .any(|n| file.time_roots.contains(n)))
+        {
+            ha.rate_at.push(at);
+            continue;
+        }
         if hb.start_position() == body.start_position()
             || any_ident(hb.block(), |n| {
                 let l = n.to_ascii_lowercase();
                 RATE_WORDS.iter().any(|w| l.contains(w))
             })
             || reads_time(hb.block())
+            || flag_guarded(hb.block())
         {
             continue;
         }
@@ -5273,7 +5359,13 @@ fn analyze_handler(
         h.depth = 1;
         hb.visit(&mut h);
         let helper_guards = cost_guards(hb.block(), None, &[], &[], &file.resets);
+        let nested = nested_function_ranges(hb.block());
         for (what, cpos, creation) in h.costly {
+            // Work inside a callback the helper connects (`Touched`) runs per
+            // event, not per call.
+            if within(cpos, &nested) {
+                continue;
+            }
             // The helper's own guards (one-shot or state flags, admin gates)
             // bound its work.
             if helper_guards
@@ -5362,6 +5454,9 @@ struct FileFacts {
     /// `last[player] = tick()`); `"*"` for writes that cannot be traced
     /// (`x:SetAttribute("Last", now)`).
     time_roots: HashSet<String>,
+    /// Then-blocks of `if RunService:IsStudio() then`: code that never runs
+    /// on a live server.
+    studio_only: Vec<(Pos, Pos)>,
 }
 
 /// Whether an expression reads the clock (`tick()`, `os.clock()`, ...).
@@ -5380,6 +5475,82 @@ fn reads_time(node: &impl Visit) -> bool {
     let mut t = T(false);
     node.visit(&mut t);
     t.0
+}
+
+/// Source ranges of function literals inside a block.
+fn nested_function_ranges(block: &Block) -> Vec<(Pos, Pos)> {
+    struct N(Vec<(Pos, Pos)>);
+    impl Visitor for N {
+        fn visit_expression(&mut self, e: &Expression) {
+            if let Expression::Function(f) = e {
+                self.0.push(range_of(f.body()));
+            }
+        }
+    }
+    let mut n = N(Vec::new());
+    block.visit(&mut n);
+    n.0
+}
+
+/// A helper that tests a field flag in an `if` and writes the same field
+/// (`if not Tool.Enabled then return end ... Tool.Enabled = false`): its own
+/// debounce, whatever the field is called.
+fn flag_guarded(block: &Block) -> bool {
+    #[derive(Default)]
+    struct F {
+        conds: Vec<String>,
+        writes: HashSet<String>,
+    }
+    impl Visitor for F {
+        fn visit_if(&mut self, node: &If) {
+            self.conds.push(compact(node.condition()));
+        }
+        fn visit_assignment(&mut self, a: &Assignment) {
+            for v in a.variables() {
+                let t = compact(v);
+                if t.contains('.') && !t.contains(['(', '[']) {
+                    self.writes.insert(t);
+                }
+            }
+        }
+    }
+    let mut f = F::default();
+    block.visit(&mut f);
+    f.writes
+        .iter()
+        .any(|w| f.conds.iter().any(|c| c.contains(w.as_str())))
+}
+
+/// Source ranges of `if RunService:IsStudio() then ... end` blocks (a plain
+/// positive condition, optionally `and`-ed with more).
+fn studio_only_ranges(node: &impl Visit) -> Vec<(Pos, Pos)> {
+    struct S(Vec<(Pos, Pos)>);
+    impl Visitor for S {
+        fn visit_if(&mut self, node: &If) {
+            let cond: String = node
+                .condition()
+                .tokens()
+                .map(|t| t.token().to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let positive = cond.contains("IsStudio ( )")
+                && !cond.split(' ').any(|w| w == "not" || w == "or");
+            if positive {
+                let mut end = pos_of(node.end_token());
+                if let Some(ei) = node.else_if()
+                    && let Some(first) = ei.first()
+                {
+                    end = pos_of(first.else_if_token());
+                } else if let Some(e) = node.else_token() {
+                    end = pos_of(e);
+                }
+                self.0.push((pos_of(node.then_token()), end));
+            }
+        }
+    }
+    let mut v = S(Vec::new());
+    node.visit(&mut v);
+    v.0
 }
 
 /// Root names of variables that a timestamp is written to anywhere in the
