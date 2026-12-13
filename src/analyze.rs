@@ -1424,6 +1424,8 @@ struct HandlerAnalysis<'c> {
     leaves: HashMap<Pos, LeafCtx>,
     /// `local copy = x`: the name stands for the argument itself.
     copy_of: HashMap<String, String>,
+    /// `local dist = (a - b).Magnitude`: the arguments the distance is of.
+    dist_locals: HashMap<String, HashSet<String>>,
     /// Same-file functions, to look into validators (the file's own).
     functions: Option<&'c Functions>,
     /// Nesting of helper analyses (a helper's helpers are not followed).
@@ -1677,8 +1679,16 @@ fn exits(b: &Block) -> bool {
     }
 }
 
-/// `T[key]` as the last step of a variable expression: the key and its position.
+/// `T[key]` as the last step of a variable expression (or `rawget(T, key)`):
+/// the key and its position.
 fn bracket_key(e: &Expression) -> Option<(&Expression, Pos)> {
+    if let Expression::FunctionCall(fc) = strip(e)
+        && compact(fc.prefix()) == "rawget"
+        && let [call] = call_chain(fc).as_slice()
+        && let Some(key) = arg_exprs(call.args).get(1).copied()
+    {
+        return Some((key, pos_of(key)));
+    }
     let Expression::Var(Var::Expression(ve)) = strip(e) else {
         return None;
     };
@@ -1819,9 +1829,26 @@ impl<'c> HandlerAnalysis<'c> {
             block_ends: Vec::new(),
             leaves: HashMap::new(),
             copy_of: HashMap::new(),
+            dist_locals: HashMap::new(),
             functions: None,
             depth: 0,
         }
+    }
+
+    /// A tracked name, or a field path of one (`target.Position`).
+    fn projected(&self, e: &Expression) -> Option<String> {
+        if let Some(p) = self.param_of(e) {
+            return Some(p);
+        }
+        if let Expression::Var(Var::Expression(ve)) = strip(e)
+            && let Prefix::Name(t) = ve.prefix()
+            && let Some(n) = ident(t)
+            && self.tracked(n)
+            && ve.suffixes().all(|s| matches!(s, Suffix::Index(Index::Dot { .. })))
+        {
+            return Some(n.to_string());
+        }
+        None
     }
 
     /// A client argument or an in-scope local alias of one.
@@ -2345,6 +2372,19 @@ impl<'c> HandlerAnalysis<'c> {
             return;
         }
         self.dead.remove(n);
+        // `local copy = x`: a check of `copy` is a check of `x`.
+        match e
+            .and_then(as_name)
+            .filter(|src| *src != n && self.tracked(src))
+        {
+            Some(src) => {
+                let root = self.canon(src);
+                self.copy_of.insert(n.to_string(), root);
+            }
+            None => {
+                self.copy_of.remove(n);
+            }
+        }
         let Some(e) = e else {
             self.aliases.remove(n);
             self.derived.remove(n);
@@ -2364,6 +2404,22 @@ impl<'c> HandlerAnalysis<'c> {
         }
         self.call_derived.remove(n);
         self.decrements.remove(n);
+        self.dist_locals.remove(n);
+        {
+            let text = compact(e);
+            if text.contains(".Magnitude")
+                || text.contains(".magnitude")
+                || text.contains("DistanceFromCharacter")
+            {
+                let mut roots = HashSet::new();
+                for r in referenced_names(e) {
+                    self.loose_roots(&r, 0, &mut roots);
+                }
+                if !roots.is_empty() {
+                    self.dist_locals.insert(n.to_string(), roots);
+                }
+            }
+        }
         if let Expression::BinaryOperator { lhs, binop, rhs } = strip(e)
             && binop.token().token().to_string() == "-"
         {
@@ -2404,6 +2460,24 @@ impl<'c> HandlerAnalysis<'c> {
         }
     }
 
+    /// `T[p]` reads are membership checks of `p`.
+    fn finish_lookups(&mut self) {
+        for (p, pos, end) in std::mem::take(&mut self.lookups) {
+            if self.key_writes.contains(&pos) {
+                continue;
+            }
+            for c in [Chk::Typed, Chk::Bounded, Chk::ValueBounded, Chk::Lower] {
+                let r = match self.leaf_range(&p, c, pos) {
+                    Some(r) => r,
+                    None => Some((pos, end)),
+                };
+                if let Some(r) = r {
+                    self.f(&p).c[c as usize].add(r);
+                }
+            }
+        }
+    }
+
     /// What a same-file function checks about each of its parameters, judged
     /// by its body (`None` when `callee` is not a function of this file).
     fn helper_checks(&self, callee: &str) -> Option<Vec<Vec<Chk>>> {
@@ -2439,6 +2513,7 @@ impl<'c> HandlerAnalysis<'c> {
             let mut h = HandlerAnalysis::new(self.cfg, None, vec![n.clone()]);
             h.depth = self.depth + 1;
             hb.visit(&mut h);
+            h.finish_lookups();
             let f = &h.facts[n];
             out.push(KINDS.iter().copied().filter(|c| f.has(*c)).collect());
         }
@@ -2698,7 +2773,7 @@ impl<'c> HandlerAnalysis<'c> {
                 {
                     if t {
                         for (i, a) in args.iter().enumerate() {
-                            if let (Some(p), Some(checks)) = (self.param_of(a), h.get(i)) {
+                            if let (Some(p), Some(checks)) = (self.projected(a), h.get(i)) {
                                 for c in checks {
                                     for sig in sigs_of_check(*c) {
                                         add(self, &p, *sig, &mut out);
@@ -2792,15 +2867,24 @@ impl<'c> HandlerAnalysis<'c> {
     /// hit-range check of every client value it is computed from.
     fn distance_check(&mut self, side: &Expression, leaf: Pos) {
         let text = compact(side);
-        if !(text.contains(".Magnitude")
-            || text.contains(".magnitude")
-            || text.contains("DistanceFromCharacter"))
-        {
-            return;
-        }
         let mut roots = HashSet::new();
+        // `local dist = (target.Position - root.Position).Magnitude`, then
+        // `if dist > 12 then return end`.
         for n in referenced_names(side) {
-            self.loose_roots(&n, 0, &mut roots);
+            if let Some(from) = self.dist_locals.get(&n) {
+                roots.extend(from.iter().cloned());
+            }
+        }
+        if text.contains(".Magnitude")
+            || text.contains(".magnitude")
+            || text.contains("DistanceFromCharacter")
+        {
+            for n in referenced_names(side) {
+                self.loose_roots(&n, 0, &mut roots);
+            }
+        }
+        if roots.is_empty() {
+            return;
         }
         for p in roots {
             self.mark(&p, Chk::Distance, leaf);
@@ -2924,6 +3008,13 @@ impl Visitor for HandlerAnalysis<'_> {
             }
             let arg_params = self.params_in(call.args);
             let direct_args: Vec<String> = args.iter().filter_map(|e| self.param_of(e)).collect();
+            if call.callee == "rawget"
+                && let Some(key) = args.get(1)
+                && let Some(p) = self.param_of(key)
+            {
+                let end = self.block_ends.last().copied().unwrap_or(ALL.1);
+                self.lookups.push((p, pos_of(*key), end));
+            }
 
             // Damage applied to the sender's own character is not an abuse vector.
             let hits_sender = last == "TakeDamage"
@@ -2964,7 +3055,7 @@ impl Visitor for HandlerAnalysis<'_> {
                 let first_arg = args.first().map(|a| self.params_in(*a)).unwrap_or_default();
                 if let Some(h) = &helper {
                     for (i, a) in args.iter().enumerate() {
-                        if let (Some(p), Some(checks)) = (self.param_of(a), h.get(i)) {
+                        if let (Some(p), Some(checks)) = (self.projected(a), h.get(i)) {
                             for c in checks {
                                 self.mark(&p, *c, leaf);
                             }
@@ -3537,6 +3628,7 @@ impl Visitor for HandlerAnalysis<'_> {
                         self.mark(&n, Chk::ValueBounded, at);
                     }
                 } else if self.locals.contains(&n) {
+                    self.copy_of.remove(&n);
                     if let Some(r) = rhs
                         && !self.flows_of(r).is_empty()
                     {
@@ -4410,19 +4502,7 @@ fn analyze_handler(
         ha.rate_at.extend(t);
     }
     // Lookups `T[p]` (reads only) count as membership validation.
-    for (p, pos, end) in std::mem::take(&mut ha.lookups) {
-        if !ha.key_writes.contains(&pos) {
-            for c in [Chk::Typed, Chk::Bounded, Chk::ValueBounded, Chk::Lower] {
-                let r = match ha.leaf_range(&p, c, pos) {
-                    Some(r) => r,
-                    None => Some((pos, end)),
-                };
-                if let Some(r) = r {
-                    ha.f(&p).c[c as usize].add(r);
-                }
-            }
-        }
-    }
+    ha.finish_lookups();
     // A bound on the source value makes the alias bounded too (comparing a
     // string with a number throws); a length check (`#amount > 5`) or a
     // non-number validator (`t.string`) does not: "-9999" is five characters.
