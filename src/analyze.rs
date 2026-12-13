@@ -5272,7 +5272,16 @@ fn analyze_handler(
         let mut h = HandlerAnalysis::new(cfg, None, Vec::new());
         h.depth = 1;
         hb.visit(&mut h);
-        for (what, _, creation) in h.costly {
+        let helper_guards = cost_guards(hb.block(), None, &[], &[], &file.resets);
+        for (what, cpos, creation) in h.costly {
+            // The helper's own guards (one-shot or state flags, admin gates)
+            // bound its work.
+            if helper_guards
+                .iter()
+                .any(|g| (g.all_work || creation) && g.from <= cpos && cpos <= g.to)
+            {
+                continue;
+            }
             ha.costly.push((
                 format!("{what} in `{}()`", last_segment(&callee)),
                 at,
