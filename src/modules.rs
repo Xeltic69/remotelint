@@ -13,7 +13,7 @@
 use crate::analyze::ModuleInfo;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Largest module that is parsed for following (generated data tables are
 /// not worth the time).
@@ -39,6 +39,9 @@ pub struct ModuleIndex {
     entries: Vec<Entry>,
     by_name: HashMap<String, Vec<usize>>,
     parsed: Mutex<HashMap<usize, Option<Arc<ModuleInfo>>>>,
+    /// Identifier words of every script and the scripts that contain them,
+    /// built on first use (see [`ModuleIndex::word_used_elsewhere`]).
+    words: OnceLock<HashMap<String, Vec<usize>>>,
 }
 
 /// The requiring script, for resolving relative `require` paths.
@@ -46,6 +49,34 @@ pub struct ModCtx<'a> {
     pub index: &'a ModuleIndex,
     /// Instance-like path of the requiring script (see [`script_path`]).
     pub script: Vec<String>,
+    /// Lower-cased names of the folders between the project root and the
+    /// scan root (see [`outer_dirs`]).
+    pub outer: Vec<String>,
+}
+
+/// Names of the folders from the project root (the nearest ancestor with a
+/// `.git`, not included) down to `base`, lower-cased. Without a `.git` above
+/// `base`, only the name of `base` itself. Used so that a finding is graded
+/// the same whichever folder of a project is scanned.
+pub fn outer_dirs(base: &Path) -> Vec<String> {
+    let abs = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    let mut chain = Vec::new();
+    let mut cur = Some(abs.as_path());
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            chain.reverse();
+            return chain;
+        }
+        if let Some(n) = dir.file_name() {
+            chain.push(n.to_string_lossy().to_ascii_lowercase());
+        }
+        if chain.len() > 12 {
+            break;
+        }
+        cur = dir.parent();
+    }
+    chain.truncate(1);
+    chain
 }
 
 /// Instance-like path of a file below `base`: folder names and the script
@@ -161,6 +192,29 @@ impl ModuleIndex {
                 Some(Arc::from(String::from_utf8_lossy(&bytes).as_ref()))
             }
         }
+    }
+
+    /// Whether a script other than the one at `own` mentions the identifier
+    /// `word` (a function name called from another file). Reads every indexed
+    /// script once, on the first call.
+    pub(crate) fn word_used_elsewhere(&self, word: &str, own: &[String]) -> bool {
+        let words = self.words.get_or_init(|| {
+            let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+            for id in 0..self.entries.len() {
+                let Some(src) = self.source(id) else { continue };
+                let mut seen = std::collections::HashSet::new();
+                for w in src.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+                    if !w.is_empty() && seen.insert(w) {
+                        map.entry(w.to_string()).or_default().push(id);
+                    }
+                }
+            }
+            map
+        });
+        let own_id = self.id_of(own);
+        words
+            .get(word)
+            .is_some_and(|ids| ids.iter().any(|i| Some(*i) != own_id))
     }
 
     /// The parsed module `id`, parsed once for the whole scan.

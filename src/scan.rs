@@ -2,7 +2,7 @@
 
 use crate::analyze::{Finding, ParseFailure, ScriptRef, lint_source_in};
 use crate::config::Config;
-use crate::modules::{ModCtx, ModuleIndex, script_path};
+use crate::modules::{ModCtx, ModuleIndex, outer_dirs, script_path};
 use crate::place::{self, PlaceScript, Role, is_place_file};
 use crate::rojo::{Context, RojoProject, find_project, locate, plain_display};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -300,6 +300,7 @@ fn lint_place(
     shown: &str,
     cfg: &Config,
     decode: &dyn Fn(&Path) -> Result<Vec<PlaceScript>, String>,
+    outer: &[String],
     report: &mut Report,
 ) {
     let scripts = match decode(file) {
@@ -348,6 +349,7 @@ fn lint_place(
                 .iter()
                 .map(|n| n.to_ascii_lowercase())
                 .collect(),
+            outer: outer.to_vec(),
         };
         match lint_source_in(&script.source, shown, cfg, Some(&ctx)) {
             Ok(r) => {
@@ -507,6 +509,7 @@ pub fn lint_roots_with_progress(
     for (base, files) in planned {
         // The scripts `require` can reach: the files of this root.
         let index = ModuleIndex::from_files(&base, &files);
+        let outer = outer_dirs(&base);
         for file in files {
             let shown = display_path(&base, &file);
             let step = ScanProgress {
@@ -519,7 +522,7 @@ pub fn lint_roots_with_progress(
             }
             done += 1;
             if is_place_file(&file) {
-                lint_place(&file, &shown, cfg, decode, &mut report);
+                lint_place(&file, &shown, cfg, decode, &outer, &mut report);
                 continue;
             }
             let source = match std::fs::read(&file) {
@@ -538,6 +541,7 @@ pub fn lint_roots_with_progress(
             let ctx = ModCtx {
                 index: &index,
                 script: script_path(&base, &file),
+                outer: outer.clone(),
             };
             match lint_source_in(&source, &shown, cfg, Some(&ctx)) {
                 Ok(r) => {

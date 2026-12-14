@@ -1608,6 +1608,9 @@ struct HandlerAnalysis<'c> {
     escaped: HashSet<String>,
     /// Tracked names whose value the server keeps (RL002: NaN in state).
     stored: HashSet<String>,
+    /// Client values written into server state: assigned to a non-local
+    /// target or handed to a function that sets, saves or inserts it.
+    kept: HashSet<String>,
     helper_calls: Vec<HelperCall>,
     /// Per open block: locals declared in it, with the alias state they
     /// shadow (restored when the block ends).
@@ -2076,6 +2079,45 @@ fn admin_word(n: &str) -> bool {
     ADMIN_WORDS.iter().any(|w| l.contains(w))
 }
 
+/// Names of lists and checks that say who may use a handler: an owner list
+/// (`GuiOwners`, `PrivateServerOwnerId`), an allow list or a trusted list.
+/// Only used where the sender is looked up in them (`table.find(Owners,
+/// plr.UserId)`), so `plot.Owner == player` (an ownership check of an object)
+/// does not count.
+const RIGHTS_LIST_WORDS: &[&str] = &[
+    "owners",
+    "privateserverowner",
+    "allowed",
+    "allowlist",
+    "trusted",
+    "hasaccess",
+    "accesslist",
+    "canaccess",
+    "editors",
+    "whitelisted",
+    "approved",
+];
+
+/// A function name that says it writes its argument into state
+/// (`SetValues`, `saveProfile`, `table.insert`, `Register`).
+fn state_writer_name(n: &str) -> bool {
+    let l = n.to_ascii_lowercase();
+    [
+        "set", "save", "update", "insert", "add", "store", "write", "push", "register", "append",
+        "put", "assign", "replace", "merge",
+    ]
+    .iter()
+    .any(|w| l.starts_with(w))
+}
+
+fn rights_word(n: &str) -> bool {
+    if admin_word(n) {
+        return true;
+    }
+    let l = n.to_ascii_lowercase();
+    RIGHTS_LIST_WORDS.iter().any(|w| l.contains(w))
+}
+
 fn negate_cmp(op: &str) -> &'static str {
     match op {
         "<" => ">=",
@@ -2168,6 +2210,7 @@ impl<'c> HandlerAnalysis<'c> {
             cmp_ranges: Vec::new(),
             escaped: HashSet::new(),
             stored: HashSet::new(),
+            kept: HashSet::new(),
             helper_calls: Vec::new(),
             scopes: Vec::new(),
             dead: HashSet::new(),
@@ -2541,6 +2584,7 @@ impl<'c> HandlerAnalysis<'c> {
     fn store(&mut self, e: &Expression) {
         for (n, _) in self.flows_of(e) {
             self.stored.insert(n.clone());
+            self.kept.insert(n.clone());
             self.escaped.insert(n);
         }
     }
@@ -3492,9 +3536,9 @@ impl<'c> HandlerAnalysis<'c> {
             && let Some(f) = self.functions
             && let Some(hb) = resolve_helper(f, &call.callee)
         {
-            return admin_evidence(hb.block()).then_some(t);
+            return any_ident(hb.block(), rights_word).then_some(t);
         }
-        if !any_ident(e, admin_word) {
+        if !any_ident(e, rights_word) {
             return None;
         }
         match e {
@@ -3504,7 +3548,7 @@ impl<'c> HandlerAnalysis<'c> {
                     "==" | "~=" => Some((op == "==") == t),
                     "<" | ">" | "<=" | ">=" => {
                         // The side that carries the rights (rank, level).
-                        let rights_left = any_ident(lhs.as_ref(), admin_word);
+                        let rights_left = any_ident(lhs.as_ref(), rights_word);
                         let oriented = if rights_left {
                             op.clone()
                         } else {
@@ -3978,10 +4022,14 @@ impl Visitor for HandlerAnalysis<'_> {
                 // Sending a value back to clients (`:FireClient`) does not
                 // keep it on the server.
                 let to_clients = method.starts_with("Fire");
+                let writer = state_writer_name(last_segment(&call.callee));
                 for (n, _) in &flows {
                     self.escaped.insert(n.clone());
                     if !to_clients {
                         self.stored.insert(n.clone());
+                        if writer {
+                            self.kept.insert(n.clone());
+                        }
                     }
                 }
             }
@@ -5016,7 +5064,22 @@ fn lint_parsed(
         // A silent client stalls the calling thread. In a loop that thread
         // serves every player; in a spawned thread, a Promise, a generic
         // wrapper or a spec file only its own work is lost.
-        let (confidence, why) = if ctx.looped {
+        let func = invoke_scan.funcs.get(pos).cloned().flatten();
+        // A loop in a named function only blocks players when something
+        // calls that function; an uncalled helper is not on any handler path.
+        let uncalled = ctx.looped
+            && func.as_ref().is_some_and(|n| {
+                let in_file = ast.nodes().tokens().filter(|t| ident(t) == Some(n)).count();
+                in_file < 2 && !mods.is_some_and(|m| m.index.word_used_elsewhere(n, &m.script))
+            });
+        let uncalled_why;
+        let (confidence, why) = if uncalled {
+            uncalled_why = format!(
+                " (inside a loop in `{}`, which nothing in the scanned code calls: not reachable from a handler)",
+                func.as_deref().unwrap_or_default()
+            );
+            (Confidence::Low, uncalled_why.as_str())
+        } else if ctx.looped {
             (
                 Confidence::High,
                 " (inside a loop: one silent client blocks the rest)",
@@ -5055,7 +5118,7 @@ fn lint_parsed(
 
     // Benchmark, test and example code is not the shipped game: its findings
     // stay visible as low-confidence notes.
-    if non_shipping_path(path) {
+    if non_shipping_path(path, mods.map_or(&[][..], |m| m.outer.as_slice())) {
         for f in &mut findings {
             if f.confidence > Confidence::Low {
                 f.confidence = Confidence::Low;
@@ -5097,6 +5160,17 @@ struct InvokeScan {
     /// Frame count at each enclosing `pcall`-like call.
     sync_marks: Vec<usize>,
     found: HashMap<Pos, InvokeCtx>,
+    /// Name of each enclosing function frame (`None`: an anonymous callback).
+    fn_names: Vec<Option<String>>,
+    /// Name of the function whose body is visited next.
+    pending: Option<String>,
+    /// The function a call sits in, per call position.
+    funcs: HashMap<Pos, Option<String>>,
+}
+
+/// The last name of a function path: `M.f`, `Class:Method` or `f`.
+fn last_name(text: &str) -> String {
+    text.rsplit(['.', ':']).next().unwrap_or(text).to_string()
 }
 
 fn thread_callee(callee: &str) -> bool {
@@ -5157,7 +5231,39 @@ impl InvokeScan {
 }
 
 impl Visitor for InvokeScan {
+    fn visit_local_function(&mut self, lf: &LocalFunction) {
+        self.pending = ident(lf.name()).map(str::to_string);
+    }
+    fn visit_function_declaration(&mut self, fd: &FunctionDeclaration) {
+        self.pending = Some(last_name(&compact(fd.name())));
+    }
+    fn visit_local_assignment(&mut self, la: &LocalAssignment) {
+        let mut names = la.names().iter();
+        let mut exprs = la.expressions().iter();
+        if let (Some(n), None, Some(e), None) = (names.next(), names.next(), exprs.next(), exprs.next())
+            && matches!(strip(e), Expression::Function(_))
+        {
+            self.pending = ident(n).map(str::to_string);
+        }
+    }
+    fn visit_assignment(&mut self, a: &Assignment) {
+        let mut vars = a.variables().iter();
+        let mut exprs = a.expressions().iter();
+        if let (Some(v), None, Some(e), None) = (vars.next(), vars.next(), exprs.next(), exprs.next())
+            && matches!(strip(e), Expression::Function(_))
+        {
+            self.pending = Some(last_name(&compact(v)));
+        }
+    }
+    fn visit_field(&mut self, f: &Field) {
+        if let Field::NameKey { key, value, .. } = f
+            && matches!(strip(value), Expression::Function(_))
+        {
+            self.pending = ident(key).map(str::to_string);
+        }
+    }
     fn visit_function_body(&mut self, _: &FunctionBody) {
+        self.fn_names.push(self.pending.take());
         let inherit = self.sync_marks.last() == Some(&self.loops.len());
         let depth = if inherit {
             self.loops.last().copied().unwrap_or(0)
@@ -5168,6 +5274,7 @@ impl Visitor for InvokeScan {
     }
     fn visit_function_body_end(&mut self, _: &FunctionBody) {
         self.loops.pop();
+        self.fn_names.pop();
     }
     fn visit_generic_for(&mut self, _: &GenericFor) {
         self.enter_loop();
@@ -5205,6 +5312,8 @@ impl Visitor for InvokeScan {
         for pos in invoke_client_sites(fc) {
             let ctx = self.here();
             self.found.entry(pos).or_insert(ctx);
+            let func = self.fn_names.last().cloned().flatten();
+            self.funcs.entry(pos).or_insert(func);
         }
     }
     fn visit_function_call_end(&mut self, fc: &FunctionCall) {
@@ -5231,31 +5340,54 @@ impl Visitor for InvokeScan {
     }
 }
 
-/// A path with a benchmark, test or example folder (or a spec file) in it.
-fn non_shipping_path(path: &str) -> bool {
+/// Folder names of code that is not the shipped game: benchmarks, tests,
+/// examples, demos, samples, vendored copies and reference material.
+fn non_shipping_dir(seg: &str) -> bool {
+    matches!(
+        seg,
+        "benchmark"
+            | "benchmarks"
+            | "bench"
+            | "test"
+            | "tests"
+            | "testing"
+            | "__tests__"
+            | "spec"
+            | "specs"
+            | "fixture"
+            | "fixtures"
+            | "mock"
+            | "mocks"
+            | "example"
+            | "examples"
+            | "demo"
+            | "demos"
+            | "sample"
+            | "samples"
+            | "reference"
+            | "references"
+            | "vendor"
+            | "vendored"
+            | "third_party"
+            | "thirdparty"
+    ) || seg.starts_with("example")
+        || ["demo-", "demo_", "test-", "test_", "tests-", "tests_", "reference-", "reference_"]
+            .iter()
+            .any(|p| seg.starts_with(p))
+}
+
+/// A path with a benchmark, test, example, vendored or reference folder (or a
+/// spec file) in it. `outer` holds the folders between the project root (the
+/// nearest folder with a `.git`) and the scan root, so the answer is the same
+/// whichever folder of the project is scanned.
+fn non_shipping_path(path: &str, outer: &[String]) -> bool {
     let p = path.replace('\\', "/").to_ascii_lowercase();
     if p.contains(".spec.") || p.contains(".test.") {
         return true;
     }
     let mut segs: Vec<&str> = p.split('/').collect();
     segs.pop();
-    segs.iter().any(|s| {
-        matches!(
-            *s,
-            "benchmark"
-                | "benchmarks"
-                | "bench"
-                | "test"
-                | "tests"
-                | "__tests__"
-                | "spec"
-                | "specs"
-                | "example"
-                | "examples"
-                | "demo"
-                | "demos"
-        )
-    })
+    segs.iter().copied().any(non_shipping_dir) || outer.iter().any(|s| non_shipping_dir(s))
 }
 
 fn make_finding(
@@ -5876,6 +6008,11 @@ fn analyze_handler(
         .iter()
         .flat_map(|n| ha.roots(n).into_iter().map(|(p, _)| p))
         .collect();
+    let kept: HashSet<String> = ha
+        .kept
+        .iter()
+        .flat_map(|n| ha.roots(n).into_iter().map(|(p, _)| p))
+        .collect();
     let stored: HashSet<String> = ha
         .stored
         .iter()
@@ -5886,6 +6023,7 @@ fn analyze_handler(
     let label = site.kind.label();
     let mut found: Vec<Finding> = Vec::new();
     let mut rl003_params = HashSet::new();
+    let mut plain_uses: HashSet<(Option<String>, usize)> = HashSet::new();
     let mut reported_sinks = HashSet::new();
 
     let mut report_sink =
@@ -6069,6 +6207,16 @@ fn analyze_handler(
                 } else {
                     Confidence::High
                 };
+                if !kept.contains(p)
+                    && !matches!(
+                        kind,
+                        "used as a table key in a write"
+                            | "used as a loop bound"
+                            | "stored in server state"
+                    )
+                {
+                    plain_uses.insert((Some(p.clone()), pos.0));
+                }
                 let length_only = kind == "length-taken";
                 if single_sender && kind != "used as a loop bound" {
                     fd.level = Level::Note;
@@ -6248,6 +6396,11 @@ fn analyze_handler(
         fd.confidence = Confidence::Low;
         found.push(fd);
     }
+    let found_others: HashSet<Option<String>> = found
+        .iter()
+        .filter(|f| f.rule_id != "RL001")
+        .map(|f| f.param.clone())
+        .collect();
     // RL004 already reports the argument on that line.
     let rl004: HashSet<(Option<String>, usize)> = found
         .iter()
@@ -6255,6 +6408,28 @@ fn analyze_handler(
         .map(|f| (f.param.clone(), f.line))
         .collect();
     found.retain(|f| f.rule_id != "RL001" || !rl004.contains(&(f.param.clone(), f.line)));
+    // RL001 on a value that only gets indexed, iterated or computed with and
+    // never reaches a state change, sink or target of this handler: a wrong
+    // type makes the handler throw. That is a remark, not a definite exploit.
+    for f in &mut found {
+        if f.rule_id == "RL001"
+            && f.confidence == Confidence::High
+            && plain_uses.contains(&(f.param.clone(), f.line))
+            && !found_others.contains(&f.param)
+        {
+            f.confidence = Confidence::Medium;
+            f.message.push_str(
+                "; no state change or sink of this handler uses the value, so a wrong type most likely only makes it throw",
+            );
+        }
+    }
+    // Only owners, admins or listed users get past the sender check: the
+    // finding is not open to every player.
+    for f in &mut found {
+        if f.confidence > Confidence::Low && ha.admin.covers((f.line, f.column)) {
+            demote_admin_gated(f);
+        }
+    }
     out.extend(found);
 
     // Costly work in a same-file helper the handler calls counts at the call
@@ -6385,8 +6560,20 @@ fn analyze_handler(
         } else {
             Confidence::Low
         };
+        let at = unguarded.map(|u| u.1).unwrap_or(site.pos);
+        if fd.confidence > Confidence::Low && ha.admin.covers(at) {
+            demote_admin_gated(&mut fd);
+        }
         out.push(fd);
     }
+}
+
+/// A finding in code that only owners, admins or listed users reach.
+fn demote_admin_gated(f: &mut Finding) {
+    f.confidence = Confidence::Low;
+    f.level = f.level.min(Level::Note);
+    f.message
+        .push_str("; only owners, admins or listed users pass the sender check (low impact)");
 }
 
 /// File-wide facts the per-handler analysis depends on.
