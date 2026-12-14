@@ -102,71 +102,98 @@ low impact (the claim is true, the effect is small, often "a wrong type only
 makes the handler throw") or FP (the claim is wrong). "Factually correct" is
 TP plus low impact; "abusable" is TP alone.
 
-**Final independent test of 0.8.0** (the honest number). A tester who did
-not write any of the 0.8 changes scanned 26 public repositories that were
-not used for tuning and labelled all 59 findings from the source:
+**Second independent test of 0.8.0 on unseen games (the honest number).**
+A tester who did not write any of the 0.8 changes scanned 28 public
+repositories nobody had looked at (29 were listed; one had no usable commit
+and was skipped) with the released 0.7.0 and the 0.8.0 build, and labelled
+every finding of both from the source. This measures the build **before** the
+fixes listed below.
 
-| Subset | Findings | TP | Low impact | FP | Factually correct | Abusable (TP) |
-|---|---|---|---|---|---|---|
-| all 26 repositories | 59 | 7 | 50 | 2 | 97% | 12% |
-| 23 clean repositories | 52 | 7 | 43 | 2 | 96% | 13% |
-| confidence high | 19 | 3 | 15 | 1 | 95% | 16% |
-| confidence medium or high | 34 | 7 | 25 | 2 | 94% | 21% |
-| 0.7.0, all 26 (same repositories) | 53 | 7 | 44 | 2 | 96% | 13% |
+| Build | Findings | TP | Low impact | FP | Factually correct | Abusable (TP) |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.8.0 | 97 | 8 | 61 | 27 | 71% | 8% |
+| 0.7.0 (same repositories) | 66 | 6 | 44 | 16 | 76% | 9% |
+| 0.8.0 without place-file twins | 82 | 8 | 46 | 27 | 66% | 10% |
+| 0.7.0 without place-file twins | 57 | 6 | 35 | 16 | 72% | 11% |
+
+(One more 0.8.0 finding is "unclear".) By confidence (0.8.0):
+
+| Confidence | Findings | TP | Low impact | FP | Abusable (TP) |
+|---|---:|---:|---:|---:|---:|
+| high | 14 | 3 | 8 | 3 | 21% |
+| medium | 61 | 4 | 34 | 22 | 7% |
+| low | 22 | 1 | 19 | 2 | 5% |
+
+By rule (0.8.0, TP / low impact / FP): RL001 33 findings (1 / 25 / 7), RL002
+16 (1 / 1 / 14), RL003 12 (1 / 7 / 3, one unclear), RL004 5 (1 / 1 / 3), RL005
+29 (4 / 25 / 0), RL006 2 (0 / 2 / 0). There was no finding at `error`
+level, so the precision of errors is still unmeasured.
 
 What this says, without rounding it up:
 
-* 0.8.0 is not more precise than 0.7.0 on unseen code. It reports the same
-  7 abusable bugs and the same 2 false positives; it is louder by 6 low
-  impact findings and more honest in its levels (5 findings moved from
-  warning to note). The new build found one abusable bug 0.7.0 missed (a
-  negative crafting amount) and, on one RL002 finding that 0.7.0 reported
-  (NaN into a stored value), now reports the same line as an RL001
-  type-order remark.
-* 2 of 59 findings (3%) are wrong and about 1 in 8 is really abusable on
-  this set. There was no finding at `error` level, so the
-  precision of errors could not be measured. High confidence is not a
-  reliable "real bug" signal: 3 of 19 high findings are abusable. Handlers
-  gated by an owner check (`if isOwner(plr) then`) and RL006 in helpers that
-  nothing calls were reported as high and are the main causes.
-* Reading unflagged handlers in the same repositories (at least 5 per
-  repository, all handlers of small libraries) found 9 real bugs that are
-  not reported: a client value through a decoder, a kick without `return`,
-  handlers registered through a string-dispatch wrapper
-  (`network:create(name, "RemoteFunction", ...)`), a client-chosen method
-  name, any Instance counted as a key, a missing distance check behind a
-  constant-name wrapper, a client-chosen part passed to a function in
-  another module, an unchecked tool name, and a shutdown call. Treat a
-  quiet scan as "no pattern remotelint knows", not as "safe".
-* On 12 self-written tricky handlers (6 exploitable, 6 safe look-alikes) 0.8.0
-  flags 6 of 6 exploits and none of the safe ones; 0.7.0 flagged 6 of 6 but
-  also 2 of the safe ones. One gap found there, a leaderstats value assigned
-  through a local (`local s = player.leaderstats.Coins; s.Value = s.Value +
-  n`), is fixed in 0.8.0 after the test and not part of the numbers above.
+* **0.8.0 is not better than 0.7.0 on unseen games.** It reports 31 more
+  findings and is slightly less precise. The 33 findings only 0.8.0 reports
+  hold 2 abusable bugs, 17 low impact findings and 13 false positives; the 2
+  findings only 0.7.0 reports were both false positives that 0.8.0 fixed.
+  Net: +2 abusable bugs, +17 low impact, +11 false positives.
+* **"High" confidence is not a reliable "real bug" signal.** 3 of 14 high
+  findings (21%) are abusable and 3 are wrong, not the 80% an earlier
+  calibration showed on the findings it was written from. High is still
+  better than medium (7%), but most high findings are "a wrong type only
+  makes the handler throw".
+* **RL002 is the weakest rule**: 14 of 16 findings are wrong. 12 of them
+  come from one idiom (`x ~= math.floor(x)`, `x % k ~= 0`) that rejects NaN
+  but was not recognised, and the same holds for 0.7.0.
+* About 8% of findings are really abusable and 71% are factually correct.
+  Treat the output as a list of places to read, not as a list of bugs.
+* Reading unflagged handlers (about 105 handlers read; at least 5 per
+  repository in only 9 of the 28) found real bugs that are not reported, so
+  a quiet scan is not a clean bill: NaN through
+  `math.floor(tonumber(x) or 0)` followed by `<= 0` (unlimited currency), a
+  task completed with any id and no proximity check, teleporting to any hide
+  spot, a mining remote with no cooldown, a client-chosen free rod tier,
+  mounting any player's horse, reading any user's save. One repository
+  registers 56 handlers through `Net.onServerInvoke("Name", fn)`; they were
+  not analysed and no hint said so.
+* On 10 self-written tricky handlers (6 exploitable, 4 safe look-alikes)
+  0.8.0 flags 6 of 6 exploits and none of the safe ones; 0.7.0 flags 3 of 6
+  and 1 safe one. Those were written by the tester after the earlier test,
+  so the shapes they cover work; the unseen games showed idioms nobody had
+  thought to write.
 
-**After the test: what was fixed, and what the numbers mean.** The test above
-measured the pre-fix build. The 26 repositories are now tuning data, so they
-cannot test the fixes. On every finding labelled so far (129 sampled tuning
-findings and the 59 above, 188 in total) the high group went from 43
-findings with 21 abusable (49%) to 25 with 20 abusable (80%); medium kept its
-20 abusable findings, the low group gained one, and no abusable finding
-fell out of the reported set. One abusable RL006 (a library method that
-loops `InvokeClient`, never called inside the repository) moved from high to
-low. Those rules were written while reading these very findings
-(owner-list gates, RL006 in functions nothing calls, RL001 on values that
-only get indexed), so 80% is an in-sample number and an upper bound. A
-second set of repositories that nobody has looked at is needed to measure
-the real value; until then treat "high" as "no check of the kinds
-remotelint knows, and the value reaches state or a sink".
+Caveats: 8 abusable findings is a small number, so every percentage has a wide
+margin; one tester labelled everything from the source (a finding is "low
+impact" when the claim is true but the effect is small); the 12 RL002 false
+positives are one idiom, so the false-positive count is clustered; in 12 of
+28 repositories both builds report nothing; findings are doubled when a
+repository ships both `src/` and a saved place file of the same scripts (15
+such twins, shown in the "without twins" rows); repositories are the default
+branch at the listed commit. The method, the per-finding table and the miss
+list: [docs/real-world-check.md](docs/real-world-check.md#080-line-second-independent-test-on-28-unseen-repositories).
 
-Caveats: the test set is small (59 findings, 7 abusable, so every percentage
-has a wide margin) and was not fully independent. Three of the 26
-repositories are vendored as copies inside one tuning repository, and three
-items from those copies were labelled during the precision pass (7 of 59
-findings come from those three repositories). The effect is small (see
-the "23 clean" row), and the one labelled low-impact item that was
-involved is still reported. Repositories were taken as a snapshot of the
-default branch. Numbers by rule and every labelled finding:
+**After this test, not re-measured.** The fixes were written from general
+patterns with own fixtures in `tests/bench/`, without scanning the 28
+repositories: the integer idioms (`x ~= math.floor(x)`, `x == math.floor(x)`,
+`x % k ~= 0` for any literal k), an accepted range (`if x >= 1 and x <= 10`)
+and a NaN check later in the same condition count as NaN checks;
+`table.find(serverList, x)` is a membership check; a guard that returns inside
+a loop over a literal list of arguments checks all of them; handlers
+registered by a call named `onServerInvoke`/`onServerEvent` with a name and a
+function are found, and such files count as mentioning remotes; RL001 about
+arithmetic or a comparison is never "high" unless the value is also kept.
+Whether this raises the share of abusable findings among "high" ones is
+unknown until another unseen set is scanned. Not fixed: the real bugs listed
+above (they need rules for task or ownership logic that no syntactic check
+can state), the duplicate findings of a place file and its source copy, and
+RL003 sometimes naming the wrong sink.
+
+**First independent test (26 repositories, now tuning data).** 59 findings:
+7 TP, 50 low impact, 2 FP (97% correct, 12% abusable); 0.8.0 matched 0.7.0
+there too (same 7 TP and 2 FP, 6 more low impact findings), and 9 real bugs in
+unflagged handlers were missed. Those repositories were then used to tune the
+confidence levels and detection; the in-sample result of that tuning (80% of
+high findings abusable) did not carry over to the unseen set above, so it is
+not a quality figure. Numbers by rule and every labelled finding:
 [docs/real-world-check.md](docs/real-world-check.md#080-line-independent-check-on-26-unseen-repositories).
 
 **Earlier measurement (0.7.0 pre-release build, 11 held-out repositories).**
@@ -189,7 +216,7 @@ capped at low). Those numbers are upper bounds. Method and per-rule tables:
 [docs/real-world-check.md](docs/real-world-check.md#080-line-independent-labels-of-the-tuning-corpus).
 
 It is a heuristic, syntactic check. See [Limitations](#limitations).
-Status: **alpha**. Latest release: v0.8.0.
+Status: **alpha**. Latest release: v0.7.0. This branch is 0.8.0 and is not released yet: the `v0.8.0` tag and release do not exist, so the `--tag v0.8.0` and `@v0.8.0` commands below work only after the release.
 
 ## Why this exists / what exists already
 

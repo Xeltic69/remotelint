@@ -130,7 +130,7 @@ Refill.OnServerEvent:Connect(function(player, packs)
 	lastRefill[player] = now --#g:rate
 	if typeof(packs) == "number" then --#g:type
 		if math.isfinite(packs) then --#g:finite
-			if packs >= 1 and packs <= 9 then --#g:low
+			if not (packs < 1 or packs > 9) then --#g:low
 				player.leaderstats.Coins.Value -= 40 * packs --#u
 			end --#g:low
 		end --#g:finite

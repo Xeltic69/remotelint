@@ -14,16 +14,43 @@ stay compatible (new fields only: `confidence` in JSON and SARIF,
 Install: `cargo install --git https://github.com/Xeltic69/remotelint --tag v0.8.0 --locked remotelint`,
 the release zips, or `uses: Xeltic69/remotelint@v0.8.0` in GitHub Actions.
 
-Measured accuracy (an independent test on 26 unseen repositories, 59
-findings labelled from the source): 97% factually correct, 12% really
-abusable (7 TP, 50 low impact, 2 FP). That is not better than 0.7.0 on the
-same repositories (7 TP, 2 FP, 6 fewer low-impact findings); 0.8.0 is
-louder by 6 low-impact findings and grades its levels more honestly. Nine
-real bugs in unflagged handlers of those repositories are still missed.
-Details and caveats: README and `docs/real-world-check.md`.
+Measured accuracy (a second independent test on 28 never-seen repositories,
+every finding labelled from the source; this is the build before the fixes
+listed below): 97 findings, 8 abusable (8%), 61 low impact, 27 wrong, 1
+unclear (71% factually correct). The released 0.7.0 on the same repositories:
+66 findings, 6 abusable (9%), 44 low impact, 16 wrong (76% correct). So
+**0.8.0 is not better than 0.7.0 on unseen games**: +2 abusable, +17 low
+impact, +11 false positives. "High" confidence was 21% abusable (3 of 14),
+not the 80% the calibration showed on the findings it was written from.
+RL002 was the weakest rule (14 of 16 wrong, 12 from one unrecognised integer
+idiom). Real bugs in unflagged handlers are still missed (NaN through
+`math.floor(tonumber(x) or 0)`, a task completed with any id, a teleport to
+any hide spot, a mining remote with no cooldown, a free client-chosen tier,
+mounting any horse, reading any save), and 56 handlers behind
+`Net.onServerInvoke("Name", fn)` went unanalysed without a hint. Details,
+method and caveats: README and `docs/real-world-check.md`. The first test (26
+repositories: 59 findings, 7 abusable, 50 low impact, 2 wrong) gave the same
+picture and its repositories were then used for tuning.
 
-Fixed after that test (the 26 repositories are now tuning data; the
-numbers above are those of the build before these changes):
+Fixed after the second test (general patterns, own reproductions in
+`tests/bench/second_test_generalisation.luau`; not re-measured on unseen
+code):
+
+- RL002: `x ~= math.floor(x)`, `x == math.floor(x)` and `x % k ~= 0` for any
+  literal `k` count as NaN checks (before only `x % 1`); a range that has to
+  hold for the branch to run (`if x >= 1 and x <= 10 then`) accepts no NaN; a
+  NaN check later in the same condition covers the uses earlier in it.
+- `table.find(serverList, x)` is a membership check; a guard that returns
+  inside a loop over a literal list of arguments checks all of them.
+- Handlers registered by `onServerInvoke("Name", fn)` / `onServerEvent("Name",
+  fn)` wrappers are found without configuration, and such files count for the
+  "mention remotes but few handlers" hint.
+- Confidence: RL001 about arithmetic or a comparison is at most medium unless
+  the value is also kept.
+- README: "Latest release" says v0.7.0 until 0.8.0 is released; the accuracy
+  section holds the numbers above.
+
+Fixed after the first test (the 26 repositories are now tuning data):
 
 - **Confidence is calibrated against all labelled findings** (188: the 129
   sampled tuning findings and the 59 of the independent test). The high
@@ -31,7 +58,8 @@ numbers above are those of the build before these changes):
   abusable (80%); medium kept its 20 abusable findings, one abusable RL006
   (a library method that loops `InvokeClient` and is never called in the
   scanned code) moved from high to low. The rules were written while reading
-  these findings, so 80% is in-sample; a new unseen set must measure it.
+  these findings, so 80% is in-sample; on the 28 unseen repositories of the
+  second test the high group was 21% abusable.
   What changed: a finding in code only owners, admins or listed users reach
   (`if isOwner(plr) then`, an owner or allow list searched with
   `table.find`, a same-file helper that does that) is low; RL006 in a loop

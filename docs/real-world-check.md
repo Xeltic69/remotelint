@@ -711,7 +711,143 @@ reported set.
 
 Honest reading: the rules (owner and allow lists, RL006 reachability,
 RL001 consequence) were written while reading these findings, so 80% is an
-in-sample number. On the 26 test repositories alone the high group is 4
+in-sample number. It did not carry over: on 28 unseen repositories the high
+group was 21% abusable (see the next section). On the 26 test repositories alone the high group is 4
 findings, 3 abusable, which is not a measurement either. Measuring
 the calibration needs a set of repositories nobody has looked at.
+
+## 0.8.0 line: second independent test on 28 unseen repositories
+
+Date 2026-12-14, build: branch `quality-0.8` at `ec61d0d` (the build before the
+fixes below), against the released 0.7.0 binary (checksum compared with the
+release asset).
+
+**Method.** A tester who did not write any of the 0.8 changes took a list of
+29 public Roblox repositories that nobody had looked at (not used for tuning
+or for the first test). One had no URL and commit in the list and was skipped,
+so 28 were scanned: read-only clones, every HEAD equal to the listed commit.
+Both builds scanned each repository; every finding of 0.8.0 and the two that
+only 0.7.0 reports were labelled from the source: TP (really abusable, or a
+real missing guard that affects others or the economy), LOW (the claim is
+true, the effect is small: usually "a wrong type only makes the handler
+throw", the sender's own data, dev-only or unused code), FP (the claim is
+wrong: the guard it says is missing exists), UNCLEAR. The tester also read
+about 105 handlers, flagged or not, to look for bugs that are not reported,
+and wrote 10 tricky handlers (6 exploitable, 4 safe look-alikes). Build,
+`cargo fmt`, `clippy -D warnings`, all workspace tests, the synthetic harness
+(96.4% recall, 0 silent variants reported) and the CI of the pull request
+were all fine.
+
+**Totals.**
+
+| Build | Findings | TP | LOW | FP | Unclear | Correct (TP+LOW) | Abusable (TP) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0.8.0 | 97 | 8 | 61 | 27 | 1 | 71.1% | 8.2% |
+| 0.7.0 | 66 | 6 | 44 | 16 | 0 | 75.8% | 9.1% |
+| 0.8.0 without place-file/`Unused/` twins | 82 | 8 | 46 | 27 | 1 | 65.9% | 9.8% |
+| 0.7.0 without twins | 57 | 6 | 35 | 16 | 0 | 71.9% | 10.5% |
+
+Twins are findings reported twice because a repository ships `src/` and a
+saved place file of the same scripts (15 findings, all LOW).
+
+**0.8.0 by confidence.**
+
+| Confidence | Findings | TP | LOW | FP | Unclear | Correct | Abusable |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| high | 14 | 3 | 8 | 3 | 0 | 78.6% | 21.4% |
+| medium | 61 | 4 | 34 | 22 | 1 | 62.3% | 6.6% |
+| low | 22 | 1 | 19 | 2 | 0 | 90.9% | 4.5% |
+
+By level: error 0; warning 56 (4 TP, 26 LOW, 25 FP, 1 unclear); note 41 (4 TP,
+35 LOW, 2 FP). The 3 false positives at high are two `table.find` membership
+checks and a domain parser; 8 of the high findings are "throws on a wrong
+type".
+
+**By rule, 0.8.0 (0.7.0 in brackets)**, findings / TP / LOW / FP:
+
+| Rule | 0.8.0 | 0.7.0 |
+|---|---|---|
+| RL001 | 33 / 1 / 25 / 7 | 23 / 0 / 21 / 2 |
+| RL002 | 16 / 1 / 1 / 14 | 15 / 1 / 1 / 13 |
+| RL003 | 12 / 1 / 7 / 3 (+1 unclear) | 6 / 1 / 4 / 1 |
+| RL004 | 5 / 1 / 1 / 3 | 1 / 1 / 0 / 0 |
+| RL005 | 29 / 4 / 25 / 0 | 19 / 3 / 16 / 0 |
+| RL006 | 2 / 0 / 2 / 0 | 2 / 0 / 2 / 0 |
+
+**Old against new.** 64 findings are the same in both builds. Only 0.8.0 reports
+33: 2 TP (an NPC-talk quest key written into the profile, garden-visit coin
+farming), 17 LOW, 13 FP and 1 unclear (a horse hijack reported with a wrong
+sink). Only 0.7.0 reports 2, both FP (a `finite(from)` validator), fixed in
+0.8.0. Net: +2 abusable, +17 low impact, +11 false positives. The gain is small
+and precision went down; **0.8.0 is not better than 0.7.0 on unseen games.**
+
+**Causes of the 27 false positives.**
+
+| Cause | FP | Rule | New in 0.8.0 |
+|---|---:|---|---:|
+| integer idiom `x ~= math.floor(x)`, `x == math.floor(x)`, `x % k ~= 0` rejects NaN, not recognised | 12 | RL002 | 0 |
+| `x % 1 ~= 0` reported although documented as accepted (earlier in the same condition than the check) | 1 | RL002 | 1 |
+| server lookup or membership: `table.find(list, x)`, `not PARTS[x]`, `invites[x]` | 5 | RL001-RL004 | 4 |
+| a checker called in a loop over a literal table | 3 | RL001 | 3 |
+| short-circuit and if-expression type checks, `math.clamp` bound, a domain parser | 4 | RL001, RL004 | 4 |
+| RL003 ownership on a verified, consenting Player; on a shared, distance-checked world object | 2 | RL003 | 1 |
+
+**Misses** (real bugs found by reading, not reported or only as an unrelated
+remark; a lower bound, because at least 5 state-changing handlers were read in
+only 9 repositories and 1 to 4 in the other 19):
+
+1. `math.floor(tonumber(x) or 0)` then `<= 0` lets NaN through; the money and
+   counters become NaN and every later `money < price` check is false:
+   unlimited purchases (not reported).
+2. Any task id completes a task with no proximity or id check, so a client
+   wins the round remotely (only a type-order remark).
+3. A hide request teleports into any hide spot with no distance check (only
+   RL001).
+4. A mining remote has no cooldown (instant mining; only an RL003 false
+   positive).
+5. The client picks any rod tier for free (only RL005 low and an RL002 FP).
+6. Mounting any horse hijacks other players' horses (RL003 with a wrong sink).
+7. A function returns any user's full save (information disclosure; only
+   RL001 and RL005).
+8. 56 handlers registered as `Net.onServerInvoke("Name", fn)` /
+   `Net.onServerEvent("Name", fn)` in one repository were not analysed, and
+   no hint said so (no concrete bug confirmed in the 3 read).
+
+**Tricky handlers.** 0.8.0 flags 6 of 6 exploits and 0 of 4 safe look-alikes;
+0.7.0 flags 3 of 6 and 1 safe one.
+
+**Caveats.** 8 abusable findings: the percentages have wide margins. One
+tester labelled everything. The false positives are clustered (12 come from one
+idiom). 12 of 28 repositories had no finding in either build. The miss list is
+a lower bound. Repositories are a snapshot at the listed commit.
+
+### Fixes after this test (not re-measured)
+
+Written from general patterns with own reproductions in
+`tests/bench/second_test_generalisation.luau`; the 28 repositories were not
+scanned or tuned on, so these fixes have not been measured on unseen code.
+
+* RL002: the integer idioms `x ~= math.floor(x)`, `x == math.floor(x)`
+  (also `math.ceil`) and `x % k ~= 0` / `== 0` for any literal `k` other than
+  0 count as NaN checks; an ordering comparison that has to be true for the
+  branch to run (`if x >= 1 and x <= 10 then`) accepts no NaN; a NaN check
+  later in the same condition covers the uses earlier in it
+  (`x < 1 or x % 1 ~= 0`). The rejecting range form (`if x < 1 or x > 10 then
+  return end`) still lets NaN through and is still reported.
+* RL001/RL004/RL003: `table.find(serverList, x)` (also `== nil`, `~= nil` and a
+  local holding the result) is a membership check; a guard that returns
+  inside a loop over a literal list of arguments (`for _, n in { a, b }`)
+  checks every listed argument; a loop with `break` or `continue` does not.
+* Handlers registered by a call named `onServerInvoke` / `onServerEvent`
+  (any case) with a string and a function are found without configuration,
+  and a file that calls such a wrapper counts as mentioning remotes, so the
+  "scripts mention remotes but few handlers were recognised" hint can fire.
+* Confidence: RL001 about arithmetic, a comparison or a string operation is
+  at most medium unless the value is also kept (stored, a key, a loop bound).
+
+Not fixed: the misses above (they need rules about task, ownership or
+rate logic that a syntactic check cannot state), findings doubled by a place
+file and its source copy, RL003 naming the wrong sink, checks made by
+a domain parser, short-circuit and if-expression type checks, and predicate
+helpers whose range comparison would also reject NaN.
 

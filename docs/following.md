@@ -18,6 +18,7 @@ client's values there, inside the scanned tree and nowhere else.
 | A return value built from an argument | `local total = priceOf(item, qty)` | the local carries the client value; checks made inside the helper carry over |
 | A custom registration wrapper | `Net.listen(remote, function(player, x) ... end)` | list it under `listeners` (see below) |
 | A registration by string | `network:create("donate", "RemoteFunction", "OnServerInvoke", function(player, amount) ... end)` | found without configuration: any call with an `"OnServerEvent"`/`"OnServerInvoke"` string and a function (not with a `Bindable*` class string) |
+| A registration wrapper named after the member | `Net.onServerInvoke("Name", function(player, x) ... end)`, `net:OnServerEvent("Name", fn)` | found without configuration: the call is named `onServerEvent`/`onServerInvoke` (any case), the first argument is a string and the last is a function or a name |
 | A decoder | `local d = msgpack.decode(blob)`, `HttpService:JSONDecode(s)`, `buffer.readu32(b, 0)` | the decoded value is the client's value; own decoders go under `decoders` |
 
 What a helper does with a parameter is summarised once per function (and cached

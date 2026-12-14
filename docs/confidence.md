@@ -25,6 +25,9 @@ Some rules cap confidence by context rather than by shape:
   deny list (`table.find(Banned, plr.Name)`) is not a rights check. RL001/RL002
   findings of a handler that lets only one fixed player through
   (`if player ~= Owner then return end`) are `low` as well.
+* **RL001 about arithmetic, comparison or concatenation is `medium` at most.**
+  A wrong type there makes the handler throw; it is `high` only when the value
+  is also kept (see the next point).
 * **RL001 needs a consequence to be high.** A value that is only indexed,
   iterated or computed with, and never reaches a state write, a sink or a
   client-chosen target of the same handler, is `medium`: a wrong type most

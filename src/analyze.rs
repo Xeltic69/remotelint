@@ -822,6 +822,38 @@ impl Discovery {
         }
     }
 
+    /// `Net.onServerInvoke("Name", fn)` / `net:OnServerEvent("Name", fn)`: a
+    /// wrapper (usually from another module) named after the remote member
+    /// that takes the remote's name and the handler.
+    fn named_registration(&mut self, callee: &str, args: &[&Expression], pos: Pos) {
+        if self.wrappers.contains_key(callee) {
+            return;
+        }
+        let last = last_segment(callee).to_ascii_lowercase();
+        let kind = match last.as_str() {
+            "onserverinvoke" => HandlerKind::Invoke,
+            "onserverevent" => HandlerKind::Event,
+            _ => return,
+        };
+        let [name, .., handler] = args else {
+            return;
+        };
+        if string_literal(name).is_none()
+            || !matches!(
+                strip(handler),
+                Expression::Function(_) | Expression::Var(_) | Expression::FunctionCall(_)
+            )
+        {
+            return;
+        }
+        let target = Discovery::target_from_expr(handler);
+        if !matches!(target, HandlerTarget::Unresolvable) {
+            let remote = format!("{callee}({:?})", string_literal(name).unwrap_or_default());
+            self.handlers
+                .push(HandlerSite::new(remote, kind, pos, target));
+        }
+    }
+
     /// A call that registers a handler by the name of the remote event it
     /// listens to: `network:create(name, "RemoteFunction", "OnServerInvoke",
     /// fn)`, `bind(remote, "OnServerEvent", fn)`. The arguments hold a string
@@ -1190,6 +1222,7 @@ impl Visitor for Discovery {
                     let callee = format!("{path}:{m}");
                     self.custom_listener(&callee, &arg_exprs(mc.args()), pos_of(fc));
                     self.string_dispatch(&callee, &arg_exprs(mc.args()), pos_of(fc));
+                    self.named_registration(&callee, &arg_exprs(mc.args()), pos_of(fc));
                     path.push(':');
                     path.push_str(&m);
                     path.push_str("()");
@@ -1217,6 +1250,7 @@ impl Visitor for Discovery {
                     self.library_call(&callee, &args, pos_of(fc));
                     self.custom_listener(&callee, &args, pos_of(fc));
                     self.string_dispatch(&callee, &args, pos_of(fc));
+                    self.named_registration(&callee, &args, pos_of(fc));
                     path.push_str("()");
                     self.chain_call(&callee, &args, path.clone());
                 }
@@ -1663,6 +1697,13 @@ struct HandlerAnalysis<'c> {
     void_ranges: Vec<(Pos, Pos)>,
     /// Source ranges of comparisons.
     cmp_ranges: Vec<(Pos, Pos)>,
+    /// Comparisons that are themselves a NaN check (`x ~= math.floor(x)`):
+    /// the use of `x` inside them is not an unchecked use.
+    idiom_ranges: Vec<(Pos, Pos)>,
+    /// Guard conditions that establish a NaN check of a name: the whole
+    /// condition runs before the guarded block, so a use of the name earlier
+    /// in it (`x < 1 or x % 1 ~= 0`) is covered too.
+    finite_conds: Vec<(String, Pos, Pos)>,
     /// Tracked names whose value leaves the handler: stored, passed to a
     /// function, used as a key, a loop bound or a method receiver.
     escaped: HashSet<String>,
@@ -1689,6 +1730,12 @@ struct HandlerAnalysis<'c> {
     parented: HashMap<String, Pos>,
     /// End of every open block: a check dominates the rest of its block.
     block_ends: Vec<Pos>,
+    /// End of the block a loop over a literal list of arguments sits in: a
+    /// guard that returns inside such a loop has checked every element.
+    loop_end: Option<Pos>,
+    /// Loop variables over a literal list of arguments: a check of the
+    /// variable is a check of every listed argument.
+    list_vars: HashMap<String, Vec<String>>,
     /// Condition leaves understood by [`HandlerAnalysis::guard_if`]: what the
     /// leaf's `if` establishes and where.
     leaves: HashMap<Pos, LeafCtx>,
@@ -2073,8 +2120,8 @@ fn exits(b: &Block) -> bool {
 /// the key and its position.
 fn bracket_key(e: &Expression) -> Option<(&Expression, Pos)> {
     if let Expression::FunctionCall(fc) = strip(e)
-        && compact(fc.prefix()) == "rawget"
         && let [call] = call_chain(fc).as_slice()
+        && matches!(call.callee.as_str(), "rawget" | "table.find")
         && let Some(key) = arg_exprs(call.args).get(1).copied()
     {
         return Some((key, pos_of(key)));
@@ -2361,6 +2408,8 @@ impl<'c> HandlerAnalysis<'c> {
             vararg_decls: HashSet::new(),
             void_ranges: Vec::new(),
             cmp_ranges: Vec::new(),
+            idiom_ranges: Vec::new(),
+            finite_conds: Vec::new(),
             escaped: HashSet::new(),
             stored: HashSet::new(),
             kept: HashSet::new(),
@@ -2372,6 +2421,8 @@ impl<'c> HandlerAnalysis<'c> {
             created: Vec::new(),
             parented: HashMap::new(),
             block_ends: Vec::new(),
+            loop_end: None,
+            list_vars: HashMap::new(),
             leaves: HashMap::new(),
             copy_of: HashMap::new(),
             blocks: Vec::new(),
@@ -2463,6 +2514,20 @@ impl<'c> HandlerAnalysis<'c> {
         as_name(e).filter(|n| self.tracked(n)).map(str::to_string)
     }
 
+    /// `x` compared with `math.floor(x)` / `math.ceil(x)`: the tracked name.
+    fn floor_idiom(&self, call_side: &Expression, other: &Expression) -> Option<String> {
+        let Expression::FunctionCall(fc) = strip(call_side) else {
+            return None;
+        };
+        let chain = call_chain(fc);
+        if chain.len() != 1 || !matches!(chain[0].callee.as_str(), "math.floor" | "math.ceil") {
+            return None;
+        }
+        let inner = *arg_exprs(chain[0].args).first()?;
+        let a = self.param_of(inner)?;
+        (self.param_of(other)? == a).then_some(a)
+    }
+
     fn is_param(&self, n: &str) -> bool {
         self.params.iter().any(|p| p == n)
     }
@@ -2527,6 +2592,13 @@ impl<'c> HandlerAnalysis<'c> {
         if let Some(r) = self.cover_range(p, chk, leaf) {
             self.f(p).c[chk as usize].add(r);
         }
+        if let Some(members) = self.list_vars.get(p).cloned() {
+            for q in members {
+                if let Some(r) = self.cover_range(&q, chk, leaf) {
+                    self.f(&q).c[chk as usize].add(r);
+                }
+            }
+        }
     }
 
     fn mark_all(&mut self, p: &str, chk: Chk) {
@@ -2542,6 +2614,17 @@ impl<'c> HandlerAnalysis<'c> {
     }
 
     fn use_numeric(&mut self, p: &str, pos: Pos) {
+        if within(pos, &self.idiom_ranges) {
+            return;
+        }
+        let c = self.canon(p);
+        if self
+            .finite_conds
+            .iter()
+            .any(|(v, s, e)| *v == c && *s <= pos && pos <= *e)
+        {
+            return;
+        }
         let outside = !within(pos, &self.cmp_ranges);
         self.f(p).numeric_uses.push((pos, outside));
     }
@@ -3201,6 +3284,7 @@ impl<'c> HandlerAnalysis<'c> {
                 self.copy_of.remove(n);
             }
         }
+        self.list_vars.remove(n);
         self.entity_locals.remove(n);
         self.stat_locals.remove(n);
         if let Some(e) = e {
@@ -3541,7 +3625,17 @@ impl<'c> HandlerAnalysis<'c> {
                                 }
                             }
                         }
-                        // `x % 1 == 0` and `x - x == 0` hold only for finite numbers.
+                        // `x == math.floor(x)` holds only for non-NaN numbers.
+                        if eq {
+                            for (side, other) in
+                                [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())]
+                            {
+                                if let Some(a) = self.floor_idiom(side, other) {
+                                    add(self, &a, Sig::Finite, &mut out);
+                                }
+                            }
+                        }
+                        // `x % k == 0` and `x - x == 0` hold only for finite numbers.
                         if number_literal(other) == Some(0.0)
                             && eq
                             && let Expression::BinaryOperator {
@@ -3552,7 +3646,7 @@ impl<'c> HandlerAnalysis<'c> {
                         {
                             let mop = m_op.token().token().to_string();
                             if mop == "%"
-                                && number_literal(m_rhs) == Some(1.0)
+                                && number_literal(m_rhs).is_some_and(|k| k != 0.0 && k.is_finite())
                                 && let Some(p) = self.param_of(m_lhs)
                             {
                                 add(self, &p, Sig::Finite, &mut out);
@@ -3615,7 +3709,9 @@ impl<'c> HandlerAnalysis<'c> {
                         } else {
                             add(self, &p, Sig::Lower, &mut out);
                         }
-                        if huge {
+                        // An ordering comparison that is true is false for NaN:
+                        // `if x >= 1 and x <= 10 then ... end` accepts no NaN.
+                        if huge || t {
                             add(self, &p, Sig::Finite, &mut out);
                         }
                     }
@@ -3645,6 +3741,16 @@ impl<'c> HandlerAnalysis<'c> {
                             for p in &arg_params {
                                 add(self, p, Sig::Type, &mut out);
                             }
+                        }
+                        return Some((out, extra));
+                    }
+                    // `table.find(serverList, x)` is a membership check.
+                    "table.find" if args.first().is_some_and(|l| self.params_in(*l).is_empty()) => {
+                        let (key, key_pos) = bracket_key(e)?;
+                        let p = self.param_of(key)?;
+                        extra.push(key_pos);
+                        if t {
+                            add(self, &p, Sig::Eq, &mut out);
                         }
                         return Some((out, extra));
                     }
@@ -3820,6 +3926,12 @@ impl<'c> HandlerAnalysis<'c> {
     fn register_guard(&mut self, cond: &Expression, truth: bool, end: Pos) {
         let mut leaves = Vec::new();
         let allowed = std::rc::Rc::new(self.implied(cond, truth, &mut leaves));
+        let (cs, ce) = range_of(cond);
+        for (v, sig) in allowed.iter() {
+            if *sig == Sig::Finite {
+                self.finite_conds.push((v.clone(), cs, ce));
+            }
+        }
         if allowed.iter().any(|(_, s)| *s == Sig::Admin)
             && let Some(start) = leaves.iter().map(|l| l.0).min()
         {
@@ -3879,7 +3991,8 @@ impl<'c> HandlerAnalysis<'c> {
 impl Visitor for HandlerAnalysis<'_> {
     fn visit_block(&mut self, b: &Block) {
         self.scopes.push(Vec::new());
-        self.block_ends.push(range_of(b).1);
+        let end = self.loop_end.take().unwrap_or(range_of(b).1);
+        self.block_ends.push(end);
         self.blocks.push(range_of(b));
     }
 
@@ -4126,7 +4239,9 @@ impl Visitor for HandlerAnalysis<'_> {
                     .is_some_and(|a| compact(*a) == obj);
                 self.dispatch_sink(&p, pos_of(fc), with_self);
             }
-            if call.callee == "rawget"
+            if (call.callee == "rawget"
+                || (call.callee == "table.find"
+                    && args.first().is_some_and(|l| self.params_in(*l).is_empty())))
                 && let Some(key) = args.get(1)
                 && let Some(p) = self.param_of(key)
             {
@@ -4471,6 +4586,11 @@ impl Visitor for HandlerAnalysis<'_> {
                                 }
                                 if compact(other).contains("math.huge") {
                                     self.mark(&p, Chk::Finite, check_pos);
+                                } else if let Some(Some(r)) =
+                                    self.leaf_range(&p, Chk::Finite, check_pos)
+                                {
+                                    // The comparison, when true, is false for NaN.
+                                    self.f(&p).c[Chk::Finite as usize].add(r);
                                 }
                             }
                             if let Some(p) = self.param_of(side) {
@@ -4499,10 +4619,17 @@ impl Visitor for HandlerAnalysis<'_> {
                                     rhs: m_rhs,
                                 } = strip(side)
                                 && m_op.token().token().to_string() == "%"
-                                && number_literal(m_rhs) == Some(1.0)
+                                && number_literal(m_rhs).is_some_and(|k| k != 0.0 && k.is_finite())
                                 && let Some(p) = self.param_of(m_lhs)
                             {
                                 self.mark(&p, Chk::Finite, check_pos);
+                            }
+                            // `x ~= math.floor(x)` / `x == math.floor(x)`
+                            // (integer idiom): NaN is not equal to itself, so
+                            // the comparison rejects NaN like `x ~= x`.
+                            if let Some(a) = self.floor_idiom(side, other) {
+                                self.mark(&a, Chk::Finite, check_pos);
+                                self.idiom_ranges.push(range_of(e));
                             }
                             // `x - x ~= 0`: NaN and infinity make it NaN.
                             if number_literal(other) == Some(0.0)
@@ -4966,12 +5093,53 @@ impl Visitor for HandlerAnalysis<'_> {
                 flows.extend(self.flows_of(src));
             }
         }
+        let mut list_members: Vec<String> = Vec::new();
+        // `for _, n in { a, b } do if bad(n) then return end end`: the loop
+        // visits every argument, so a guard that returns checks all of them.
+        if let [only] = gf.expressions().iter().collect::<Vec<_>>().as_slice() {
+            let list = match strip(only) {
+                Expression::FunctionCall(fc)
+                    if matches!(compact(fc.prefix()).as_str(), "pairs" | "ipairs") =>
+                {
+                    call_chain(fc)
+                        .first()
+                        .and_then(|c| arg_exprs(c.args).first().copied())
+                }
+                other => Some(other),
+            };
+            if let Some(Expression::TableConstructor(tc)) = list.map(strip)
+                && !tc.fields().is_empty()
+                && tc
+                    .fields()
+                    .iter()
+                    .all(|f| matches!(f, Field::NoKey(v) if self.param_of(v).is_some()))
+                && !gf
+                    .block()
+                    .to_string()
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|w| w == "break" || w == "continue")
+            {
+                self.loop_end = self.block_ends.last().copied();
+                list_members = tc
+                    .fields()
+                    .iter()
+                    .filter_map(|f| match f {
+                        Field::NoKey(v) => self.param_of(v),
+                        _ => None,
+                    })
+                    .collect();
+            }
+        }
         // Loop variables over a client table are client values.
         for name in gf.names().iter() {
             let Some(n) = ident(name) else { continue };
             self.locals.insert(n.to_string());
+            self.list_vars.remove(n);
             if self.is_param(n) {
                 continue;
+            }
+            if !list_members.is_empty() {
+                self.list_vars.insert(n.to_string(), list_members.clone());
             }
             if flows.is_empty() {
                 self.aliases.remove(n);
@@ -5223,7 +5391,10 @@ fn lint_parsed(
         "FireAllClients",
     ]
     .iter()
-    .any(|n| names.contains(n));
+    .any(|n| names.contains(n))
+        || names.iter().any(|n| {
+            n.eq_ignore_ascii_case("onserverevent") || n.eq_ignore_ascii_case("onserverinvoke")
+        });
     let uses_bytenet = names.iter().any(|n| n.contains("ByteNet"));
     disc.handlers
         .retain(|h| !(h.server_context_only && client_evidence));
@@ -6502,7 +6673,17 @@ fn analyze_handler(
                     Some(p.clone()),
                     remote.clone(),
                 );
-                fd.confidence = if misplaced {
+                // A wrong type that only reaches arithmetic, a comparison or
+                // a string operation makes the handler throw; it is "high"
+                // only when the value is kept (stored, a key, a loop bound).
+                let persists = kept.contains(p)
+                    || matches!(
+                        kind,
+                        "used as a table key in a write"
+                            | "used as a loop bound"
+                            | "stored in server state"
+                    );
+                fd.confidence = if misplaced || !persists {
                     Confidence::Medium
                 } else {
                     Confidence::High
