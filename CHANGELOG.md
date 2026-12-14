@@ -4,9 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.8.0] - 2026-12-14
 
-Detection engine (0.8.0 line):
+Detection precision release. This entry is self-contained: it lists every
+change since 0.7.0. The command line, the config file and the output formats
+stay compatible (new fields only: `confidence` in JSON and SARIF,
+`min_confidence`, `sinks`, `listeners`).
+
+Install: `cargo install --git https://github.com/Xeltic69/remotelint --tag v0.8.0 --locked remotelint`,
+the release zips, or `uses: Xeltic69/remotelint@v0.8.0` in GitHub Actions.
+
+Measured accuracy (an independent test on 26 unseen repositories, 59
+findings labelled from the source): 97% factually correct, 12% really
+abusable (7 TP, 50 low impact, 2 FP). That is not better than 0.7.0 on the
+same repositories (7 TP, 2 FP, 6 fewer low-impact findings); 0.8.0 is
+louder by 6 low-impact findings and grades its levels more honestly. Nine
+real bugs in unflagged handlers of those repositories are still missed.
+Details and caveats: README and `docs/real-world-check.md`.
+
+Fixed after that test:
+
+- RL004/RL005: a leaderstats value object kept in a local
+  (`local s = player.leaderstats.Coins; s.Value = s.Value + n`) is a
+  currency write like the full path and like `s.Value += n`; before, the
+  plain assignment produced neither RL004 nor RL005.
+
+Detection engine:
 
 - **Checks must dominate the use they protect.** A type, range, NaN,
   ownership, distance or admin check now counts only where it holds: before

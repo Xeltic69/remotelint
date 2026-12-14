@@ -58,9 +58,9 @@ and older read a place file as Luau and report a parse error).
 
 ```text
 $ remotelint
-src/server/Shop.server.luau:8:1: note[RL005/missing-rate-limit] OnServerEvent handler for `Remotes.Buy` does costly or state-changing work (value change) with no visible rate limit or debounce
-src/server/Shop.server.luau:13:42: warning[RL002/number-not-finite] number argument `amount` is used without a NaN/infinity check (`amount ~= amount` or math.isfinite); NaN passes every range check
-src/server/Shop.server.luau:42:2: warning[RL003/instance-without-ownership] client-supplied Instance `tool` is modified (assignment to `tool.Parent`) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison)
+src/server/Shop.server.luau:8:1: note[RL005/missing-rate-limit] OnServerEvent handler for `Remotes.Buy` does costly or state-changing work (value change) with no visible rate limit or debounce (medium confidence)
+src/server/Shop.server.luau:13:42: warning[RL002/number-not-finite] number argument `amount` is used without a NaN/infinity check (`amount ~= amount` or math.isfinite); NaN passes every range check (medium confidence)
+src/server/Shop.server.luau:42:2: warning[RL003/instance-without-ownership] client-supplied Instance `tool` is modified (assignment to `tool.Parent`) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison with the sender) (high confidence)
 
 How to fix:
   RL002 number-not-finite            reject NaN and infinity, e.g. `if not math.isfinite(amount) then return end`
@@ -99,69 +99,82 @@ Client/server folders from Rojo project: default.project.json
 Measured on public open-source Roblox games, every finding read in the
 source and labelled by hand: TP (really abusable or a real missing guard),
 low impact (the claim is true, the effect is small, often "a wrong type only
-makes the handler throw") or FP (the claim is wrong).
+makes the handler throw") or FP (the claim is wrong). "Factually correct" is
+TP plus low impact; "abusable" is TP alone.
 
-**Held-out set** (the honest number): 11 repositories that were never used
-to tune the heuristics, scanned with 0.7.0 and labelled by a reviewer who
-did not write the detection changes:
+**Final independent test of 0.8.0** (the honest number). A tester who did
+not write any of the 0.8 changes scanned 26 public repositories that were
+not used for tuning and labelled all 59 findings from the source:
 
-| Build | Findings | TP | Low impact | FP | Factually correct | Abusable (TP) |
+| Subset | Findings | TP | Low impact | FP | Factually correct | Abusable (TP) |
 |---|---|---|---|---|---|---|
-| 0.7.0 | 41 | 15 | 21 | 5 | 88% | 37% |
-| 0.6.2 | 36 | 14 | 17 | 5 | 86% | 39% |
+| all 26 repositories | 59 | 7 | 50 | 2 | 97% | 12% |
+| 23 clean repositories | 52 | 7 | 43 | 2 | 96% | 13% |
+| confidence high | 19 | 3 | 15 | 1 | 95% | 16% |
+| confidence medium or high | 34 | 7 | 25 | 2 | 94% | 21% |
+| 0.7.0, all 26 (same repositories) | 53 | 7 | 44 | 2 | 96% | 13% |
 
-One repository dominates (11 of the 15 TP are near-identical
-unthrottled-`PostAsync` notes); without it 0.7.0 gives 22 findings, 4 TP,
-13 low impact, 5 FP (77% correct). In the same 11 repositories the reviewer
-found at least 5 serious bugs that neither build reports (a client price
-used as a fallback and spent through a custom currency helper, moves sent to
-an object returned by a lookup without a turn or membership check, writes to
-an entity picked by a client id, a client number as the bound of a nested
-loop in another module, clone spam behind a debounce in a sibling branch);
-the current build still misses all of them in that code.
+What this says, without rounding it up:
 
-The 5 false positives came from general patterns that this build fixes,
-each with a self-written reproduction in `tests/bench/`: a server-made local
-mistaken for a client vararg of the same name in a sibling branch, the
-`x % 1 ~= 0` NaN/infinity check, and RL005 work already bounded by state (a
-loop that consumes its items, `if not player.Character then
-player:LoadCharacter()`, a stock spent by the drop). The current build gives
-36 findings on the same 11 repositories with none of those 5 FPs and no new
-findings, but because the fixes were made after seeing them, that is no
-longer an independent measurement.
+* 0.8.0 is not more precise than 0.7.0 on unseen code. It reports the same
+  7 abusable bugs and the same 2 false positives; it is louder by 6 low
+  impact findings and more honest in its levels (5 findings moved from
+  warning to note). The new build found one abusable bug 0.7.0 missed (a
+  negative crafting amount) and, on one RL002 finding that 0.7.0 reported
+  (NaN into a stored value), now reports the same line as an RL001
+  type-order remark.
+* 2 of 59 findings (3%) are wrong and about 1 in 8 is really abusable on
+  this set. There was no finding at `error` level, so the
+  precision of errors could not be measured. High confidence is not a
+  reliable "real bug" signal: 3 of 19 high findings are abusable. Handlers
+  gated by an owner check (`if isOwner(plr) then`) and RL006 in helpers that
+  nothing calls were reported as high and are the main causes.
+* Reading unflagged handlers in the same repositories (at least 5 per
+  repository, all handlers of small libraries) found 9 real bugs that are
+  not reported: a client value through a decoder, a kick without `return`,
+  handlers registered through a string-dispatch wrapper
+  (`network:create(name, "RemoteFunction", ...)`), a client-chosen method
+  name, any Instance counted as a key, a missing distance check behind a
+  constant-name wrapper, a client-chosen part passed to a function in
+  another module, an unchecked tool name, and a shutdown call. Treat a
+  quiet scan as "no pattern remotelint knows", not as "safe".
+* On 12 self-written tricky handlers (6 exploitable, 6 safe look-alikes) 0.8.0
+  flags 6 of 6 exploits and none of the safe ones; 0.7.0 flagged 6 of 6 but
+  also 2 of the safe ones. One gap found there, a leaderstats value assigned
+  through a local (`local s = player.leaderstats.Coins; s.Value = s.Value +
+  n`), is fixed in 0.8.0 after the test and not part of the numbers above.
 
-**Tuning set:** on 41 other repositories that were used to tune the
-heuristics, 0.7.0 gave 159 findings with 0 FP (85 TP, 74 low impact; 0.6.2:
-9 FP of 132), and the current build 156 (3 low-impact RL005 notes on
-purchases bounded by the money they spend are gone). Numbers on a tuning set
-overstate accuracy on unseen code; expect roughly the held-out picture:
-about 1 finding in 8 wrong, about 1 in 3 really abusable, and real bugs
-missed. Details: [docs/real-world-check.md](docs/real-world-check.md).
+Caveats: the test set is small (59 findings, 7 abusable, so every percentage
+has a wide margin) and was not fully independent. Three of the 26
+repositories are vendored as copies inside one tuning repository, and three
+items from those copies were labelled during the precision pass (7 of 59
+findings come from those three repositories). The effect is small (see
+the "23 clean" row), and the one labelled low-impact item that was
+involved is still reported. Repositories were taken as a snapshot of the
+default branch. Numbers by rule and every labelled finding:
+[docs/real-world-check.md](docs/real-world-check.md#080-line-independent-check-on-26-unseen-repositories).
 
-**0.8.0 line, labelled sample of the tuning corpus** (tuning data, not
-held-out): 129 findings and 40 handlers without a finding were drawn
-(stratified by rule, shape cluster and repository, not at random) from the
-1544 findings of 104 tuning repositories and labelled by independent
-reviewers. Before the fixes of this round, high-confidence findings were
-87% correct or low impact and 33% really abusable (54 sampled: 18 TP, 29 low
-impact, 7 FP); 15% of the sampled handlers without a finding hid a real
-problem (6 of 40). The 7 high-confidence FPs (arguments overwritten by a
-server value, an accepting branch read as a reject guard, RL006 in spec
-files) are fixed, RL006 is now graded by what a silent client stalls (826
-"high" findings became 11 high, 51 medium and 764 low), and benchmark/test
-folders and one-player-only handlers are capped at low. Re-checked on the
-same labelled items (so in-sample): 24 of the 54 sampled high findings
-remain high, all 18 TP among them, with 6 low impact and 0 FP; every
-sampled TP is still reported. The high-confidence group on the tuning
-repositories shrank from 1099 to 197 findings (186 without RL006); of the 24
-sampled items that stay high 75% are TP (about 60% when weighted to stratum
-sizes). These after-numbers are in-sample, the fixes were written after seeing
-these labels, and 24 items is a small base: treat them as an upper bound and
-the held-out numbers above as the honest ones. Method and
-per-rule tables: [docs/real-world-check.md](docs/real-world-check.md#080-line-independent-labels-of-the-tuning-corpus).
+**Earlier measurement (0.7.0 pre-release build, 11 held-out repositories).**
+41 findings, 15 TP, 21 low impact, 5 FP (88% correct, 37% abusable; 0.6.2:
+36, 14, 17, 5). The released 0.7.0 binary gives 36 findings on the same
+repositories.
+11 of the 15 TP were near-identical unthrottled-`PostAsync` notes from one
+repository. The reviewer also found at least 5 serious bugs neither build
+reported. The 5 false positives came from general patterns that were fixed
+afterwards, each with a self-written reproduction in `tests/bench/`; those 11
+repositories were seen during the fixes and are not an independent test of
+0.8.0.
+
+**Tuning data (in-sample, overstates accuracy).** On 41 other repositories
+used to tune the heuristics 0.7.0 gave 159 findings with 0 FP, and a labelled
+sample of 104 tuning repositories (129 findings, 40 unflagged handlers)
+drove the 0.8.0 precision pass (RL006 graded by what a silent client
+stalls, 826 "high" findings became 11 high; benchmark and test folders
+capped at low). Those numbers are upper bounds. Method and per-rule tables:
+[docs/real-world-check.md](docs/real-world-check.md#080-line-independent-labels-of-the-tuning-corpus).
 
 It is a heuristic, syntactic check. See [Limitations](#limitations).
-Status: **alpha**. Latest release: v0.7.0.
+Status: **alpha**. Latest release: v0.8.0.
 
 ## Why this exists / what exists already
 
@@ -218,7 +231,7 @@ unzip it and put `remotelint` (`remotelint.exe` on Windows) on your `PATH`.
 edition 2024):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.7.0 --locked remotelint
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.8.0 --locked remotelint
 ```
 
 As a library:
@@ -637,14 +650,14 @@ for the runner (Linux, macOS or Windows; x86_64 or arm64), checks it against
 the release checksums and puts it on `PATH`:
 
 ```yaml
-- uses: Xeltic69/remotelint@v0.7.0
+- uses: Xeltic69/remotelint@v0.8.0
   with:
     # optional: run remotelint right away; omit to only install it
     args: src --format sarif --output remotelint.sarif --fail-on never
 ```
 
-Inputs: `version` (default: the version of the ref you use, `0.7.0` for
-`@v0.7.0`) and `args`. Output: `version`. Pin a release tag; there is no
+Inputs: `version` (default: the version of the ref you use, `0.8.0` for
+`@v0.8.0`) and `args`. Output: `version`. Pin a release tag; there is no
 moving `v0` tag.
 
 ## Supported specs and formats

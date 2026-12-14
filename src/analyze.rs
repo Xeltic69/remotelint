@@ -1581,6 +1581,10 @@ struct HandlerAnalysis<'c> {
     aliases: HashMap<String, Vec<String>>,
     /// Aliases read through a field of a client value (`local p = data.price`).
     alias_via_field: HashSet<String>,
+    /// Locals holding a leaderstats value object
+    /// (`local s = player.leaderstats.Coins`): `s.Value = s.Value + n` is a
+    /// currency write like the full path.
+    stat_locals: HashSet<String>,
     /// Locals computed from client values in any way, calls included
     /// (`local root = hum.Parent:FindFirstChild("HumanoidRootPart")`).
     derived: HashMap<String, Vec<String>>,
@@ -2154,6 +2158,7 @@ impl<'c> HandlerAnalysis<'c> {
             key_writes: HashSet::new(),
             aliases: HashMap::new(),
             alias_via_field: HashSet::new(),
+            stat_locals: HashSet::new(),
             derived: HashMap::new(),
             sender_locals: HashSet::new(),
             locals,
@@ -2744,7 +2749,11 @@ impl<'c> HandlerAnalysis<'c> {
                     );
                 }
                 "Value" => {
-                    let leaderstats = target.to_ascii_lowercase().contains("leaderstats");
+                    let leaderstats = target.to_ascii_lowercase().contains("leaderstats")
+                        || target
+                            .split(['.', '[', ':'])
+                            .next()
+                            .is_some_and(|r| self.stat_locals.contains(r));
                     if is_gain && (compound_op.is_some() || leaderstats) {
                         self.mark_costly("value change", pos, false);
                         // The same client amount taken from another counter
@@ -2970,6 +2979,13 @@ impl<'c> HandlerAnalysis<'c> {
             }
         }
         self.entity_locals.remove(n);
+        self.stat_locals.remove(n);
+        if let Some(e) = e {
+            let text = compact(e).to_ascii_lowercase();
+            if text.contains("leaderstats") && !text.ends_with(".value") {
+                self.stat_locals.insert(n.to_string());
+            }
+        }
         let Some(e) = e else {
             self.aliases.remove(n);
             self.derived.remove(n);
@@ -7826,6 +7842,27 @@ mod tests {
             .into_iter()
             .map(|f| (f.rule_id, f.line))
             .collect()
+    }
+
+    #[test]
+    fn aliased_leaderstat_plain_assignment_is_a_currency_write() {
+        let src = "R.OnServerEvent:Connect(function(player, reps)
+	if type(reps) ~= \"number\" then return end
+	local stat = player.leaderstats.Coins
+	stat.Value = stat.Value + reps
+end)";
+        let r = rules_of(src);
+        assert!(r.iter().any(|(r, _)| r == "RL004"), "{r:?}");
+        assert!(r.iter().any(|(r, _)| r == "RL005"), "{r:?}");
+        // A local that is not a leaderstat stays quiet.
+        let other = src.replace("player.leaderstats.Coins", "workspace.Counter");
+        assert!(!rules_of(&other).iter().any(|(r, _)| r == "RL004"));
+        // A re-declaration ends the alias.
+        let redecl = src.replace(
+            "stat.Value = stat.Value + reps",
+            "local stat = {}\n\tstat.Value = stat.Value + reps",
+        );
+        assert!(!rules_of(&redecl).iter().any(|(r, _)| r == "RL004"));
     }
 
     #[test]

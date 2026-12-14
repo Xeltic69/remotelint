@@ -654,3 +654,33 @@ branch at scan time).
 * No finding that 0.7.0 reported was dropped without a replacement.
 
 This is a small sample; it shows no large regression, not an accuracy figure.
+
+### Final independent test (2026-12-14)
+
+A separate tester, who had not written any of the 0.8 changes, built the
+branch from a fresh clone and scanned the same 26 repositories with both the
+released 0.7.0 binary and the 0.8.0 line, then labelled every finding of the
+0.8.0 build from the source.
+
+| Subset | Findings | TP | Low impact | FP |
+|---|---:|---:|---:|---:|
+| 0.8.0, all 26 | 59 | 7 | 50 | 2 |
+| 0.8.0, 23 repositories not vendored in the tuning corpus | 52 | 7 | 43 | 2 |
+| 0.8.0, warning or error | 26 | 4 | 20 | 2 |
+| 0.8.0, confidence high | 19 | 3 | 15 | 1 |
+| 0.7.0, all 26 | 53 | 7 | 44 | 2 |
+
+By rule (0.8.0): RL001 25 findings (0 TP, 2 FP), RL003 6 (3 TP), RL004 4
+(1 TP), RL005 18 (3 TP), RL006 6 (0 TP). No finding was at `error` level.
+The two false positives: an argument checked through a checker object's
+`:assert(x)` method, and a table write dominated by a membership loop over a
+server list. Both are general patterns and are open work, not fixed here.
+
+Not independent in part: three of the repositories are vendored inside one
+tuning repository, and three labelled items from those copies went into the
+precision pass. Nine real bugs were found by reading unflagged handlers and
+are not reported (decoded client values, a kick without `return`, handlers
+registered through a string-dispatch wrapper, a client-chosen method name,
+any Instance counted as a key, a missing distance check behind a wrapper, a
+client-chosen part used in another module, an unchecked tool name, a
+shutdown call).
