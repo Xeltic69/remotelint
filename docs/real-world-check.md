@@ -547,6 +547,92 @@ limit. Rescan with the fixed build:
   purchases bounded by the money they spend (`Throw` CarryUpgrade,
   CheckMoney, Rebirth) are gone, nothing else changed.
 
+## 0.8.0 line: independent labels of the tuning corpus
+
+The 104 tuning repositories gave 1544 findings with the 0.8.0 line before this
+round (RL001 441, RL002 3, RL003 23, RL004 62, RL005 189, RL006 826). To
+measure instead of guess, 129 of those findings and 40 handlers without a
+finding were labelled by independent reviewers who read the source.
+
+**Sampling.** Stratified, not random: per-rule quotas (RL001 36, RL002 3,
+RL003 23, RL004 36, RL005 30, RL006 14), at least 3 items from every shape
+cluster with 15+ findings, at most 12 per repository, spread over repositories
+and clusters. Unflagged handlers: server files only (client, test and package
+folders excluded) whose body contains state-changing words, at most 2 per
+repository. Large near-identical clusters (795 RL006 findings in one repository
+of tool scripts) are under-represented in the raw sample counts, so the
+tables also give a stratum-weighted estimate. Some `.rbxl` line numbers in the
+labels are best guesses.
+
+**Labels before the fixes (0.8.0 line before this round).**
+
+| Confidence | Sampled | TP | Low impact | FP | TP + low impact | Abusable (TP) |
+|---|---|---|---|---|---|---|
+| high | 54 | 18 | 29 | 7 | 87% | 33% |
+| medium | 54 | 16 | 29 | 9 | 83% | 30% |
+| low | 21 | 2 | 14 | 5 | 76% | 10% |
+| all | 129 | 36 | 72 | 21 | 84% | 28% |
+
+By rule (sampled; TP + low impact / TP): RL001 high 100% / 44% (18), RL001
+medium 78% / 0% (9), RL002 high 100% / 0% (3), RL003 high 58% / 25% (12),
+RL004 high 100% / 86% (7), RL004 medium 89% / 58% (19), RL005 medium 90% / 19%
+(21), RL006 high 86% / 7% (14). Weighted to the stratum sizes, the high
+confidence group (1099 findings, 826 of them RL006) was about 17% abusable,
+72% low impact and 11% FP; without RL006 (273 findings) 47%, 50% and 2%.
+
+Handlers without a finding: 6 of 40 hid a real problem (miss rate 15%, 95%
+interval 7-29%): two remotes of one train kit with no sender check at all, a
+debounce set only after yielding calls, a reload without an in-flight guard, a
+reward remote that never marks the coin collected, and a map-generation remote
+that can be re-fired forever.
+
+**Clusters and what was done** (each fix has a self-written reproduction in
+`src/analyze.rs` tests; none copies code from the repositories):
+
+| Cluster | Items | Rule | Fix |
+|---|---|---|---|
+| `InvokeClient` in spec files, library wrappers, spawned threads, `pcall` | 13 of 14 RL006 | RL006 | graded by what a silent client stalls: loop high, plain call medium, spawned thread / Promise / event callback / `pcall` / returned wrapper low; spec, test and benchmark folders capped at low |
+| argument overwritten by a server value (`local car = workspace:FindFirstChild(player.Name .. "Car")`) | 2 FP | RL003 | the name is a server value from that line to the end of its block |
+| `if v:IsDescendantOf(plot) then ... return true end` read as a reject guard | 2 FP | RL003 | an exiting `if` whose condition only establishes a check when true guards its own block |
+| distance kept in a local of a local (`offset = a - b; d = offset.Magnitude; if d < 20 then helper(h)`) not credited to the helper's damage | 2 FP | RL003 | the comparison credits the roots of the distance local |
+| generic dispatcher after `typeof(first) == "number" and ... then ... return end` | 2 FP | RL001 | same accepting-branch fix |
+| debug remote that does nothing unless `IsStudio()` | 1 FP | RL005 | a handler whose whole body is one `IsStudio()` branch is not live |
+| `#text` of an unchecked argument (Cmdr) | 3 low impact | RL001 | low |
+| only one fixed player passes (`if player ~= Owner then return end`, tool scripts) | 63 findings in one repository | RL001, RL002 | low |
+| benchmark, test and example folders | 8 low impact | all | capped at low and labelled |
+| NaN check missing, effect only on the sender's own data | 3 low impact | RL002 | never above medium |
+| `target.Parent == script.Parent` (fixed container, no ownership) | 3 low impact | RL003 | medium |
+| handler without a player argument that changes shared state | 2 MISS | RL003 | new note (low) |
+| debounce set after yielding calls, in-flight guard missing, repeatable reward, endless re-fire | 4 MISS | RL005 | not fixed: needs reasoning about state over time |
+| ownership of a whole machine through the sender's own tycoon, per-item lookups that prove ownership, `ValidationTests` tables with a rate check, idempotent cached rig, sender-keyed own entries | 6 FP | RL003, RL004, RL005 | not fixed |
+
+**After the fixes (same items, so in-sample, and the fixes were written after
+seeing these labels).** All 36 sampled TP are still reported at the same
+confidence. Of the 54 sampled high findings, 24 stay high (18 TP, 6 low impact,
+0 FP, so 75% abusable; about 62% when weighted to stratum sizes). The other 30
+(7 FP and 23 low impact) are gone (4 FP) or moved to medium (1 FP, 7 low
+impact) or low (2 FP, 16 low impact). Of the 40 unflagged handlers, 2 of the 6
+MISS are now reported (as notes), and the 34 OK handlers got no new finding.
+The whole high group on the 104 repositories went from 1099 to 197 findings
+(186 without RL006); 24 sampled items are a small base for the after-rates.
+
+Finding counts on the 104 tuning repositories, before and after:
+
+| Rule | high | medium | low | total |
+|---|---|---|---|---|
+| RL001 | 226 -> 154 | 18 -> 12 | 197 -> 274 | 441 -> 440 |
+| RL002 | 3 -> 0 | 0 -> 2 | 0 -> 1 | 3 -> 3 |
+| RL003 | 15 -> 3 | 5 -> 11 | 3 -> 13 | 23 -> 27 |
+| RL004 | 29 -> 29 | 33 -> 33 | 0 -> 0 | 62 -> 62 |
+| RL005 | 0 -> 0 | 152 -> 148 | 37 -> 40 | 189 -> 188 |
+| RL006 | 826 -> 11 | 0 -> 51 | 0 -> 764 | 826 -> 826 |
+| all | 1099 -> 197 | 208 -> 257 | 237 -> 1092 | 1544 -> 1546 |
+
+Synthetic harness (85 templates, 3566 files): recall 96.4% and 0 reports on
+silent variants before and after; nothing got worse. On the 26 unseen
+repositories of the next section a plain count (no labelling, no change made
+from it) went from 61 to 59 findings, none added.
+
 ## 0.8.0 line: independent check on 26 unseen repositories
 
 The detection engine changes of the 0.8.0 line (checks must dominate the use

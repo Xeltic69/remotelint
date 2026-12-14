@@ -1499,6 +1499,8 @@ struct Facts {
     player_action: Option<(Pos, String)>,
     /// `not typeof(p) == "T"`, which is always false.
     broken_guard: Option<(Pos, String)>,
+    /// `p.Parent` is compared with a server object (a fixed container).
+    anchored: bool,
 }
 
 impl Facts {
@@ -3327,11 +3329,22 @@ impl<'c> HandlerAnalysis<'c> {
                         || text.contains(".magnitude")
                         || text.contains("DistanceFromCharacter");
                     let huge = compact(other).contains("math.huge");
+                    // `local d = offset.Magnitude` then `d < 20`: the local
+                    // is a distance of every client value it was computed from.
+                    let dist_roots: Vec<String> = referenced_names(side)
+                        .iter()
+                        .filter_map(|n| self.dist_locals.get(n))
+                        .flatten()
+                        .cloned()
+                        .collect();
                     for p in ps {
                         if upper {
                             add(self, &p, Sig::Upper, &mut out);
                             if dist {
                                 add(self, &p, Sig::Dist, &mut out);
+                            }
+                            for r in &dist_roots {
+                                add(self, r, Sig::Dist, &mut out);
                             }
                         } else {
                             add(self, &p, Sig::Lower, &mut out);
@@ -3507,7 +3520,19 @@ impl<'c> HandlerAnalysis<'c> {
         }
         let enclosing = self.block_ends.last().copied().unwrap_or(ALL.1);
         let else_block = node.else_block();
-        let (truth, end) = if exits(node.block()) {
+        // `if v:IsDescendantOf(t) then ...; return true end`: a block that
+        // exits is a reject branch, unless the condition only establishes a
+        // check when it is true; then it is the accepting branch (it guards
+        // its own block, not what follows).
+        let accepting_exit = exits(node.block()) && else_block.is_none() && {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let rejecting = self.implied(node.condition(), false, &mut a);
+            let accepting = self.implied(node.condition(), true, &mut b);
+            rejecting.is_empty() && !accepting.is_empty()
+        };
+        let (truth, end) = if accepting_exit {
+            (true, range_of(node.block()).1)
+        } else if exits(node.block()) {
             (false, enclosing)
         } else if else_block.is_some_and(exits) {
             (true, enclosing)
@@ -3617,7 +3642,14 @@ impl Visitor for HandlerAnalysis<'_> {
                         } else {
                             self.dead.remove(&sh.name);
                         }
-                    } else if !self.is_param(&sh.name) {
+                    } else if self.is_param(&sh.name) {
+                        // A client argument shadowed in this block is back.
+                        if sh.was_dead {
+                            self.dead.insert(sh.name.clone());
+                        } else {
+                            self.dead.remove(&sh.name);
+                        }
+                    } else {
                         self.dead.insert(sh.name.clone());
                     }
                 }
@@ -4268,6 +4300,13 @@ impl Visitor for HandlerAnalysis<'_> {
                                             // `part.Owner.Value == player`:
                                             // ownership needs a sender side.
                                             self.mark(&p, Chk::Owned, check_pos);
+                                        } else if !other_client
+                                            && compact(side) == format!("{p}.Parent")
+                                        {
+                                            // `target.Parent == script.Parent`: the
+                                            // target is one of a fixed set, which
+                                            // limits the reach but is not ownership.
+                                            self.f(&p).anchored = true;
                                         }
                                     }
                                 }
@@ -4355,6 +4394,15 @@ impl Visitor for HandlerAnalysis<'_> {
             }
             // `local a, b = f()`: only the first name gets the call's value.
             let e = exprs.get(i).copied();
+            // `local Car = workspace:FindFirstChild(player.Name .. "Car")` in a
+            // handler that takes `Car`: from here on the name is a server
+            // value, not the client's argument (until the block ends).
+            if self.is_param(n)
+                && !self.vararg_params.contains(n)
+                && !e.is_some_and(|x| !self.params_in(x).is_empty() || !self.flows_of(x).is_empty())
+            {
+                self.dead.insert(n.to_string());
+            }
             if let Some(Expression::FunctionCall(fc)) = e.map(strip)
                 && let [c] = call_chain(fc).as_slice()
                 && c.callee == "Instance.new"
@@ -4890,6 +4938,11 @@ fn lint_parsed(
             continue;
         };
         let body = resolved.body();
+        // `function(p, id) if RunService:IsStudio() and ... then ... end end`:
+        // inert on a live server.
+        if studio_gated(body, &file_facts.studio_only) {
+            continue;
+        }
         if let Some(i) = site.player_hint {
             let name = body
                 .parameters()
@@ -4939,23 +4992,254 @@ fn lint_parsed(
         }
     }
 
+    let mut invoke_scan = InvokeScan::default();
+    ast.nodes().visit(&mut invoke_scan);
     for (pos, path_text) in &disc.invoke_client {
         let receiver = path_text.trim_end_matches("()");
-        findings.push(make_finding(
+        let ctx = invoke_scan.found.get(pos).copied().unwrap_or_default();
+        // A silent client stalls the calling thread. In a loop that thread
+        // serves every player; in a spawned thread, a Promise, a generic
+        // wrapper or a spec file only its own work is lost.
+        let (confidence, why) = if ctx.looped {
+            (
+                Confidence::High,
+                " (inside a loop: one silent client blocks the rest)",
+            )
+        } else if ctx.isolated {
+            (
+                Confidence::Low,
+                " (in a spawned thread, Promise or event callback: only that thread is lost)",
+            )
+        } else if ctx.wrapper {
+            (
+                Confidence::Low,
+                " (returned to the caller: a generic wrapper)",
+            )
+        } else if ctx.guarded {
+            (
+                Confidence::Low,
+                " (inside pcall: a throw or disconnect is caught, a silent client still holds this thread)",
+            )
+        } else {
+            (Confidence::Medium, "")
+        };
+        let mut f = make_finding(
             "RL006",
-            format!("`{receiver}:InvokeClient()` on the server: a client can yield this thread forever, disconnect or throw; use a RemoteEvent instead"),
+            format!(
+                "`{receiver}:InvokeClient()` on the server: a client can yield this thread forever, disconnect or throw; use a RemoteEvent instead{why}"
+            ),
             path,
             *pos,
             None,
             Some(receiver.to_string()),
-        ));
+        );
+        f.confidence = confidence;
+        findings.push(f);
     }
 
+    // Benchmark, test and example code is not the shipped game: its findings
+    // stay visible as low-confidence notes.
+    if non_shipping_path(path) {
+        for f in &mut findings {
+            if f.confidence > Confidence::Low {
+                f.confidence = Confidence::Low;
+                f.level = f.level.min(Level::Note);
+                f.message.push_str(" (benchmark, test or example code)");
+            }
+        }
+    }
     apply_config_and_suppressions(&mut findings, source, cfg);
     findings.sort_by(|a, b| (a.line, a.column, &a.rule_id).cmp(&(b.line, b.column, &b.rule_id)));
     findings.dedup();
     report.findings = findings;
     Ok(report)
+}
+
+/// Where an `InvokeClient` call sits: what a client that never answers can
+/// stall.
+#[derive(Default, Clone, Copy)]
+struct InvokeCtx {
+    /// Inside a loop of the same function: one silent client blocks every
+    /// later iteration (all other players).
+    looped: bool,
+    /// Inside a spawned thread, a Promise or an event callback: only that
+    /// thread is lost.
+    isolated: bool,
+    /// Inside `pcall`: a throw or disconnect is caught, a silent client still
+    /// holds the thread.
+    guarded: bool,
+    /// `return remote:InvokeClient(...)`: a generic wrapper, the caller decides.
+    wrapper: bool,
+}
+
+#[derive(Default)]
+struct InvokeScan {
+    /// Loop depth per function frame (a `pcall` body continues its parent's).
+    loops: Vec<u32>,
+    isolating: u32,
+    guarding: u32,
+    /// Frame count at each enclosing `pcall`-like call.
+    sync_marks: Vec<usize>,
+    found: HashMap<Pos, InvokeCtx>,
+}
+
+fn thread_callee(callee: &str) -> bool {
+    let last = last_segment(callee);
+    matches!(
+        callee,
+        "spawn"
+            | "delay"
+            | "task.spawn"
+            | "task.defer"
+            | "task.delay"
+            | "coroutine.wrap"
+            | "coroutine.create"
+    ) || callee.starts_with("Promise.")
+        || matches!(last, "andThen" | "catch" | "finally" | "ConnectParallel")
+        || callee.ends_with(":Connect")
+        || callee.ends_with(":Once")
+}
+
+fn sync_guard_callee(callee: &str) -> bool {
+    matches!(callee, "pcall" | "xpcall")
+}
+
+fn invoke_client_sites(fc: &FunctionCall) -> Vec<Pos> {
+    let mut out = Vec::new();
+    for s in fc.suffixes() {
+        if let Suffix::Call(Call::MethodCall(mc)) = s
+            && mc.name().token().to_string() == "InvokeClient"
+        {
+            out.push(pos_of(s));
+        }
+    }
+    out
+}
+
+impl InvokeScan {
+    fn here(&self) -> InvokeCtx {
+        InvokeCtx {
+            looped: self.loops.last().is_some_and(|d| *d > 0),
+            isolated: self.isolating > 0,
+            guarded: self.guarding > 0,
+            wrapper: false,
+        }
+    }
+
+    fn enter_loop(&mut self) {
+        match self.loops.last_mut() {
+            Some(d) => *d += 1,
+            None => self.loops.push(1),
+        }
+    }
+
+    fn leave_loop(&mut self) {
+        if let Some(d) = self.loops.last_mut() {
+            *d = d.saturating_sub(1);
+        }
+    }
+}
+
+impl Visitor for InvokeScan {
+    fn visit_function_body(&mut self, _: &FunctionBody) {
+        let inherit = self.sync_marks.last() == Some(&self.loops.len());
+        let depth = if inherit {
+            self.loops.last().copied().unwrap_or(0)
+        } else {
+            0
+        };
+        self.loops.push(depth);
+    }
+    fn visit_function_body_end(&mut self, _: &FunctionBody) {
+        self.loops.pop();
+    }
+    fn visit_generic_for(&mut self, _: &GenericFor) {
+        self.enter_loop();
+    }
+    fn visit_generic_for_end(&mut self, _: &GenericFor) {
+        self.leave_loop();
+    }
+    fn visit_numeric_for(&mut self, _: &NumericFor) {
+        self.enter_loop();
+    }
+    fn visit_numeric_for_end(&mut self, _: &NumericFor) {
+        self.leave_loop();
+    }
+    fn visit_while(&mut self, _: &full_moon::ast::While) {
+        self.enter_loop();
+    }
+    fn visit_while_end(&mut self, _: &full_moon::ast::While) {
+        self.leave_loop();
+    }
+    fn visit_repeat(&mut self, _: &full_moon::ast::Repeat) {
+        self.enter_loop();
+    }
+    fn visit_repeat_end(&mut self, _: &full_moon::ast::Repeat) {
+        self.leave_loop();
+    }
+    fn visit_function_call(&mut self, fc: &FunctionCall) {
+        let chain = call_chain(fc);
+        if chain.iter().any(|c| thread_callee(&c.callee)) {
+            self.isolating += 1;
+        }
+        if chain.iter().any(|c| sync_guard_callee(&c.callee)) {
+            self.guarding += 1;
+            self.sync_marks.push(self.loops.len());
+        }
+        for pos in invoke_client_sites(fc) {
+            let ctx = self.here();
+            self.found.entry(pos).or_insert(ctx);
+        }
+    }
+    fn visit_function_call_end(&mut self, fc: &FunctionCall) {
+        let chain = call_chain(fc);
+        if chain.iter().any(|c| thread_callee(&c.callee)) {
+            self.isolating = self.isolating.saturating_sub(1);
+        }
+        if chain.iter().any(|c| sync_guard_callee(&c.callee)) {
+            self.guarding = self.guarding.saturating_sub(1);
+            self.sync_marks.pop();
+        }
+    }
+    fn visit_return(&mut self, r: &full_moon::ast::Return) {
+        let mut it = r.returns().iter();
+        if let (Some(e), None) = (it.next(), it.next())
+            && let Expression::FunctionCall(fc) = strip(e)
+        {
+            for pos in invoke_client_sites(fc) {
+                let mut ctx = self.here();
+                ctx.wrapper = true;
+                self.found.insert(pos, ctx);
+            }
+        }
+    }
+}
+
+/// A path with a benchmark, test or example folder (or a spec file) in it.
+fn non_shipping_path(path: &str) -> bool {
+    let p = path.replace('\\', "/").to_ascii_lowercase();
+    if p.contains(".spec.") || p.contains(".test.") {
+        return true;
+    }
+    let mut segs: Vec<&str> = p.split('/').collect();
+    segs.pop();
+    segs.iter().any(|s| {
+        matches!(
+            *s,
+            "benchmark"
+                | "benchmarks"
+                | "bench"
+                | "test"
+                | "tests"
+                | "__tests__"
+                | "spec"
+                | "specs"
+                | "example"
+                | "examples"
+                | "demo"
+                | "demos"
+        )
+    })
 }
 
 fn make_finding(
@@ -5662,6 +5946,10 @@ fn analyze_handler(
     }
 
     let admin_anywhere = admin_evidence(body.block());
+    let single_sender = ha
+        .sender
+        .as_deref()
+        .is_some_and(|s| single_sender_gate(body, s, &ha.params));
     for p in &ha.params {
         let f = &ha.facts[p];
         let hostile = f
@@ -5706,7 +5994,7 @@ fn analyze_handler(
                 format!(
                     "client-supplied Instance `{p}` is modified ({what}) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison with the sender)"
                 ),
-                if f.has(Chk::Owned) || f.has(Chk::Distance) {
+                if f.has(Chk::Owned) || f.has(Chk::Distance) || f.anchored {
                     Confidence::Medium
                 } else {
                     Confidence::High
@@ -5765,7 +6053,12 @@ fn analyze_handler(
                 } else {
                     Confidence::High
                 };
-                if !escapes
+                let length_only = kind == "length-taken";
+                if single_sender && kind != "used as a loop bound" {
+                    fd.level = Level::Note;
+                    fd.confidence = Confidence::Low;
+                    fd.message.push_str("; only one fixed player passes the sender check, so a wrong type only breaks their own call (low impact)");
+                } else if (!escapes || length_only)
                     && !matches!(
                         kind,
                         "used as a table key in a write"
@@ -5775,7 +6068,11 @@ fn analyze_handler(
                 {
                     fd.level = Level::Note;
                     fd.confidence = Confidence::Low;
-                    fd.message.push_str("; the value does not leave the handler, so a wrong type only makes it throw (low impact)");
+                    fd.message.push_str(if length_only {
+                        "; `#` of a wrong type only makes the handler throw (low impact)"
+                    } else {
+                        "; the value does not leave the handler, so a wrong type only makes it throw (low impact)"
+                    });
                 }
                 found.push(fd);
             }
@@ -5801,9 +6098,11 @@ fn analyze_handler(
                 Some(p.clone()),
                 remote.clone(),
             );
-            // The value is kept and no finite check exists anywhere: high.
-            fd.confidence = if stored.contains(p) && !f.has(Chk::Finite) {
-                Confidence::High
+            // NaN corrupts only the state it is written to, which is often the
+            // sender's own: never more than medium (checked on labelled
+            // samples, where every high RL002 was low impact).
+            fd.confidence = if single_sender {
+                Confidence::Low
             } else {
                 Confidence::Medium
             };
@@ -5907,6 +6206,30 @@ fn analyze_handler(
             remote.clone(),
         );
         fd.confidence = Confidence::Medium;
+        found.push(fd);
+    }
+    // A handler that cannot know who fired it but changes shared state: any
+    // player (or exploiter) can trigger it.
+    if matches!(site.kind, HandlerKind::Event | HandlerKind::Invoke)
+        && !site.typed
+        && body.parameters().iter().count() <= site.skip_params
+        && ha.sender.is_none()
+        && ha.params.is_empty()
+        && !admin_anywhere
+        && let Some((pos, target)) = world_write(body)
+    {
+        let mut fd = make_finding(
+            "RL003",
+            format!(
+                "{label} handler for `{}` takes no player argument but changes shared state (assignment to `{target}`): any player can trigger it; check who fired it",
+                site.remote
+            ),
+            path,
+            pos,
+            None,
+            remote.clone(),
+        );
+        fd.confidence = Confidence::Low;
         found.push(fd);
     }
     // RL004 already reports the argument on that line.
@@ -6143,6 +6466,125 @@ fn flag_guarded(block: &Block) -> bool {
 
 /// Source ranges of `if RunService:IsStudio() then ... end` blocks (a plain
 /// positive condition, optionally `and`-ed with more).
+/// `if player ~= Owner then return end` at the top of the handler: only one
+/// fixed player (the owner of a tool, the current turn) gets past it, so what
+/// the client sends can only hurt that player's own call.
+fn single_sender_gate(body: &FunctionBody, sender: &str, params: &[String]) -> bool {
+    for s in body.block().stmts() {
+        let Stmt::If(node) = s else { continue };
+        if node.else_if().is_some() || node.else_token().is_some() || !exits(node.block()) {
+            continue;
+        }
+        let mut conds = Vec::new();
+        split_op(node.condition(), "or", &mut conds);
+        for c in conds {
+            let Some((op, l, r)) = binop_text(c) else {
+                continue;
+            };
+            if op != "~=" {
+                continue;
+            }
+            for (a, b) in [(l, r), (r, l)] {
+                if as_name(a) == Some(sender) {
+                    let names = referenced_names(b);
+                    let plain = !names.is_empty()
+                        && !names.contains(sender)
+                        && !names.iter().any(|n| params.contains(n))
+                        && !matches!(b, Expression::FunctionCall(_));
+                    let b_text = compact(b);
+                    // A path or name, not a number, string or call.
+                    if plain && !b_text.contains('(') {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The first assignment in a handler to a property or entry of something it
+/// did not declare itself (`workspace.Gate.Value = true`, `State.open = 1`):
+/// position and target text.
+fn world_write(body: &FunctionBody) -> Option<(Pos, String)> {
+    #[derive(Default)]
+    struct W {
+        locals: HashSet<String>,
+        first: Option<(Pos, String)>,
+    }
+    impl W {
+        fn target(&mut self, v: &Var) {
+            if self.first.is_some() {
+                return;
+            }
+            if let Var::Expression(ve) = v
+                && matches!(ve.suffixes().last(), Some(Suffix::Index(_)))
+                && let Prefix::Name(t) = ve.prefix()
+                && let Some(root) = ident(t)
+                && !self.locals.contains(root)
+            {
+                self.first = Some((pos_of(v), compact(v)));
+            }
+        }
+    }
+    impl Visitor for W {
+        fn visit_local_assignment(&mut self, la: &LocalAssignment) {
+            for n in la.names() {
+                if let Some(n) = ident(n) {
+                    self.locals.insert(n.to_string());
+                }
+            }
+        }
+        fn visit_local_function(&mut self, lf: &LocalFunction) {
+            if let Some(n) = ident(lf.name()) {
+                self.locals.insert(n.to_string());
+            }
+        }
+        fn visit_generic_for(&mut self, gf: &GenericFor) {
+            for n in gf.names() {
+                if let Some(n) = ident(n) {
+                    self.locals.insert(n.to_string());
+                }
+            }
+        }
+        fn visit_numeric_for(&mut self, nf: &NumericFor) {
+            if let Some(n) = ident(nf.index_variable()) {
+                self.locals.insert(n.to_string());
+            }
+        }
+        fn visit_assignment(&mut self, a: &Assignment) {
+            for v in a.variables() {
+                self.target(v);
+            }
+        }
+        fn visit_compound_assignment(&mut self, c: &full_moon::ast::CompoundAssignment) {
+            self.target(c.lhs());
+        }
+    }
+    let mut w = W::default();
+    for p in body.parameters() {
+        if let Parameter::Name(t) = p
+            && let Some(n) = ident(t)
+        {
+            w.locals.insert(n.to_string());
+        }
+    }
+    body.block().visit(&mut w);
+    w.first
+}
+
+/// A handler whose whole body is one `if` that needs `IsStudio()` to be true.
+fn studio_gated(body: &FunctionBody, studio_only: &[(Pos, Pos)]) -> bool {
+    let mut stmts = body.block().stmts();
+    match (stmts.next(), stmts.next(), body.block().last_stmt()) {
+        (Some(Stmt::If(n)), None, None) => {
+            let then = pos_of(n.then_token());
+            studio_only.iter().any(|(s, _)| *s == then)
+        }
+        _ => false,
+    }
+}
+
 fn studio_only_ranges(node: &impl Visit) -> Vec<(Pos, Pos)> {
     struct S(Vec<(Pos, Pos)>);
     impl Visitor for S {
@@ -7846,5 +8288,176 @@ b:Connect(function(player, item) print(item.Name) end)";
         // A logged time call is not a rate limit (M14).
         let logged = "r.OnServerEvent:Connect(function(player)\n\tprint(os.clock())\n\tInstance.new(\"Part\").Parent = workspace\nend)\n";
         assert_eq!(rules_of(logged), vec![("RL005".into(), 1)]);
+    }
+    fn confs_at(src: &str, path: &str) -> Vec<(String, usize, Confidence)> {
+        lint_source(src, path, &Config::default())
+            .unwrap()
+            .findings
+            .into_iter()
+            .map(|f| (f.rule_id, f.line, f.confidence))
+            .collect()
+    }
+
+    #[test]
+    fn accepting_branch_that_returns_guards_its_own_block() {
+        // `if x:IsDescendantOf(t) then ...; return true end; return false`
+        // accepts inside the block; it is not a reject guard.
+        let src = "r.OnInvoke = function() end\nrf.OnServerInvoke = function(player, v)\n\tlocal t = getTycoon(player)\n\tif v:IsDescendantOf(t) then\n\t\tv:Destroy()\n\t\treturn true\n\tend\n\treturn false\nend\n";
+        let r = rules_of(src);
+        assert!(r.iter().all(|(id, _)| id != "RL003"), "{r:?}");
+        // The same call without the check is still reported.
+        let bare = "rf.OnServerInvoke = function(player, v)\n\tv:Destroy()\n\treturn true\nend\n";
+        assert!(rules_of(bare).iter().any(|(id, _)| id == "RL003"));
+    }
+
+    #[test]
+    fn redeclared_argument_is_a_server_value() {
+        let src = "r.OnServerEvent:Connect(function(player, car)\n\tlocal car = workspace:FindFirstChild(player.Name .. \"Car\")\n\tif car then car:Destroy() end\nend)\n";
+        assert!(
+            rules_of(src).iter().all(|(id, _)| id != "RL003"),
+            "{:?}",
+            rules_of(src)
+        );
+        // A redeclaration that still reads the argument keeps it tracked.
+        let kept = "r.OnServerEvent:Connect(function(player, car)\n\tlocal car = car\n\tcar:Destroy()\nend)\n";
+        assert!(rules_of(kept).iter().any(|(id, _)| id == "RL003"));
+        // The shadow ends with its block.
+        let scoped = "r.OnServerEvent:Connect(function(player, car)\n\tdo\n\t\tlocal car = workspace.Fixed\n\tend\n\tcar:Destroy()\nend)\n";
+        assert!(rules_of(scoped).iter().any(|(id, _)| id == "RL003"));
+    }
+
+    #[test]
+    fn distance_through_a_local_offset_reaches_a_helper() {
+        let src = "local function hit(h, d) h:TakeDamage(d) end\nr.OnServerEvent:Connect(function(player, h)\n\tlocal offset = h.Position - player.Character.HumanoidRootPart.Position\n\tlocal dist = offset.Magnitude\n\tif dist < 20 then hit(h, 10) end\nend)\n";
+        assert!(
+            rules_of(src).iter().all(|(id, _)| id != "RL003"),
+            "{:?}",
+            rules_of(src)
+        );
+    }
+
+    #[test]
+    fn invoke_client_confidence_follows_what_a_silent_client_stalls() {
+        let looped = "for _, p in game.Players:GetPlayers() do\n\tAsk:InvokeClient(p)\nend\n";
+        assert_eq!(
+            confs_at(looped, "t.server.luau"),
+            vec![("RL006".into(), 2, Confidence::High)]
+        );
+        let plain = "local a = Ask:InvokeClient(p)\n";
+        assert_eq!(
+            confs_at(plain, "t.server.luau"),
+            vec![("RL006".into(), 1, Confidence::Medium)]
+        );
+        let spawned = "task.spawn(function()\n\tAsk:InvokeClient(p)\nend)\n";
+        assert_eq!(
+            confs_at(spawned, "t.server.luau"),
+            vec![("RL006".into(), 2, Confidence::Low)]
+        );
+        let wrapper = "local function ask(p)\n\treturn Ask:InvokeClient(p)\nend\n";
+        assert_eq!(
+            confs_at(wrapper, "t.server.luau"),
+            vec![("RL006".into(), 2, Confidence::Low)]
+        );
+        let guarded = "pcall(function()\n\tAsk:InvokeClient(p)\nend)\n";
+        assert_eq!(
+            confs_at(guarded, "t.server.luau"),
+            vec![("RL006".into(), 2, Confidence::Low)]
+        );
+        // pcall does not save the loop from a silent client.
+        let both = "for _, p in game.Players:GetPlayers() do\n\tpcall(function() Ask:InvokeClient(p) end)\nend\n";
+        assert_eq!(
+            confs_at(both, "t.server.luau"),
+            vec![("RL006".into(), 2, Confidence::High)]
+        );
+        // A spec file only exercises mocks.
+        assert_eq!(
+            confs_at(plain, "src/remotes.spec.luau"),
+            vec![("RL006".into(), 1, Confidence::Low)]
+        );
+    }
+
+    #[test]
+    fn handler_without_a_player_that_changes_shared_state_is_a_note() {
+        let src = "r.OnServerEvent:Connect(function()\n\tworkspace.Gate.Open.Value = true\nend)\n";
+        assert_eq!(
+            confs_at(src, "t.server.luau"),
+            vec![("RL003".into(), 2, Confidence::Low)]
+        );
+        let named = "local function open()\n\tworkspace.Gate.Open.Value = true\nend\nr.OnServerEvent:Connect(open)\n";
+        assert_eq!(
+            confs_at(named, "t.server.luau"),
+            vec![("RL003".into(), 2, Confidence::Low)]
+        );
+        // A handler that only changes its own locals, or that has a player, is quiet.
+        let quiet = "r.OnServerEvent:Connect(function()\n\tlocal t = {}\n\tt.x = 1\nend)\n";
+        assert!(rules_of(quiet).is_empty());
+        let with_player = "r.OnServerEvent:Connect(function(player)\n\tif player ~= owner then return end\n\tworkspace.Gate.Open.Value = true\nend)\n";
+        assert!(rules_of(with_player).iter().all(|(id, _)| id != "RL003"));
+    }
+
+    #[test]
+    fn handler_gated_by_studio_is_not_live() {
+        let src = "r.OnServerEvent:Connect(function(player, id)\n\tif RunService:IsStudio() and typeof(id) == \"string\" then\n\t\tInstance.new(\"Part\").Parent = workspace\n\tend\nend)\n";
+        assert!(rules_of(src).is_empty(), "{:?}", rules_of(src));
+    }
+
+    #[test]
+    fn length_of_an_argument_only_throws() {
+        let src = "rf.OnServerInvoke = function(player, text)\n\tif #text > 100 then return end\n\treturn 1\nend\n";
+        assert_eq!(
+            confs_at(src, "t.server.luau"),
+            vec![("RL001".into(), 2, Confidence::Low)]
+        );
+    }
+
+    #[test]
+    fn single_sender_gate_limits_type_confusion_to_one_player() {
+        let src = "rf.OnServerInvoke = function(player, mode, value)\n\tif player ~= Owner then return end\n\tStore:Save(value.Key)\nend\n";
+        assert_eq!(
+            confs_at(src, "t.server.luau"),
+            vec![("RL001".into(), 3, Confidence::Low)]
+        );
+        // Without the gate the same body is high.
+        let open =
+            "rf.OnServerInvoke = function(player, mode, value)\n\tStore:Save(value.Key)\nend\n";
+        assert_eq!(
+            confs_at(open, "t.server.luau"),
+            vec![("RL001".into(), 2, Confidence::High)]
+        );
+    }
+
+    #[test]
+    fn nan_check_is_never_a_high_confidence_finding() {
+        let src = "r.OnServerEvent:Connect(function(player, n)\n\tif typeof(n) ~= \"number\" or n < 1 or n > 9 then return end\n\tlocal t = {}\n\tt.x = n * 2\n\tState.n = n * 2\nend)\n";
+        assert!(
+            confs_at(src, "t.server.luau")
+                .iter()
+                .all(|(id, _, c)| id != "RL002" || *c < Confidence::High)
+        );
+    }
+
+    #[test]
+    fn benchmark_and_test_folders_cap_confidence() {
+        let src = "rf.OnServerInvoke = function(player, value)\n\tStore:Save(value.Key)\nend\n";
+        assert_eq!(confs_at(src, "bench/run.server.luau")[0].2, Confidence::Low);
+        assert_eq!(
+            confs_at(src, "benchmarks/src/server/run.luau")[0].2,
+            Confidence::Low
+        );
+        assert_eq!(confs_at(src, "tests/a.luau")[0].2, Confidence::Low);
+        assert_eq!(confs_at(src, "src/server/run.luau")[0].2, Confidence::High);
+        // A file called test.luau is not in a test folder.
+        assert_eq!(confs_at(src, "src/server/test.luau")[0].2, Confidence::High);
+    }
+
+    #[test]
+    fn fixed_container_check_lowers_a_modification_to_medium() {
+        let src = "r.OnServerEvent:Connect(function(player, part)\n\tif part.Parent == script.Parent then\n\t\tpart.Color = Color3.new(1, 0, 0)\n\tend\nend)\n";
+        let got = confs_at(src, "t.server.luau");
+        assert!(
+            got.iter()
+                .any(|(id, _, c)| id == "RL003" && *c == Confidence::Medium),
+            "{got:?}"
+        );
     }
 }

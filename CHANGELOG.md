@@ -59,6 +59,29 @@ Detection engine (0.8.0 line):
   and distance measured from a fixed world point are no longer counted as
   protection or as exploits where they are not.
 
+- Precision pass from independent labels (129 findings and 40 unflagged
+  handlers of the tuning corpus, see `docs/real-world-check.md`):
+  - RL006 is graded by what a silent client stalls: inside a loop `high`, a
+    plain call `medium`, a spawned thread, Promise, event callback, `pcall`,
+    returned wrapper or a spec file `low`. On the tuning corpus 826 high
+    findings became 11 high, 51 medium and 764 low.
+  - RL003: a handler argument overwritten by a server value
+    (`local car = workspace:FindFirstChild(player.Name .. "Car")`) is no
+    longer the client's value; an `if` that returns and whose condition only
+    establishes a check when true (`if v:IsDescendantOf(plot) then ... return
+    true end`) guards its own block instead of being read as a reject guard;
+    a distance kept in a local of a local reaches helpers; `part.Parent ==
+    script.Parent` lowers a modification to medium.
+  - RL003 (note): a handler without a player argument that changes shared
+    state (`workspace.Gate.Open.Value = true`), found in a train kit where
+    any player could drive the train.
+  - RL001: `#x` of an unchecked argument and handlers that let only one fixed
+    player through (`if player ~= Owner then return end`) are low; RL002 is
+    never above medium; a handler that is one `IsStudio()` branch is skipped.
+  - Findings in benchmark, test, spec and example folders are capped at low.
+  - On 129 labelled findings: all 36 TP still reported, 0 new reports on the
+    34 unflagged handlers labelled OK; high-confidence findings on the tuning
+    corpus 1099 -> 197 (in-sample, tuning data).
 - Test tooling: a synthetic mutation benchmark (`tests/synth.rs`, 82 handler
   templates, about 3500 generated files with known truth). It removes,
   displaces, branches or breaks one guard at a time and swaps guards for

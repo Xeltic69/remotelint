@@ -9,6 +9,15 @@ exploitable problem and not a style remark.
 | `medium` | A check exists but does not protect the reported use (it comes after it, covers only some paths, has the wrong direction, bounds one side only), or the value reaches the sink through a field or a helper. | at most `warning` |
 | `low` | Small impact or an indirect match (a wrong type only makes the handler throw, a `MarketplaceService` call, costly work behind a helper). | `note` |
 
+Two rules cap confidence by context rather than by shape: findings in a
+folder named `benchmark(s)`, `bench`, `test(s)`, `spec(s)`, `example(s)` or
+`demo(s)` (or a `.spec.`/`.test.` file) are capped at `low` and say so in the
+message, because that code is not the shipped game; and RL001/RL002 findings
+of a handler that lets only one fixed player through (`if player ~= Owner then
+return end`) are `low`. RL006 is graded by what a silent client stalls (loop:
+`high`, plain call: `medium`, spawned thread, `pcall`, wrapper or spec file:
+`low`).
+
 Only `high` findings can be errors, and uncertain shapes are never above `note`/`warning`.
 The text report ends every line with `(high confidence)`, the JSON report has a
 `confidence` field, SARIF results carry `properties.confidence` and a `rank`

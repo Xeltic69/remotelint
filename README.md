@@ -138,6 +138,28 @@ overstate accuracy on unseen code; expect roughly the held-out picture:
 about 1 finding in 8 wrong, about 1 in 3 really abusable, and real bugs
 missed. Details: [docs/real-world-check.md](docs/real-world-check.md).
 
+**0.8.0 line, labelled sample of the tuning corpus** (tuning data, not
+held-out): 129 findings and 40 handlers without a finding were drawn
+(stratified by rule, shape cluster and repository, not at random) from the
+1544 findings of 104 tuning repositories and labelled by independent
+reviewers. Before the fixes of this round, high-confidence findings were
+87% correct or low impact and 33% really abusable (54 sampled: 18 TP, 29 low
+impact, 7 FP); 15% of the sampled handlers without a finding hid a real
+problem (6 of 40). The 7 high-confidence FPs (arguments overwritten by a
+server value, an accepting branch read as a reject guard, RL006 in spec
+files) are fixed, RL006 is now graded by what a silent client stalls (826
+"high" findings became 11 high, 51 medium and 764 low), and benchmark/test
+folders and one-player-only handlers are capped at low. Re-checked on the
+same labelled items (so in-sample): 24 of the 54 sampled high findings
+remain high, all 18 TP among them, with 6 low impact and 0 FP; every
+sampled TP is still reported. The high-confidence group on the tuning
+repositories shrank from 1099 to 197 findings (186 without RL006); of the 24
+sampled items that stay high 75% are TP (about 60% when weighted to stratum
+sizes). These after-numbers are in-sample, the fixes were written after seeing
+these labels, and 24 items is a small base: treat them as an upper bound and
+the held-out numbers above as the honest ones. Method and
+per-rule tables: [docs/real-world-check.md](docs/real-world-check.md#080-line-independent-labels-of-the-tuning-corpus).
+
 It is a heuristic, syntactic check. See [Limitations](#limitations).
 Status: **alpha**. Latest release: v0.7.0.
 
