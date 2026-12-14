@@ -161,6 +161,11 @@ const INIT_CONFIG: &str = r#"# remotelint.toml: settings for remotelint (https:/
 # `NetworkGuard.Listen(remote, function(player, ...) end)`.
 # listeners = ["NetworkGuard.Listen"]
 
+# Your own decoders (`Codec.read*`, `unpackPacket`): a value that passes through
+# one stays client-controlled. `decode*`, `deserialize*`, `unpack`, `JSONDecode`
+# and `buffer.read*` are always treated that way.
+# decoders = ["Codec.read*", "unpackPacket"]
+
 # Globs (relative to the scanned folder) to skip.
 # exclude = ["**/Vendor/**", "**/*.spec.luau"]
 

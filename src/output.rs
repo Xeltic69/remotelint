@@ -229,6 +229,20 @@ fn text(report: &Report, st: &Styles) -> String {
             ));
         }
     }
+    // Many scripts mention remotes but few handlers were recognised: a wrapper
+    // that registers handlers may be missing from `listeners`.
+    if report.handlers > 0
+        && report.files_mentioning_remotes >= 5
+        && report.handlers * 2 < report.files_mentioning_remotes
+    {
+        s.push_str(&format!(
+            "{}Hint: {} mention remotes but only {} recognised. If your game registers handlers through its own wrapper (for example `Net.listen(name, fn)` or `network:create(name, \"RemoteFunction\", \"OnServerInvoke\", fn)` in another shape), list it under `listeners` in remotelint.toml.{}\n",
+            st.dim,
+            count(report.files_mentioning_remotes, "script"),
+            count(report.handlers, "handler"),
+            st.reset
+        ));
+    }
     s
 }
 

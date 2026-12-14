@@ -49,34 +49,11 @@ pub struct ModCtx<'a> {
     pub index: &'a ModuleIndex,
     /// Instance-like path of the requiring script (see [`script_path`]).
     pub script: Vec<String>,
-    /// Lower-cased names of the folders between the project root and the
-    /// scan root (see [`outer_dirs`]).
-    pub outer: Vec<String>,
-}
-
-/// Names of the folders from the project root (the nearest ancestor with a
-/// `.git`, not included) down to `base`, lower-cased. Without a `.git` above
-/// `base`, only the name of `base` itself. Used so that a finding is graded
-/// the same whichever folder of a project is scanned.
-pub fn outer_dirs(base: &Path) -> Vec<String> {
-    let abs = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
-    let mut chain = Vec::new();
-    let mut cur = Some(abs.as_path());
-    while let Some(dir) = cur {
-        if dir.join(".git").exists() {
-            chain.reverse();
-            return chain;
-        }
-        if let Some(n) = dir.file_name() {
-            chain.push(n.to_string_lossy().to_ascii_lowercase());
-        }
-        if chain.len() > 12 {
-            break;
-        }
-        cur = dir.parent();
-    }
-    chain.truncate(1);
-    chain
+    /// Path of the script relative to its project root (the nearest folder
+    /// with a `.git` between the script and the scan root, else the scan
+    /// root), with `/` separators. Folders above the project do not count when
+    /// a finding is graded by where the script lives (see `scan::project_rel`).
+    pub rel: String,
 }
 
 /// Instance-like path of a file below `base`: folder names and the script

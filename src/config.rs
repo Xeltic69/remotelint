@@ -33,6 +33,12 @@ pub struct Config {
     /// the handler function last (or the handler alone), and the handler
     /// receives the sending Player first.
     pub listeners: Vec<String>,
+    /// Functions that turn a client value into data without making it
+    /// trustworthy: a decoder such as `Codec.read*` or `unpackPacket`. A value
+    /// that passes through one (`local d = msgpack.decode(x)`) stays
+    /// client-controlled. `decode*`, `deserialize*`, `unpack`, `JSONDecode` and
+    /// `buffer.read*` are always treated this way. Same patterns as `sinks`.
+    pub decoders: Vec<String>,
     /// Extra glob patterns (relative to the scanned root) to skip.
     pub exclude: Vec<String>,
     /// Extra directory names treated as client-only (skipped).
@@ -152,6 +158,13 @@ impl Config {
     /// True if `callee` registers a server handler (a configured `listeners` entry).
     pub fn is_listener(&self, callee: &str) -> bool {
         self.listeners
+            .iter()
+            .any(|n| matches_pattern(n.trim(), callee))
+    }
+
+    /// True if `callee` is a configured decoder (see [`Config::decoders`]).
+    pub fn is_decoder(&self, callee: &str) -> bool {
+        self.decoders
             .iter()
             .any(|n| matches_pattern(n.trim(), callee))
     }
@@ -323,6 +336,10 @@ listeners = ["NetworkGuard.Listen", "listen"]
         assert!(cfg.is_listener("NetworkGuard.Listen"));
         assert!(cfg.is_listener("Net:listen"));
         assert!(!cfg.is_listener("NetworkGuard.Other"));
+        let cfg = Config::from_toml_str("decoders = [\"Codec.read*\", \"unpackPacket\"]").unwrap();
+        assert!(cfg.is_decoder("Codec.readPacket"));
+        assert!(cfg.is_decoder("Net:unpackPacket"));
+        assert!(!cfg.is_decoder("Codec.write"));
         assert!(Config::from_toml_str("sinks = [\"x=sometimes\"]").is_err());
     }
 
