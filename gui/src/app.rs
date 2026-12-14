@@ -449,6 +449,24 @@ impl RemotelintApp {
                 }
             }
             ui.separator();
+            ui.label("Confidence:");
+            for c in [
+                remotelint::rules::Confidence::Low,
+                remotelint::rules::Confidence::Medium,
+                remotelint::rules::Confidence::High,
+            ] {
+                let selected = self.filter.min_confidence == c;
+                if ui
+                    .selectable_label(selected, format!("{}+", c.as_str()))
+                    .on_hover_text("Show findings of at least this confidence")
+                    .clicked()
+                    && !selected
+                {
+                    self.filter.min_confidence = c;
+                    changed = true;
+                }
+            }
+            ui.separator();
             ui.label("Rules:");
             for rule in RULES {
                 let n = counts.get(rule.id).copied().unwrap_or(0);
@@ -539,6 +557,7 @@ impl RemotelintApp {
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::initial(76.0).at_least(60.0))
+            .column(Column::initial(82.0).at_least(60.0))
             .column(Column::initial(190.0).at_least(80.0))
             .column(Column::initial(280.0).at_least(80.0).clip(true))
             .column(Column::initial(48.0).at_least(40.0))
@@ -548,6 +567,9 @@ impl RemotelintApp {
                     if header(ui, "Severity", SortColumn::Severity) {
                         clicked_sort = Some(SortColumn::Severity);
                     }
+                });
+                h.col(|ui| {
+                    ui.strong("Confidence");
                 });
                 h.col(|ui| {
                     if header(ui, "Rule", SortColumn::Rule) {
@@ -579,6 +601,9 @@ impl RemotelintApp {
                     row.set_selected(selected == Some(i));
                     row.col(|ui| {
                         ui.label(RichText::new(f.level.as_str()).color(level_color(ui, f.level)));
+                    });
+                    row.col(|ui| {
+                        ui.label(f.confidence.as_str());
                     });
                     row.col(|ui| {
                         ui.label(format!("{} {}", f.rule_id, f.rule_name));
@@ -769,6 +794,10 @@ fn finding_detail(
             }
             ui.label("Line");
             ui.label(format!("{}, column {}", f.line, f.column));
+            ui.end_row();
+            ui.label("Confidence");
+            ui.label(f.confidence.as_str())
+                .on_hover_text("high: no relevant check anywhere; medium: a check exists but does not protect this use; low: small impact or indirect");
             ui.end_row();
             if let Some(remote) = &f.remote {
                 ui.label("Remote");

@@ -8,6 +8,20 @@ validators = ["Guard.number", "Guard.instanceOwnedBy", "isValidItem"]
 # Custom rate limiters: any call inside a handler silences RL005.
 rate_limiters = ["RateLimiter.consume"]
 
+# Your own helpers that change money, health or other state: a client value that
+# reaches one is reported (RL004) unless checked first. `=decrease` needs a check
+# that rejects values <= 0, `=always` reports any client value (damage, a grant),
+# the default needs a lower and an upper bound. `*` matches any text.
+sinks = ["removeMoney=decrease", "addMoney", "*.damage=always"]
+
+# Your own functions that register a server handler (a networking wrapper):
+# `NetworkGuard.Listen(remote, function(player, ...) end)`.
+listeners = ["NetworkGuard.Listen"]
+
+# Your own decoders: a value that passes through one stays client-controlled.
+# `decode*`, `deserialize*`, `unpack*`, `JSONDecode` and `buffer.read*` always count.
+decoders = ["Codec.read*"]
+
 # Extra globs (relative to the scanned root) to skip.
 exclude = ["**/Vendor/**", "**/*.spec.luau"]
 

@@ -1,0 +1,40 @@
+-- Client values that reach their sink through other functions: a helper of Instances and a client id that picks a
+-- server object. The checks stand in the handler; the use is in a helper.
+
+--@@ destroy-chain style=helper vuln=own
+--# guard own RL003 var=item
+local function dropIt(thing)
+	thing:Destroy() --#u
+end
+local function drop(thing)
+	dropIt(thing)
+end
+local Discard = game.ReplicatedStorage.Remotes.Discard
+Discard.OnServerEvent:Connect(function(player, item)
+	if not item:IsDescendantOf(player.Character) then return end --#g:own
+	drop(item)
+end)
+
+--@@ slot-helper style=helper vuln=type
+--# guard type RL001 var=slot ty=string
+local saved = {}
+local function remember(key)
+	saved[key] = true --#u
+end
+local Save = game.ReplicatedStorage.Remotes.Save
+Save.OnServerEvent:Connect(function(player, slot)
+	if typeof(slot) ~= "string" then return end --#g:type
+	remember(slot)
+end)
+
+--@@ entity-label style=plain vuln=check
+--# guard check RL003
+local entities = {}
+local Label = game.ReplicatedStorage.Remotes.Label
+Label.OnServerEvent:Connect(function(player, entityId, text)
+	if typeof(entityId) ~= "string" or typeof(text) ~= "string" then return end
+	local e = entities[entityId]
+	if not e then return end
+	if e.Owner ~= player then return end --#g:check
+	e.Label = text --#u
+end)

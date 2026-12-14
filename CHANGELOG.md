@@ -4,7 +4,186 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.8.0] - 2026-12-14
+
+Detection precision release. This entry is self-contained: it lists every
+change since 0.7.0. The command line, the config file and the output formats
+stay compatible (new fields only: `confidence` in JSON and SARIF,
+`min_confidence`, `sinks`, `listeners`, `decoders`).
+
+Install: `cargo install --git https://github.com/Xeltic69/remotelint --tag v0.8.0 --locked remotelint`,
+the release zips, or `uses: Xeltic69/remotelint@v0.8.0` in GitHub Actions.
+
+Measured accuracy (a second independent test on 28 never-seen repositories,
+every finding labelled from the source; this is the build before the fixes
+listed below): 97 findings, 8 abusable (8%), 61 low impact, 27 wrong, 1
+unclear (71% factually correct). The released 0.7.0 on the same repositories:
+66 findings, 6 abusable (9%), 44 low impact, 16 wrong (76% correct). So
+**0.8.0 is not better than 0.7.0 on unseen games**: +2 abusable, +17 low
+impact, +11 false positives. "High" confidence was 21% abusable (3 of 14),
+not the 80% the calibration showed on the findings it was written from.
+RL002 was the weakest rule (14 of 16 wrong, 12 from one unrecognised integer
+idiom). Real bugs in unflagged handlers are still missed (NaN through
+`math.floor(tonumber(x) or 0)`, a task completed with any id, a teleport to
+any hide spot, a mining remote with no cooldown, a free client-chosen tier,
+mounting any horse, reading any save), and 56 handlers behind
+`Net.onServerInvoke("Name", fn)` went unanalysed without a hint. Details,
+method and caveats: README and `docs/real-world-check.md`. The first test (26
+repositories: 59 findings, 7 abusable, 50 low impact, 2 wrong) gave the same
+picture and its repositories were then used for tuning.
+
+Fixed after the second test (general patterns, own reproductions in
+`tests/bench/second_test_generalisation.luau`; not re-measured on unseen
+code):
+
+- RL002: `x ~= math.floor(x)`, `x == math.floor(x)` and `x % k ~= 0` for any
+  literal `k` count as NaN checks (before only `x % 1`); a range that has to
+  hold for the branch to run (`if x >= 1 and x <= 10 then`) accepts no NaN; a
+  NaN check later in the same condition covers the uses earlier in it.
+- `table.find(serverList, x)` is a membership check; a guard that returns
+  inside a loop over a literal list of arguments checks all of them.
+- Handlers registered by `onServerInvoke("Name", fn)` / `onServerEvent("Name",
+  fn)` wrappers are found without configuration, and such files count for the
+  "mention remotes but few handlers" hint.
+- Confidence: RL001 about arithmetic or a comparison is at most medium unless
+  the value is also kept.
+- README: "Latest release" says v0.7.0 until 0.8.0 is released; the accuracy
+  section holds the numbers above.
+
+Fixed after the first test (the 26 repositories are now tuning data):
+
+- **Confidence is calibrated against all labelled findings** (188: the 129
+  sampled tuning findings and the 59 of the independent test). The high
+  group went from 43 findings with 21 abusable (49%) to 25 with 20
+  abusable (80%); medium kept its 20 abusable findings, one abusable RL006
+  (a library method that loops `InvokeClient` and is never called in the
+  scanned code) moved from high to low. The rules were written while reading
+  these findings, so 80% is in-sample; on the 28 unseen repositories of the
+  second test the high group was 21% abusable.
+  What changed: a finding in code only owners, admins or listed users reach
+  (`if isOwner(plr) then`, an owner or allow list searched with
+  `table.find`, a same-file helper that does that) is low; RL006 in a loop
+  of a function nothing calls is low; RL001 on a value that is only indexed,
+  iterated or computed with and never stored or used by a sink is medium
+  (a stored raw value, a table key, a loop bound or a broken guard stays
+  high); folders named `reference`, `vendor`, `sample`, `fixture`, `mock`,
+  `example*` and similar join the benchmark/test/example cap.
+- The benchmark/test/example/vendored cap reads the path relative to the
+  project root (the nearest folder with a `.git`), so the same repository is
+  graded the same from the repository or from a folder above it, and folders
+  above the project never count. A folder scanned on its own is treated as
+  the game (see `docs/confidence.md`).
+- Handlers registered by a string are found without configuration:
+  `network:create(name, "RemoteFunction", "OnServerInvoke", fn)` or any call
+  with an `"OnServerEvent"`/`"OnServerInvoke"` string and a function (a
+  `Bindable*` class string excludes it). One scanned game went from 15 to 125
+  analysed handlers. A scan with many scripts that mention remotes but few
+  recognised handlers says so and points to `listeners`.
+- A value that passes through a decoder (`msgpack.decode`, `JSONDecode`,
+  `deserialize*`, `unpack*`, `buffer.read*`) stays client-controlled; own
+  decoders go under the new `decoders` setting.
+- RL003 (note, medium): `player:Kick()` without `return` followed by a write
+  of the rejected value.
+- RL004 (medium, or low for a table of handlers): a call to a member the
+  client picks by name, `Service[name](Service, ...)` or through a local; a
+  membership check of the name silences it, and the lookup that picks the
+  member is no membership check.
+- RL003 (note, low): a client item name looked up only in a global table by
+  an equip remote, with no ownership word anywhere in the handler.
+- False positives: a checker object built by a type library
+  (`local C = gt.build(spec)`, `C:assert(x)`, `:Check`, `:Validate`) validates
+  its argument; a loop over a server list that must match the client value
+  before the code goes on (`found = true` ... `if not found then return end`)
+  validates it.
+- Docs: README held-out row (the 41 findings are the pre-release build, the
+  released 0.7.0 gives 36), the cap no longer depends on the scan root.
+
+- RL004/RL005: a leaderstats value object kept in a local
+  (`local s = player.leaderstats.Coins; s.Value = s.Value + n`) is a
+  currency write like the full path and like `s.Value += n`; before, the
+  plain assignment produced neither RL004 nor RL005.
+
+Detection engine:
+
+- **Checks must dominate the use they protect.** A type, range, NaN,
+  ownership, distance or admin check now counts only where it holds: before
+  the use, in a block that still applies there, and in the right direction
+  (`if typeof(x) == "number" then return end` no longer counts as a type
+  check; a check in a sibling branch or after the use does not cover it).
+  Same-file helper functions are judged by what their body checks, not by
+  their name; `assert(...)`, `else` exits, local copies, `rawget` and
+  distances kept in locals are understood.
+- **Client values are followed across functions and modules.** A value
+  that reaches a helper is tracked into it (sinks, changes of client
+  Instances, damage, actions on a client Player, raw table keys and loop
+  bounds), up to 4 levels deep and cycle-safe, through return values
+  (`local total = priceOf(item, qty)`), into methods of objects a lookup
+  returned (`Rounds[id]:Play(move)`) and into functions of `require`d
+  modules inside the scanned tree (relative, service and string paths;
+  ambiguous names are not followed; modules are parsed lazily and once).
+  A handler whose body is in another module is analysed and reported at its
+  registration. Works for Rojo trees and place files. See `docs/following.md`.
+- **`sinks` and `listeners` in `remotelint.toml`.** `sinks = ["removeMoney=decrease",
+  "*.damage=always"]` makes your own money/damage helpers RL004 sinks (kinds
+  `bounded`, `decrease`, `always`); `listeners = ["NetworkGuard.Listen"]`
+  registers your own handler wrappers. A scan that finds remotes but 0
+  handlers now says how to register a wrapper (`stats.files_mentioning_remotes`
+  in JSON).
+- RL003: a client id that picks an object out of a server table and then
+  changes it with client data, with no ownership or turn condition, and a
+  client name stored as the sender's equipped item without an ownership
+  condition (note). Conservative: sender-keyed tables, sender-aware calls
+  and ownership words suppress it.
+- **Confidence levels** (`high`, `medium`, `low`) on every finding, shown in
+  text, JSON (`confidence`), SARIF (`properties.confidence`, `rank`) and the
+  desktop app (column and filter). Only high-confidence definite shapes stay
+  errors; uncertain shapes are capped at warning or note. New
+  `min_confidence` setting and `--min-confidence` option. See
+  `docs/confidence.md`.
+- RL005: a limiter must come before the costly work and hold there; names
+  such as `cooldown` count only when called or written; limiter helpers with
+  any name are recognised by their body (clock plus stored timestamp);
+  costly work in same-file helpers is reported at the call; remotes
+  registered by a same-file wrapper (`listen(remote, fn)`) are found.
+- New findings: a raw client value stored into a table slot (RL001), a
+  client string as `Instance.new` class name (RL004), a client value relayed
+  with `FireAllClients` and no limiter (RL005), `for ... in data or {}`
+  (RL001), damage or actions through a member found on a client-chosen
+  Instance (`target:FindFirstChildOfClass("Humanoid")`, RL003), and the
+  credit side of a transfer needs both bounds (RL004).
+- Fewer false findings: remotes registered only under
+  `if RunService:IsStudio()`, ownership checked against `workspace`/`game`,
+  and distance measured from a fixed world point are no longer counted as
+  protection or as exploits where they are not.
+
+- Precision pass from independent labels (129 findings and 40 unflagged
+  handlers of the tuning corpus, see `docs/real-world-check.md`):
+  - RL006 is graded by what a silent client stalls: inside a loop `high`, a
+    plain call `medium`, a spawned thread, Promise, event callback, `pcall`,
+    returned wrapper or a spec file `low`. On the tuning corpus 826 high
+    findings became 11 high, 51 medium and 764 low.
+  - RL003: a handler argument overwritten by a server value
+    (`local car = workspace:FindFirstChild(player.Name .. "Car")`) is no
+    longer the client's value; an `if` that returns and whose condition only
+    establishes a check when true (`if v:IsDescendantOf(plot) then ... return
+    true end`) guards its own block instead of being read as a reject guard;
+    a distance kept in a local of a local reaches helpers; `part.Parent ==
+    script.Parent` lowers a modification to medium.
+  - RL003 (note): a handler without a player argument that changes shared
+    state (`workspace.Gate.Open.Value = true`), found in a train kit where
+    any player could drive the train.
+  - RL001: `#x` of an unchecked argument and handlers that let only one fixed
+    player through (`if player ~= Owner then return end`) are low; RL002 is
+    never above medium; a handler that is one `IsStudio()` branch is skipped.
+  - Findings in benchmark, test, spec and example folders are capped at low.
+  - On 129 labelled findings: all 36 TP still reported, 0 new reports on the
+    34 unflagged handlers labelled OK; high-confidence findings on the tuning
+    corpus 1099 -> 197 (in-sample, tuning data).
+- Test tooling: a synthetic mutation benchmark (`tests/synth.rs`, 82 handler
+  templates, about 3500 generated files with known truth). It removes,
+  displaces, branches or breaks one guard at a time and swaps guards for
+  equivalent shapes, then reports recall and false positives per rule; a
+  checked-in baseline makes the test fail when accuracy gets worse.
 
 ## [0.7.0] - 2026-12-11
 

@@ -23,6 +23,16 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all-targets
       - run: cargo test --doc
+      # Accuracy gate: generated safe and mutated handlers (tests/synth). The
+      # test is part of `cargo test --all-targets` above and fails when a
+      # failure that is not in tests/synth/baseline.txt appears; this step
+      # reruns it only to publish the numbers on the job summary.
+      - name: Synthetic mutation benchmark (summary)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          SYNTH_REPORT="$RUNNER_TEMP/synth.md" cargo test --test synth
+          cat "$RUNNER_TEMP/synth.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Self-check on the example project
         shell: bash
         run: |

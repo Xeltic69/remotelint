@@ -37,6 +37,68 @@ impl fmt::Display for Level {
     }
 }
 
+/// How sure remotelint is that a finding is a real, exploitable problem.
+///
+/// `High`: a definite exploit shape (no relevant check anywhere). `Medium`: a
+/// check exists but does not protect the reported use (misplaced, one-sided,
+/// only on some paths), or the value reaches the sink through a helper or a
+/// field. `Low`: the impact is small or the match is indirect (a wrong type
+/// only throws, costly work behind a helper).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+impl Confidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Confidence::Low => "low",
+            Confidence::Medium => "medium",
+            Confidence::High => "high",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Confidence> {
+        match s.to_ascii_lowercase().as_str() {
+            "low" => Some(Confidence::Low),
+            "medium" | "med" => Some(Confidence::Medium),
+            "high" => Some(Confidence::High),
+            _ => None,
+        }
+    }
+
+    /// SARIF `rank` (0-100): how much attention the result deserves.
+    pub fn rank(self) -> f64 {
+        match self {
+            Confidence::Low => 25.0,
+            Confidence::Medium => 60.0,
+            Confidence::High => 90.0,
+        }
+    }
+
+    /// The level a finding of this confidence may have: errors are only for
+    /// high confidence, uncertain shapes are notes.
+    pub fn cap_level(self, level: Level) -> Level {
+        match self {
+            Confidence::High => level,
+            Confidence::Medium => level.min(Level::Warning),
+            Confidence::Low => Level::Note,
+        }
+    }
+}
+
+impl fmt::Display for Confidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Static description of one rule.
 #[derive(Debug, Clone, Copy)]
 pub struct Rule {

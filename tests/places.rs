@@ -661,3 +661,61 @@ fn sarif_fingerprints_distinguish_scripts() {
     let again = output::to_sarif(&lint_paths(&[file], &Config::default()));
     assert_eq!(again["runs"][0]["results"], sarif["runs"][0]["results"]);
 }
+
+/// `require(script.Parent.Wallet)` inside a place file: the module is the
+/// ModuleScript of the same place, and its function is followed. The finding
+/// stays in the script that holds the handler.
+#[test]
+fn modules_of_a_place_are_followed() {
+    let main = xml_item(
+        "Script",
+        "Main",
+        Some(
+            "local Wallet = require(script.Parent.Wallet)\n\
+             game.ReplicatedStorage.Remotes.Pay.OnServerEvent:Connect(function(player, cost)\n\
+             \tif Cooldown.active(player) then return end\n\
+             \tif typeof(cost) ~= \"number\" or cost ~= cost then return end\n\
+             \tWallet.charge(player, cost)\n\
+             end)\n",
+        ),
+        "",
+    );
+    let wallet = xml_item(
+        "ModuleScript",
+        "Wallet",
+        Some(
+            "local Wallet = {}\n\
+             function Wallet.charge(player, cost)\n\
+             \tplayer.leaderstats.Coins.Value -= cost\n\
+             end\n\
+             return Wallet\n",
+        ),
+        "",
+    );
+    let place = xml_place(&xml_item(
+        "ServerScriptService",
+        "ServerScriptService",
+        None,
+        &format!("{main}{wallet}"),
+    ));
+    let dir = tmp_dir("place_modules");
+    let file = dir.join("Game.rbxlx");
+    std::fs::write(&file, place).unwrap();
+    let report = lint_paths(&[file], &Config::default());
+    let hits: Vec<(&str, usize, &str)> = report
+        .findings
+        .iter()
+        .map(|f| {
+            (
+                f.instance.as_deref().unwrap_or(""),
+                f.line,
+                f.rule_id.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        hits,
+        vec![("ServerScriptService.Main", 5, "RL004")],
+        "{report:?}"
+    );
+}

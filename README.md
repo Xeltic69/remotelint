@@ -58,9 +58,9 @@ and older read a place file as Luau and report a parse error).
 
 ```text
 $ remotelint
-src/server/Shop.server.luau:8:1: note[RL005/missing-rate-limit] OnServerEvent handler for `Remotes.Buy` does costly or state-changing work (value change) with no visible rate limit or debounce
-src/server/Shop.server.luau:13:42: warning[RL002/number-not-finite] number argument `amount` is used without a NaN/infinity check (`amount ~= amount` or math.isfinite); NaN passes every range check
-src/server/Shop.server.luau:42:2: warning[RL003/instance-without-ownership] client-supplied Instance `tool` is modified (assignment to `tool.Parent`) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison)
+src/server/Shop.server.luau:8:1: note[RL005/missing-rate-limit] OnServerEvent handler for `Remotes.Buy` does costly or state-changing work (value change) with no visible rate limit or debounce (medium confidence)
+src/server/Shop.server.luau:13:42: warning[RL002/number-not-finite] number argument `amount` is used without a NaN/infinity check (`amount ~= amount` or math.isfinite); NaN passes every range check (medium confidence)
+src/server/Shop.server.luau:42:2: warning[RL003/instance-without-ownership] client-supplied Instance `tool` is modified (assignment to `tool.Parent`) without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison with the sender) (high confidence)
 
 How to fix:
   RL002 number-not-finite            reject NaN and infinity, e.g. `if not math.isfinite(amount) then return end`
@@ -99,47 +99,124 @@ Client/server folders from Rojo project: default.project.json
 Measured on public open-source Roblox games, every finding read in the
 source and labelled by hand: TP (really abusable or a real missing guard),
 low impact (the claim is true, the effect is small, often "a wrong type only
-makes the handler throw") or FP (the claim is wrong).
+makes the handler throw") or FP (the claim is wrong). "Factually correct" is
+TP plus low impact; "abusable" is TP alone.
 
-**Held-out set** (the honest number): 11 repositories that were never used
-to tune the heuristics, scanned with 0.7.0 and labelled by a reviewer who
-did not write the detection changes:
+**Second independent test of 0.8.0 on unseen games (the honest number).**
+A tester who did not write any of the 0.8 changes scanned 28 public
+repositories nobody had looked at (29 were listed; one had no usable commit
+and was skipped) with the released 0.7.0 and the 0.8.0 build, and labelled
+every finding of both from the source. This measures the build **before** the
+fixes listed below.
 
 | Build | Findings | TP | Low impact | FP | Factually correct | Abusable (TP) |
-|---|---|---|---|---|---|---|
-| 0.7.0 | 41 | 15 | 21 | 5 | 88% | 37% |
-| 0.6.2 | 36 | 14 | 17 | 5 | 86% | 39% |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.8.0 | 97 | 8 | 61 | 27 | 71% | 8% |
+| 0.7.0 (same repositories) | 66 | 6 | 44 | 16 | 76% | 9% |
+| 0.8.0 without place-file twins | 82 | 8 | 46 | 27 | 66% | 10% |
+| 0.7.0 without place-file twins | 57 | 6 | 35 | 16 | 72% | 11% |
 
-One repository dominates (11 of the 15 TP are near-identical
-unthrottled-`PostAsync` notes); without it 0.7.0 gives 22 findings, 4 TP,
-13 low impact, 5 FP (77% correct). In the same 11 repositories the reviewer
-found at least 5 serious bugs that neither build reports (a client price
-used as a fallback and spent through a custom currency helper, moves sent to
-an object returned by a lookup without a turn or membership check, writes to
-an entity picked by a client id, a client number as the bound of a nested
-loop in another module, clone spam behind a debounce in a sibling branch);
-the current build still misses all of them in that code.
+(One more 0.8.0 finding is "unclear".) By confidence (0.8.0):
 
-The 5 false positives came from general patterns that this build fixes,
-each with a self-written reproduction in `tests/bench/`: a server-made local
-mistaken for a client vararg of the same name in a sibling branch, the
-`x % 1 ~= 0` NaN/infinity check, and RL005 work already bounded by state (a
-loop that consumes its items, `if not player.Character then
-player:LoadCharacter()`, a stock spent by the drop). The current build gives
-36 findings on the same 11 repositories with none of those 5 FPs and no new
-findings, but because the fixes were made after seeing them, that is no
-longer an independent measurement.
+| Confidence | Findings | TP | Low impact | FP | Abusable (TP) |
+|---|---:|---:|---:|---:|---:|
+| high | 14 | 3 | 8 | 3 | 21% |
+| medium | 61 | 4 | 34 | 22 | 7% |
+| low | 22 | 1 | 19 | 2 | 5% |
 
-**Tuning set:** on 41 other repositories that were used to tune the
-heuristics, 0.7.0 gave 159 findings with 0 FP (85 TP, 74 low impact; 0.6.2:
-9 FP of 132), and the current build 156 (3 low-impact RL005 notes on
-purchases bounded by the money they spend are gone). Numbers on a tuning set
-overstate accuracy on unseen code; expect roughly the held-out picture:
-about 1 finding in 8 wrong, about 1 in 3 really abusable, and real bugs
-missed. Details: [docs/real-world-check.md](docs/real-world-check.md).
+By rule (0.8.0, TP / low impact / FP): RL001 33 findings (1 / 25 / 7), RL002
+16 (1 / 1 / 14), RL003 12 (1 / 7 / 3, one unclear), RL004 5 (1 / 1 / 3), RL005
+29 (4 / 25 / 0), RL006 2 (0 / 2 / 0). There was no finding at `error`
+level, so the precision of errors is still unmeasured.
+
+What this says, without rounding it up:
+
+* **0.8.0 is not better than 0.7.0 on unseen games.** It reports 31 more
+  findings and is slightly less precise. The 33 findings only 0.8.0 reports
+  hold 2 abusable bugs, 17 low impact findings and 13 false positives; the 2
+  findings only 0.7.0 reports were both false positives that 0.8.0 fixed.
+  Net: +2 abusable bugs, +17 low impact, +11 false positives.
+* **"High" confidence is not a reliable "real bug" signal.** 3 of 14 high
+  findings (21%) are abusable and 3 are wrong, not the 80% an earlier
+  calibration showed on the findings it was written from. High is still
+  better than medium (7%), but most high findings are "a wrong type only
+  makes the handler throw".
+* **RL002 is the weakest rule**: 14 of 16 findings are wrong. 12 of them
+  come from one idiom (`x ~= math.floor(x)`, `x % k ~= 0`) that rejects NaN
+  but was not recognised, and the same holds for 0.7.0.
+* About 8% of findings are really abusable and 71% are factually correct.
+  Treat the output as a list of places to read, not as a list of bugs.
+* Reading unflagged handlers (about 105 handlers read; at least 5 per
+  repository in only 9 of the 28) found real bugs that are not reported, so
+  a quiet scan is not a clean bill: NaN through
+  `math.floor(tonumber(x) or 0)` followed by `<= 0` (unlimited currency), a
+  task completed with any id and no proximity check, teleporting to any hide
+  spot, a mining remote with no cooldown, a client-chosen free rod tier,
+  mounting any player's horse, reading any user's save. One repository
+  registers 56 handlers through `Net.onServerInvoke("Name", fn)`; they were
+  not analysed and no hint said so.
+* On 10 self-written tricky handlers (6 exploitable, 4 safe look-alikes)
+  0.8.0 flags 6 of 6 exploits and none of the safe ones; 0.7.0 flags 3 of 6
+  and 1 safe one. Those were written by the tester after the earlier test,
+  so the shapes they cover work; the unseen games showed idioms nobody had
+  thought to write.
+
+Caveats: 8 abusable findings is a small number, so every percentage has a wide
+margin; one tester labelled everything from the source (a finding is "low
+impact" when the claim is true but the effect is small); the 12 RL002 false
+positives are one idiom, so the false-positive count is clustered; in 12 of
+28 repositories both builds report nothing; findings are doubled when a
+repository ships both `src/` and a saved place file of the same scripts (15
+such twins, shown in the "without twins" rows); repositories are the default
+branch at the listed commit. The method, the per-finding table and the miss
+list: [docs/real-world-check.md](docs/real-world-check.md#080-line-second-independent-test-on-28-unseen-repositories).
+
+**After this test, not re-measured.** The fixes were written from general
+patterns with own fixtures in `tests/bench/`, without scanning the 28
+repositories: the integer idioms (`x ~= math.floor(x)`, `x == math.floor(x)`,
+`x % k ~= 0` for any literal k), an accepted range (`if x >= 1 and x <= 10`)
+and a NaN check later in the same condition count as NaN checks;
+`table.find(serverList, x)` is a membership check; a guard that returns inside
+a loop over a literal list of arguments checks all of them; handlers
+registered by a call named `onServerInvoke`/`onServerEvent` with a name and a
+function are found, and such files count as mentioning remotes; RL001 about
+arithmetic or a comparison is never "high" unless the value is also kept.
+Whether this raises the share of abusable findings among "high" ones is
+unknown until another unseen set is scanned. Not fixed: the real bugs listed
+above (they need rules for task or ownership logic that no syntactic check
+can state), the duplicate findings of a place file and its source copy, and
+RL003 sometimes naming the wrong sink.
+
+**First independent test (26 repositories, now tuning data).** 59 findings:
+7 TP, 50 low impact, 2 FP (97% correct, 12% abusable); 0.8.0 matched 0.7.0
+there too (same 7 TP and 2 FP, 6 more low impact findings), and 9 real bugs in
+unflagged handlers were missed. Those repositories were then used to tune the
+confidence levels and detection; the in-sample result of that tuning (80% of
+high findings abusable) did not carry over to the unseen set above, so it is
+not a quality figure. Numbers by rule and every labelled finding:
+[docs/real-world-check.md](docs/real-world-check.md#080-line-independent-check-on-26-unseen-repositories).
+
+**Earlier measurement (0.7.0 pre-release build, 11 held-out repositories).**
+41 findings, 15 TP, 21 low impact, 5 FP (88% correct, 37% abusable; 0.6.2:
+36, 14, 17, 5). The released 0.7.0 binary gives 36 findings on the same
+repositories.
+11 of the 15 TP were near-identical unthrottled-`PostAsync` notes from one
+repository. The reviewer also found at least 5 serious bugs neither build
+reported. The 5 false positives came from general patterns that were fixed
+afterwards, each with a self-written reproduction in `tests/bench/`; those 11
+repositories were seen during the fixes and are not an independent test of
+0.8.0.
+
+**Tuning data (in-sample, overstates accuracy).** On 41 other repositories
+used to tune the heuristics 0.7.0 gave 159 findings with 0 FP, and a labelled
+sample of 104 tuning repositories (129 findings, 40 unflagged handlers)
+drove the 0.8.0 precision pass (RL006 graded by what a silent client
+stalls, 826 "high" findings became 11 high; benchmark and test folders
+capped at low). Those numbers are upper bounds. Method and per-rule tables:
+[docs/real-world-check.md](docs/real-world-check.md#080-line-independent-labels-of-the-tuning-corpus).
 
 It is a heuristic, syntactic check. See [Limitations](#limitations).
-Status: **alpha**. Latest release: v0.7.0.
+Status: **alpha**. Latest release: v0.7.0. This branch is 0.8.0 and is not released yet: the `v0.8.0` tag and release do not exist, so the `--tag v0.8.0` and `@v0.8.0` commands below work only after the release.
 
 ## Why this exists / what exists already
 
@@ -196,7 +273,7 @@ unzip it and put `remotelint` (`remotelint.exe` on Windows) on your `PATH`.
 edition 2024):
 
 ```sh
-cargo install --git https://github.com/Xeltic69/remotelint --tag v0.7.0 --locked remotelint
+cargo install --git https://github.com/Xeltic69/remotelint --tag v0.8.0 --locked remotelint
 ```
 
 As a library:
@@ -441,9 +518,13 @@ exact comment and says which line to paste it above.
 ```toml
 validators = ["Guard.number", "isValidItem"]   # count as full validation
 rate_limiters = ["RateLimiter.consume"]       # silence RL005
+sinks = ["removeMoney=decrease", "*.damage=always"]  # your own money/damage helpers (RL004)
+listeners = ["NetworkGuard.Listen"]           # your own handler registration wrappers
+decoders = ["Codec.read*"]                     # a value that passes through one stays the client's
 exclude = ["**/Vendor/**"]                     # globs relative to the scanned root
 client_dirs = ["UI"]                           # extra client-only folder names
 include_client = false
+min_confidence = "low"                         # low / medium / high: hide uncertain findings
 [rules]
 RL005 = "off"                                  # off / note / warning / error
 ```
@@ -612,14 +693,14 @@ for the runner (Linux, macOS or Windows; x86_64 or arm64), checks it against
 the release checksums and puts it on `PATH`:
 
 ```yaml
-- uses: Xeltic69/remotelint@v0.7.0
+- uses: Xeltic69/remotelint@v0.8.0
   with:
     # optional: run remotelint right away; omit to only install it
     args: src --format sarif --output remotelint.sarif --fail-on never
 ```
 
-Inputs: `version` (default: the version of the ref you use, `0.7.0` for
-`@v0.7.0`) and `args`. Output: `version`. Pin a release tag; there is no
+Inputs: `version` (default: the version of the ref you use, `0.8.0` for
+`@v0.8.0`) and `args`. Output: `version`. Pin a release tag; there is no
 moving `v0` tag.
 
 ## Supported specs and formats
@@ -657,7 +738,8 @@ table: [docs/real-world-check.md](docs/real-world-check.md).
 * Wider corpus (v0.7.0): 41 repositories (these 11, 7 more used earlier and
   23 new ones), all used for tuning: 159 findings, 85 TP, 74 low impact,
   0 FP; v0.6.2 gave 132 findings with 9 FP. On 11 held-out repositories
-  0.7.0 gave 41 findings with 5 FP (see [How accurate is it?](#how-accurate-is-it)). Details and the per-rule table:
+  the 0.7.0 pre-release build gave 41 findings with 5 FP (the released
+  0.7.0 binary gives 36; see [How accurate is it?](#how-accurate-is-it)). Details and the per-rule table:
   [real-world check](docs/real-world-check.md#v070-detection-accuracy-2026-12-11).
 * 0.6.2: 95% of findings were factually correct (37/39); 67% pointed at a
   genuinely abusable handler (stalled InvokeClient, spoofable table-as-Player,
@@ -710,16 +792,21 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
 
 ## Limitations
 
-* Syntactic and mostly flow-insensitive within a handler: an RL001 type
-  check must come before the use, but other checks count anywhere in the
-  handler, regardless of branch (RL005 rate-limit evidence is the exception:
-  evidence in one branch of an `if` does not cover a sibling branch). RL004 follows local copies, arithmetic,
-  fields of client tables, loop variables and one level of same-file helper
-  functions; deeper call chains and other modules are not followed.
-* Validation done in another function is invisible; arguments that are only
-  forwarded to another module are therefore not reported (fewer false
-  positives, more misses). Damage or currency changed through custom helper
-  APIs (`stats:updateProperty("health", ...)`) is not seen as a sink.
+* Syntactic, but position-aware within a handler (0.8.0): a check counts
+  only where it dominates the use (before it, in a block that still holds,
+  rejecting in the right direction; see [docs/confidence.md](docs/confidence.md)).
+  Conditions that can never both hold (`x ~= x and x == math.huge`) and
+  one-sided bounds are not reasoned about. Client values are followed through local
+  copies, arithmetic, fields of client tables, loop variables, helper
+  functions of the file and of `require`d modules inside the scanned tree (up to
+  4 levels, cycle-safe), return values and methods of objects a lookup returned
+  ([docs/following.md](docs/following.md)).
+* Following stops at values stored in tables and read elsewhere, closures,
+  `pcall(fn, value)` / `task.spawn(fn, value)`, functions held in variables, and
+  modules outside the scan (assets, packages). A module name that matches more
+  than one script is not followed. Damage or currency changed through custom helper
+  APIs (`stats:updateProperty("health", ...)`) is a sink once it is listed under
+  `sinks` in `remotelint.toml`; a registration wrapper under `listeners`.
 * Varargs are only tracked through `local a, b = ...` and
   `local a, b = select(n, ...)` (literal `n`); `{...}` and `table.unpack` are not. Wrappers are not modelled: any wrapper
   is assumed to rate-limit, and a schema-like argument (table, call or

@@ -66,7 +66,7 @@ fn text(report: &Report, st: &Styles) -> String {
             Level::Note => st.note,
         };
         s.push_str(&format!(
-            "{}{}:{}:{}{}: {colour}{}{}[{}/{}] {}\n",
+            "{}{}:{}:{}{}: {colour}{}{}[{}/{}] {} {}({} confidence){}\n",
             st.bold,
             located(&f.path, f.instance.as_deref()),
             f.line,
@@ -79,7 +79,10 @@ fn text(report: &Report, st: &Styles) -> String {
             // Messages quote source text (remote names, parser messages that
             // echo the offending character): control characters such as NUL
             // or ESC are escaped so that the text report stays plain text.
-            crate::place::display_name(&f.message)
+            crate::place::display_name(&f.message),
+            st.dim,
+            f.confidence,
+            st.reset
         ));
     }
     for p in &report.parse_failures {
@@ -217,6 +220,28 @@ fn text(report: &Report, st: &Styles) -> String {
             "{}No OnServerEvent/OnServerInvoke handlers were found. Scan the folder or place file with your server scripts; client folders and LocalScripts are skipped (--include-client).{}\n",
             st.dim, st.reset
         ));
+        if report.files_mentioning_remotes > 0 {
+            s.push_str(&format!(
+                "{}Hint: {} mention remotes, but no handler was recognised. If your game registers handlers through its own wrapper (for example `Net.listen(name, fn)`), list it under `listeners` in remotelint.toml (`remotelint --init` writes one).{}\n",
+                st.dim,
+                count(report.files_mentioning_remotes, "script"),
+                st.reset
+            ));
+        }
+    }
+    // Many scripts mention remotes but few handlers were recognised: a wrapper
+    // that registers handlers may be missing from `listeners`.
+    if report.handlers > 0
+        && report.files_mentioning_remotes >= 5
+        && report.handlers * 2 < report.files_mentioning_remotes
+    {
+        s.push_str(&format!(
+            "{}Hint: {} mention remotes but only {} recognised. If your game registers handlers through its own wrapper (for example `Net.listen(name, fn)` or `network:create(name, \"RemoteFunction\", \"OnServerInvoke\", fn)` in another shape), list it under `listeners` in remotelint.toml.{}\n",
+            st.dim,
+            count(report.files_mentioning_remotes, "script"),
+            count(report.handlers, "handler"),
+            st.reset
+        ));
     }
     s
 }
@@ -244,6 +269,7 @@ pub fn to_json(report: &Report) -> Value {
             "unresolved_handlers": report.unresolved_handlers,
             "place_files": report.place_files,
             "place_files_skipped": report.place_files_skipped,
+            "files_mentioning_remotes": report.files_mentioning_remotes,
         },
         "rojo_projects": report.rojo_projects,
         "warnings": report.warnings,
@@ -287,6 +313,8 @@ pub fn to_sarif(report: &Report) -> Value {
                 "ruleId": f.rule_id,
                 "ruleIndex": rule_index(&f.rule_id).unwrap_or(0),
                 "level": f.level.as_str(),
+                "rank": f.confidence.rank(),
+                "properties": { "confidence": f.confidence.as_str() },
             });
             // A script inside a place/model file: the artifact is the place
             // file, the script is the logical location, and the region is the

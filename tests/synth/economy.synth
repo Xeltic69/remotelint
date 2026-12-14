@@ -1,0 +1,253 @@
+-- Currency decreases (`Value -= price * qty`): the client amount needs a type
+-- check, a finite check and a lower bound; the state change needs a rate limit.
+
+--@@ buy-qty style=plain vuln=low
+--# guard rate RL005
+--# guard type RL001,RL004 var=qty ty=number
+--# guard finite RL002 var=qty
+--# guard low RL004 var=qty lo=1 hi=99
+local Buy = game.ReplicatedStorage.Remotes.Buy
+local PRICE = 25
+local last = {}
+Buy.OnServerEvent:Connect(function(player, qty)
+	local now = os.clock() --#g:rate
+	if last[player] and now - last[player] < 1 then return end --#g:rate
+	last[player] = now --#g:rate
+	if typeof(qty) ~= "number" then return end --#g:type
+	if not math.isfinite(qty) then return end --#g:finite
+	if qty < 1 or qty > 99 then return end --#g:low
+	player.leaderstats.Coins.Value -= PRICE * qty --#u
+end)
+
+--@@ buy-invoke style=invoke vuln=low
+--# guard rate RL005
+--# guard type RL001,RL004 var=qty ty=number
+--# guard finite RL002 var=qty
+--# guard low RL004 var=qty lo=1 hi=50
+local BuyFn = game.ReplicatedStorage.Remotes.BuyFn
+local cooldowns = {}
+BuyFn.OnServerInvoke = function(player, qty)
+	local now = os.clock() --#g:rate
+	if cooldowns[player] and now - cooldowns[player] < 0.5 then return false end --#g:rate
+	cooldowns[player] = now --#g:rate
+	if typeof(qty) ~= "number" then return false end --#g:type
+	if qty ~= qty or qty == math.huge then return false end --#g:finite
+	if qty < 1 or qty > 50 then return false end --#g:low
+	player.leaderstats.Gems.Value -= 3 * qty --#u
+	return true
+end
+
+--@@ buy-knit style=knit vuln=low
+--# guard rate RL005
+--# guard type RL001,RL004 var=qty ty=number
+--# guard finite RL002 var=qty
+--# guard low RL004 var=qty lo=1 hi=20
+local Knit = require(game.ReplicatedStorage.Packages.Knit)
+local ShopService = Knit.CreateService({ Name = "ShopService", Client = {} })
+local lastBuy = {}
+function ShopService.Client:Buy(player, qty)
+	local now = os.clock() --#g:rate
+	if lastBuy[player] and now - lastBuy[player] < 1 then return end --#g:rate
+	lastBuy[player] = now --#g:rate
+	if typeof(qty) ~= "number" then return end --#g:type
+	if not math.isfinite(qty) then return end --#g:finite
+	if qty < 1 or qty > 20 then return end --#g:low
+	player.leaderstats.Coins.Value -= 10 * qty --#u
+end
+return ShopService
+
+--@@ bid-two-args style=plain vuln=low.1
+--# guard rate RL005
+--# guard type.1 RL001,RL004 var=bid ty=number alt=qty altty=number
+--# guard type.2 RL001,RL004 var=qty ty=number alt=bid altty=number
+--# guard finite.1 RL002 var=bid
+--# guard finite.2 RL002 var=qty
+--# guard low.1 RL004 var=bid lo=1 hi=1000
+--# guard low.2 RL004 var=qty lo=1 hi=10
+local Bid = game.ReplicatedStorage.Remotes.Bid
+local lastBid = {}
+Bid.OnServerEvent:Connect(function(player, bid, qty)
+	local now = os.clock() --#g:rate
+	if lastBid[player] and now - lastBid[player] < 2 then return end --#g:rate
+	lastBid[player] = now --#g:rate
+	if typeof(bid) ~= "number" then return end --#g:type.1
+	if typeof(qty) ~= "number" then return end --#g:type.2
+	if not math.isfinite(bid) then return end --#g:finite.1
+	if not math.isfinite(qty) then return end --#g:finite.2
+	if bid < 1 or bid > 1000 then return end --#g:low.1
+	if qty < 1 or qty > 10 then return end --#g:low.2
+	player.leaderstats.Coins.Value -= bid * qty --#u
+end)
+
+--@@ charge-helper style=helper vuln=low
+--# guard rate RL005
+--# guard type RL001,RL004 var=amount ty=number
+--# guard finite RL002 var=amount
+--# guard low RL004 var=amount lo=1 hi=500
+local Pay = game.ReplicatedStorage.Remotes.Pay
+local function charge(player, amount)
+	player.leaderstats.Coins.Value -= amount --#u
+end
+local lastPay = {}
+Pay.OnServerEvent:Connect(function(player, amount)
+	local now = os.clock() --#g:rate
+	if lastPay[player] and now - lastPay[player] < 1 then return end --#g:rate
+	lastPay[player] = now --#g:rate
+	if typeof(amount) ~= "number" then return end --#g:type
+	if not math.isfinite(amount) then return end --#g:finite
+	if amount < 1 or amount > 500 then return end --#g:low
+	charge(player, amount)
+end)
+
+--@@ upgrade-named-handler style=named-function vuln=low
+--# guard rate RL005
+--# guard type RL001,RL004 var=levels ty=number
+--# guard finite RL002 var=levels
+--# guard low RL004 var=levels lo=1 hi=5
+local Upgrade = game.ReplicatedStorage.Remotes.Upgrade
+local usedAt = {}
+local function onUpgrade(player, levels)
+	local now = os.clock() --#g:rate
+	if usedAt[player] and now - usedAt[player] < 1 then return end --#g:rate
+	usedAt[player] = now --#g:rate
+	if typeof(levels) ~= "number" then return end --#g:type
+	if not math.isfinite(levels) then return end --#g:finite
+	if levels < 1 or levels > 5 then return end --#g:low
+	player.leaderstats.Coins.Value -= 100 * levels --#u
+end
+Upgrade.OnServerEvent:Connect(onUpgrade)
+
+--@@ refill-nested-wrap style=nested vuln=low
+--# guard rate RL005
+--# guard type RL001,RL004 var=packs ty=number wrap=1
+--# guard finite RL002 var=packs wrap=1
+--# guard low RL004 var=packs lo=1 hi=9 wrap=1
+local Refill = game.ReplicatedStorage.Remotes.Refill
+local lastRefill = {}
+Refill.OnServerEvent:Connect(function(player, packs)
+	local now = os.clock() --#g:rate
+	if lastRefill[player] and now - lastRefill[player] < 1 then return end --#g:rate
+	lastRefill[player] = now --#g:rate
+	if typeof(packs) == "number" then --#g:type
+		if math.isfinite(packs) then --#g:finite
+			if not (packs < 1 or packs > 9) then --#g:low
+				player.leaderstats.Coins.Value -= 40 * packs --#u
+			end --#g:low
+		end --#g:finite
+	end --#g:type
+end)
+
+--@@ combined-check style=one-line-guard vuln=check
+--# guard rate RL005
+--# guard check RL001,RL002,RL004
+local Donate = game.ReplicatedStorage.Remotes.Donate
+local lastDonate = {}
+Donate.OnServerEvent:Connect(function(player, amount)
+	local now = os.clock() --#g:rate
+	if lastDonate[player] and now - lastDonate[player] < 1 then return end --#g:rate
+	lastDonate[player] = now --#g:rate
+	if typeof(amount) ~= "number" or amount ~= amount or amount < 1 or amount > 1000 then return end --#g:check
+	player.leaderstats.Coins.Value -= amount --#u
+end)
+
+--@@ buy-blink style=blink vuln=low sender=Player
+--# guard rate RL005
+--# guard low RL004 var=Amount lo=1 hi=99
+-- Schema: the number fields are declared as integer types, so they are never NaN.
+local Net = require(game:GetService("ServerScriptService").Network.Server)
+local lastBuy = {}
+Net.Buy.On(function(Player, Amount)
+	local now = os.clock() --#g:rate
+	if lastBuy[Player] and now - lastBuy[Player] < 1 then return end --#g:rate
+	lastBuy[Player] = now --#g:rate
+	if Amount < 1 or Amount > 99 then return end --#g:low
+	Player.leaderstats.Coins.Value -= 25 * Amount --#u
+end)
+
+--@@ buy-zap style=zap vuln=low
+--# guard rate RL005
+--# guard low RL004 var=qty lo=1 hi=30
+-- Schema: the number fields are declared as integer types, so they are never NaN.
+local Net = require(game:GetService("ServerScriptService").Network.Server)
+local lastBuy = {}
+Net.BuyItem.SetCallback(function(player, qty)
+	local now = os.clock() --#g:rate
+	if lastBuy[player] and now - lastBuy[player] < 1 then return end --#g:rate
+	lastBuy[player] = now --#g:rate
+	if qty < 1 or qty > 30 then return end --#g:low
+	player.leaderstats.Gems.Value -= 5 * qty --#u
+end)
+
+--@@ buy-bytenet style=bytenet vuln=low
+--# guard rate RL005
+--# guard low RL004 var=qty lo=1 hi=10
+-- Schema: the number fields are declared as integer types, so they are never NaN.
+local ByteNet = require(game.ReplicatedStorage.Packages.ByteNet)
+local packets = require(game.ReplicatedStorage.Packets)
+local lastBuy = {}
+packets.buy.listen(function(qty, player)
+	local now = os.clock() --#g:rate
+	if lastBuy[player] and now - lastBuy[player] < 1 then return end --#g:rate
+	lastBuy[player] = now --#g:rate
+	if qty < 1 or qty > 10 then return end --#g:low
+	player.leaderstats.Coins.Value -= 50 * qty --#u
+end)
+
+--@@ wager-early-returns style=plain vuln=low
+--# guard rate RL005
+--# guard type RL001,RL004 var=wager ty=number
+--# guard finite RL002 var=wager
+--# guard low RL004 var=wager lo=1 hi=1000
+local Wager = game.ReplicatedStorage.Remotes.Wager
+local lastWager = {}
+Wager.OnServerEvent:Connect(function(player, wager)
+	local coins = player:FindFirstChild("leaderstats") and player.leaderstats:FindFirstChild("Coins")
+	if not coins then return end
+	local now = os.clock() --#g:rate
+	if lastWager[player] and now - lastWager[player] < 2 then return end --#g:rate
+	lastWager[player] = now --#g:rate
+	if typeof(wager) ~= "number" then return end --#g:type
+	if not math.isfinite(wager) then return end --#g:finite
+	if wager < 1 or wager > 1000 then return end --#g:low
+	coins.Value -= wager --#u
+end)
+
+--@@ buy-attribute-state style=plain vuln=low
+--# guard rate RL005
+--# guard type RL001,RL004 var=qty ty=number
+--# guard finite RL002 var=qty
+--# guard low RL004 var=qty lo=1 hi=50
+local Buy = game.ReplicatedStorage.Remotes.BuyBulk
+Buy.OnServerEvent:Connect(function(player, qty)
+	if player:GetAttribute("Busy") then return end --#g:rate
+	player:SetAttribute("Busy", true) --#g:rate
+	task.delay(1, function() --#g:rate
+		player:SetAttribute("Busy", nil) --#g:rate
+	end) --#g:rate
+	if typeof(qty) ~= "number" then return end --#g:type
+	if not math.isfinite(qty) then return end --#g:finite
+	if qty < 1 or qty > 50 then return end --#g:low
+	player.leaderstats.Coins.Value -= 5 * qty --#u
+end)
+
+--@@ buy-invoke-wrapped-table style=table-field vuln=low
+--# guard rate RL005
+--# guard type RL001,RL004 var=qty ty=number
+--# guard finite RL002 var=qty
+--# guard low RL004 var=qty lo=1 hi=25
+local Remotes = game:GetService("ReplicatedStorage"):WaitForChild("Remotes")
+local Shop = {}
+Shop.stamps = {}
+function Shop.setup()
+	Remotes.BuyMany.OnServerInvoke = function(player, qty)
+		local now = os.clock() --#g:rate
+		if Shop.stamps[player] and now - Shop.stamps[player] < 1 then return nil end --#g:rate
+		Shop.stamps[player] = now --#g:rate
+		if typeof(qty) ~= "number" then return nil end --#g:type
+		if not math.isfinite(qty) then return nil end --#g:finite
+		if qty < 1 or qty > 25 then return nil end --#g:low
+		player.leaderstats.Coins.Value -= 12 * qty --#u
+		return qty
+	end
+end
+return Shop

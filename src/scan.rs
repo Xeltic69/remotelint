@@ -1,11 +1,13 @@
 //! Recursive file discovery for Rojo-style layouts and place/model files.
 
-use crate::analyze::{FileReport, Finding, ParseFailure, ScriptRef, lint_source};
+use crate::analyze::{Finding, ParseFailure, ScriptRef, lint_source_in};
 use crate::config::Config;
+use crate::modules::{ModCtx, ModuleIndex, script_path};
 use crate::place::{self, PlaceScript, Role, is_place_file};
 use crate::rojo::{Context, RojoProject, find_project, locate, plain_display};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
@@ -55,6 +57,8 @@ pub struct Report {
     /// Place/model files found in a directory that uses a Rojo project and
     /// therefore not scanned (usually a `rojo build` output of the same code).
     pub place_files_skipped: usize,
+    /// Scripts that mention remotes (`RemoteEvent`, `FireClient`, ...).
+    pub files_mentioning_remotes: usize,
 }
 
 fn is_luau(path: &Path) -> bool {
@@ -194,6 +198,37 @@ fn build_excludes(cfg: &Config) -> GlobSet {
     b.build().unwrap_or_else(|_| GlobSet::empty())
 }
 
+/// `file` relative to its project root, with `/` separators: the nearest
+/// folder with a `.git` from the file up to `base` (the scan root), else
+/// `base`. Findings are graded by the folders of this path (benchmark, test,
+/// example, vendored or reference code), so the grade is the same whether the
+/// scan starts at the project or at a folder above it that holds several.
+fn project_rel(base: &Path, file: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> String {
+    let start = file.parent().unwrap_or(base).to_path_buf();
+    let mut visited = Vec::new();
+    let mut dir = start.clone();
+    let root = loop {
+        if let Some(r) = cache.get(&dir) {
+            break r.clone();
+        }
+        visited.push(dir.clone());
+        if dir.join(".git").exists() {
+            break dir.clone();
+        }
+        match dir.parent() {
+            Some(p) if dir != base && dir.starts_with(base) => dir = p.to_path_buf(),
+            _ => break base.to_path_buf(),
+        }
+    };
+    for v in visited {
+        cache.insert(v, root.clone());
+    }
+    file.strip_prefix(&root)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 /// Path string used in reports: relative to `root`, with `/` separators.
 fn display_path(root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
@@ -297,6 +332,7 @@ fn lint_place(
     shown: &str,
     cfg: &Config,
     decode: &dyn Fn(&Path) -> Result<Vec<PlaceScript>, String>,
+    project_path: &str,
     report: &mut Report,
 ) {
     let scripts = match decode(file) {
@@ -312,6 +348,13 @@ fn lint_place(
     };
     report.place_files += 1;
     let excludes = build_excludes(cfg);
+    // Modules a script can `require` live in the same file.
+    let index = ModuleIndex::from_scripts(
+        scripts
+            .iter()
+            .filter(|s| place::classify(s, cfg) != Role::Vendor)
+            .map(|s| (s.names.clone(), s.source.clone())),
+    );
     for script in scripts {
         let instance = script.instance_path();
         if excludes.is_match(script.exclude_path()) {
@@ -331,10 +374,20 @@ fn lint_place(
             &crate::output::located(shown, Some(&instance)),
             report,
         );
-        match lint_source(&script.source, shown, cfg) {
+        let ctx = ModCtx {
+            index: &index,
+            script: script
+                .names
+                .iter()
+                .map(|n| n.to_ascii_lowercase())
+                .collect(),
+            rel: project_path.to_string(),
+        };
+        match lint_source_in(&script.source, shown, cfg, Some(&ctx)) {
             Ok(r) => {
                 report.handlers += r.handlers;
                 report.unresolved_handlers += r.unresolved_handlers;
+                report.files_mentioning_remotes += usize::from(r.mentions_remotes);
                 let lines: Vec<&str> = script.source.lines().collect();
                 let mut seen: std::collections::HashMap<(String, u64), usize> =
                     std::collections::HashMap::new();
@@ -486,6 +539,9 @@ pub fn lint_roots_with_progress(
     let total = planned.iter().map(|(_, files)| files.len()).sum();
     let mut done = 0;
     for (base, files) in planned {
+        // The scripts `require` can reach: the files of this root.
+        let index = ModuleIndex::from_files(&base, &files);
+        let mut roots_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
         for file in files {
             let shown = display_path(&base, &file);
             let step = ScanProgress {
@@ -498,7 +554,8 @@ pub fn lint_roots_with_progress(
             }
             done += 1;
             if is_place_file(&file) {
-                lint_place(&file, &shown, cfg, decode, &mut report);
+                let rel = project_rel(&base, &file, &mut roots_cache);
+                lint_place(&file, &shown, cfg, decode, &rel, &mut report);
                 continue;
             }
             let source = match std::fs::read(&file) {
@@ -514,15 +571,17 @@ pub fn lint_roots_with_progress(
             };
             report.files_scanned += 1;
             suppression_warnings(&source, &shown, &mut report);
-            match lint_source(&source, &shown, cfg) {
-                Ok(FileReport {
-                    findings,
-                    handlers,
-                    unresolved_handlers,
-                }) => {
-                    report.findings.extend(findings);
-                    report.handlers += handlers;
-                    report.unresolved_handlers += unresolved_handlers;
+            let ctx = ModCtx {
+                index: &index,
+                script: script_path(&base, &file),
+                rel: project_rel(&base, &file, &mut roots_cache),
+            };
+            match lint_source_in(&source, &shown, cfg, Some(&ctx)) {
+                Ok(r) => {
+                    report.files_mentioning_remotes += usize::from(r.mentions_remotes);
+                    report.findings.extend(r.findings);
+                    report.handlers += r.handlers;
+                    report.unresolved_handlers += r.unresolved_handlers;
                 }
                 Err(e) => report.parse_failures.push(e),
             }
@@ -534,6 +593,46 @@ pub fn lint_roots_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_shipping_grade_does_not_depend_on_the_folder_the_scan_starts_at() {
+        use crate::rules::Confidence;
+        let base = std::env::temp_dir().join(format!("rl-projrel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // `samples/` holds a project (with a `.git`); the project has a
+        // `reference/` folder of vendored games and its own game code.
+        let proj = base.join("samples").join("proj");
+        for d in [".git", "reference/g/src", "src"] {
+            std::fs::create_dir_all(proj.join(d)).unwrap();
+        }
+        let code = "r.OnServerEvent:Connect(function(player, v)\n\tplayer.leaderstats.Coins.Value += v\nend)\n";
+        std::fs::write(proj.join("reference/g/src/a.server.lua"), code).unwrap();
+        std::fs::write(proj.join("src/b.server.lua"), code).unwrap();
+        let grade = |root: &Path| -> Vec<(String, Confidence)> {
+            let report = lint_paths(&[root.to_path_buf()], &Config::default());
+            let mut out: Vec<(String, Confidence)> = report
+                .findings
+                .iter()
+                .filter(|f| f.rule_id == "RL004")
+                .map(|f| {
+                    let name = f.path.rsplit('/').next().unwrap().to_string();
+                    (name, f.confidence)
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let want = vec![
+            ("a.server.lua".to_string(), Confidence::Low),
+            ("b.server.lua".to_string(), Confidence::High),
+        ];
+        // From the project, from the folder above it (named `samples`) and
+        // from the folder above that.
+        assert_eq!(grade(&proj), want);
+        assert_eq!(grade(&base.join("samples")), want);
+        assert_eq!(grade(&base), want);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn vendored_library_tests() {

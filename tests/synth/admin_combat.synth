@@ -1,0 +1,179 @@
+-- Moderation actions on a client-chosen player need an admin check; damage to a
+-- client-chosen target needs a hit/distance check, a rate limit and a damage
+-- value that the server decides.
+
+--@@ kick-target style=plain vuln=admin
+--# guard admin RL003 var=target
+--# guard type RL001 var=target ty=Instance
+local ADMINS = { [1] = true, [2] = true }
+game.ReplicatedStorage.Remotes.Kick.OnServerEvent:Connect(function(player, target)
+	if not ADMINS[player.UserId] then return end --#g:admin
+	if typeof(target) ~= "Instance" then return end --#g:type
+	target:Kick("removed by a moderator") --#u
+end)
+
+--@@ respawn-target style=plain vuln=admin
+--# guard rate RL005
+--# guard admin RL003 var=target
+--# guard type RL001 var=target ty=Instance
+local ADMINS = { [1] = true, [2] = true }
+local lastRespawn = {}
+game.ReplicatedStorage.Remotes.Respawn.OnServerEvent:Connect(function(player, target)
+	local now = os.clock() --#g:rate
+	if lastRespawn[player] and now - lastRespawn[player] < 2 then return end --#g:rate
+	lastRespawn[player] = now --#g:rate
+	if not ADMINS[player.UserId] then return end --#g:admin
+	if typeof(target) ~= "Instance" then return end --#g:type
+	target:LoadCharacter() --#u
+end)
+
+--@@ kick-knit style=knit vuln=admin
+--# guard admin RL003 var=target
+--# guard type RL001 var=target ty=Instance
+local Knit = require(game.ReplicatedStorage.Packages.Knit)
+local ModService = Knit.CreateService({ Name = "ModService", Client = {} })
+function ModService.Client:Kick(player, target)
+	if player.UserId ~= game.CreatorId then return end --#g:admin
+	if typeof(target) ~= "Instance" then return end --#g:type
+	target:Kick("removed") --#u
+end
+return ModService
+
+--@@ kick-invoke style=invoke vuln=admin
+--# guard admin RL003 var=target
+--# guard type RL001 var=target ty=Instance
+local ADMINS = { [1] = true }
+game.ReplicatedStorage.Remotes.KickFn.OnServerInvoke = function(player, target)
+	if not ADMINS[player.UserId] then return false end --#g:admin
+	if typeof(target) ~= "Instance" then return false end --#g:type
+	target:Kick("removed") --#u
+	return true
+end
+
+--@@ damage-plain style=plain vuln=hit
+--# guard rate RL005
+--# guard type RL001 var=target ty=Instance
+--# guard hit RL003 target=target tpos=target.Parent.PrimaryPart.Position
+--# guard src RL004 kind=custom
+local DAMAGE = { Sword = 20, Bow = 12 }
+local lastHit = {}
+game.ReplicatedStorage.Remotes.Hit.OnServerEvent:Connect(function(player, target, weapon)
+	local now = os.clock() --#g:rate
+	if lastHit[player] and now - lastHit[player] < 0.4 then return end --#g:rate
+	lastHit[player] = now --#g:rate
+	local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+	if typeof(target) ~= "Instance" then return end --#g:type
+	if (target.Parent.PrimaryPart.Position - hrp.Position).Magnitude > 12 then return end --#g:hit
+	local dmg = DAMAGE[weapon] --#g:src
+	if not dmg then return end --#g:src
+	target:TakeDamage(dmg) --#u
+end)
+--# bad src :: local dmg = tonumber(weapon)
+
+--@@ damage-invoke style=invoke vuln=hit
+--# guard rate RL005
+--# guard type RL001 var=target ty=Instance
+--# guard hit RL003 target=target tpos=target.Parent.PrimaryPart.Position
+--# guard src RL004 kind=custom
+local DAMAGE = { Fist = 5, Club = 15 }
+local stamps = {}
+game.ReplicatedStorage.Remotes.HitFn.OnServerInvoke = function(player, target, weapon)
+	local now = os.clock() --#g:rate
+	if stamps[player] and now - stamps[player] < 0.5 then return false end --#g:rate
+	stamps[player] = now --#g:rate
+	local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return false end
+	if typeof(target) ~= "Instance" then return false end --#g:type
+	if (target.Parent.PrimaryPart.Position - hrp.Position).Magnitude > 10 then return false end --#g:hit
+	local dmg = DAMAGE[weapon] --#g:src
+	if not dmg then return false end --#g:src
+	target:TakeDamage(dmg) --#u
+	return true
+end
+--# bad src :: local dmg = tonumber(weapon)
+
+--@@ damage-knit style=knit vuln=hit
+--# guard rate RL005
+--# guard type RL001 var=target ty=Instance
+--# guard hit RL003 target=target tpos=target.Parent.PrimaryPart.Position lim=15
+--# guard src RL004 kind=custom
+local Knit = require(game.ReplicatedStorage.Packages.Knit)
+local CombatService = Knit.CreateService({ Name = "CombatService", Client = {} })
+local DAMAGE = { Sword = 20, Spear = 25 }
+local lastHit = {}
+function CombatService.Client:Hit(player, target, weapon)
+	local now = os.clock() --#g:rate
+	if lastHit[player] and now - lastHit[player] < 0.5 then return end --#g:rate
+	lastHit[player] = now --#g:rate
+	local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+	if typeof(target) ~= "Instance" then return end --#g:type
+	if (target.Parent.PrimaryPart.Position - hrp.Position).Magnitude > 15 then return end --#g:hit
+	local dmg = DAMAGE[weapon] --#g:src
+	if not dmg then return end --#g:src
+	target:TakeDamage(dmg) --#u
+end
+--# bad src :: local dmg = tonumber(weapon)
+return CombatService
+
+--@@ damage-helper style=helper vuln=hit
+--# guard rate RL005
+--# guard type RL001 var=target ty=Instance
+--# guard hit RL003 target=target tpos=target.Parent.PrimaryPart.Position
+--# guard src RL004 kind=custom
+local DAMAGE = { Axe = 30 }
+local function strike(target, dmg)
+	target:TakeDamage(dmg) --#u
+end
+local lastHit = {}
+game.ReplicatedStorage.Remotes.Strike.OnServerEvent:Connect(function(player, target, weapon)
+	local now = os.clock() --#g:rate
+	if lastHit[player] and now - lastHit[player] < 0.6 then return end --#g:rate
+	lastHit[player] = now --#g:rate
+	local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+	if typeof(target) ~= "Instance" then return end --#g:type
+	if (target.Parent.PrimaryPart.Position - hrp.Position).Magnitude > 12 then return end --#g:hit
+	local dmg = DAMAGE[weapon] --#g:src
+	if not dmg then return end --#g:src
+	strike(target, dmg)
+end)
+--# bad src :: local dmg = tonumber(weapon)
+
+--@@ damage-blink style=blink vuln=hit sender=Player
+--# guard rate RL005
+--# guard hit RL003 target=Target tpos=Target.Parent.PrimaryPart.Position
+--# guard src RL004 kind=custom
+local Net = require(game:GetService("ServerScriptService").Network.Server)
+local DAMAGE = { Sword = 20, Bow = 12 }
+local lastHit = {}
+Net.Hit.On(function(Player, Target, Weapon)
+	local now = os.clock() --#g:rate
+	if lastHit[Player] and now - lastHit[Player] < 0.4 then return end --#g:rate
+	lastHit[Player] = now --#g:rate
+	local hrp = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+	if (Target.Parent.PrimaryPart.Position - hrp.Position).Magnitude > 12 then return end --#g:hit
+	local dmg = DAMAGE[Weapon] --#g:src
+	if not dmg then return end --#g:src
+	Target:TakeDamage(dmg) --#u
+end)
+--# bad src :: local dmg = tonumber(Weapon)
+
+--@@ heal-lookup style=plain vuln=src
+--# guard rate RL005
+--# guard src RL004 kind=custom
+local HEAL = { Bandage = 10, Medkit = 50 }
+local lastHeal = {}
+game.ReplicatedStorage.Remotes.Heal.OnServerEvent:Connect(function(player, item)
+	local now = os.clock() --#g:rate
+	if lastHeal[player] and now - lastHeal[player] < 3 then return end --#g:rate
+	lastHeal[player] = now --#g:rate
+	local amount = HEAL[item] --#g:src
+	if not amount then return end --#g:src
+	local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+	if not hum then return end
+	hum.Health = math.min(hum.MaxHealth, hum.Health + amount) --#u
+end)
+--# bad src :: local amount = tonumber(item)
