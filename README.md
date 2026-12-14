@@ -144,6 +144,21 @@ What this says, without rounding it up:
   through a local (`local s = player.leaderstats.Coins; s.Value = s.Value +
   n`), is fixed in 0.8.0 after the test and not part of the numbers above.
 
+**After the test: what was fixed, and what the numbers mean.** The test above
+measured the pre-fix build. The 26 repositories are now tuning data, so they
+cannot test the fixes. On every finding labelled so far (129 sampled tuning
+findings and the 59 above, 188 in total) the high group went from 43
+findings with 21 abusable (49%) to 25 with 20 abusable (80%); medium kept its
+20 abusable findings, the low group gained one, and no abusable finding
+fell out of the reported set. One abusable RL006 (a library method that
+loops `InvokeClient`, never called inside the repository) moved from high to
+low. Those rules were written while reading these very findings
+(owner-list gates, RL006 in functions nothing calls, RL001 on values that
+only get indexed), so 80% is an in-sample number and an upper bound. A
+second set of repositories that nobody has looked at is needed to measure
+the real value; until then treat "high" as "no check of the kinds
+remotelint knows, and the value reaches state or a sink".
+
 Caveats: the test set is small (59 findings, 7 abusable, so every percentage
 has a wide margin) and was not fully independent. Three of the 26
 repositories are vendored as copies inside one tuning repository, and three
@@ -478,6 +493,7 @@ validators = ["Guard.number", "isValidItem"]   # count as full validation
 rate_limiters = ["RateLimiter.consume"]       # silence RL005
 sinks = ["removeMoney=decrease", "*.damage=always"]  # your own money/damage helpers (RL004)
 listeners = ["NetworkGuard.Listen"]           # your own handler registration wrappers
+decoders = ["Codec.read*"]                     # a value that passes through one stays the client's
 exclude = ["**/Vendor/**"]                     # globs relative to the scanned root
 client_dirs = ["UI"]                           # extra client-only folder names
 include_client = false
@@ -695,7 +711,8 @@ table: [docs/real-world-check.md](docs/real-world-check.md).
 * Wider corpus (v0.7.0): 41 repositories (these 11, 7 more used earlier and
   23 new ones), all used for tuning: 159 findings, 85 TP, 74 low impact,
   0 FP; v0.6.2 gave 132 findings with 9 FP. On 11 held-out repositories
-  0.7.0 gave 41 findings with 5 FP (see [How accurate is it?](#how-accurate-is-it)). Details and the per-rule table:
+  the 0.7.0 pre-release build gave 41 findings with 5 FP (the released
+  0.7.0 binary gives 36; see [How accurate is it?](#how-accurate-is-it)). Details and the per-rule table:
   [real-world check](docs/real-world-check.md#v070-detection-accuracy-2026-12-11).
 * 0.6.2: 95% of findings were factually correct (37/39); 67% pointed at a
   genuinely abusable handler (stalled InvokeClient, spoofable table-as-Player,

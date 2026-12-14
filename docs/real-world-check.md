@@ -684,3 +684,34 @@ registered through a string-dispatch wrapper, a client-chosen method name,
 any Instance counted as a key, a missing distance check behind a wrapper, a
 client-chosen part used in another module, an unchecked tool name, a
 shutdown call).
+
+### Calibration after the test (2026-12-14)
+
+The 26 repositories of the test are tuning data from here on. All labelled
+findings were used to calibrate confidence: the 129 sampled findings of the
+tuning corpus (`labels_1..4`) and the 59 findings of the test, 188 in total
+(177 still reported by the new build; the 11 that are gone are false
+positives that earlier passes removed, the two checker-object and membership
+loop false positives of the test among them). Findings are matched by
+repository, file, rule and the nearest line.
+
+| Confidence | Before: n / TP / low / FP | After: n / TP / low / FP |
+|---|---|---|
+| high | 43 / 21 / 21 / 1 (49% abusable) | 25 / 20 / 5 / 0 (80%) |
+| medium | 67 / 20 / 40 / 7 | 65 / 20 / 39 / 6 |
+| low | 69 / 2 / 61 / 6 | 87 / 3 / 78 / 6 |
+
+By rule, the high group after: RL001 13 (8 TP), RL003 6 (6 TP), RL004 6 (6 TP).
+Before, the high group held 11 low-impact RL001 (9 library dispatchers and
+owner-gated handlers), 5 RL006 in helpers nothing calls, 3 low-impact RL003
+(owner gated) and 2 low-impact RL004. The one abusable finding that left the
+high group is an RL006 in a library method that loops `InvokeClient` and is
+never called in that repository (now low). No abusable finding left the
+reported set.
+
+Honest reading: the rules (owner and allow lists, RL006 reachability,
+RL001 consequence) were written while reading these findings, so 80% is an
+in-sample number. On the 26 test repositories alone the high group is 4
+findings, 3 abusable, which is not a measurement either. Measuring
+the calibration needs a set of repositories nobody has looked at.
+

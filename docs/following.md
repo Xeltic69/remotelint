@@ -17,6 +17,8 @@ client's values there, inside the scanned tree and nowhere else.
 | A handler that lives in another module | `Remote.OnServerEvent:Connect(Handlers.buy)` | at the registration, the message gives the module line |
 | A return value built from an argument | `local total = priceOf(item, qty)` | the local carries the client value; checks made inside the helper carry over |
 | A custom registration wrapper | `Net.listen(remote, function(player, x) ... end)` | list it under `listeners` (see below) |
+| A registration by string | `network:create("donate", "RemoteFunction", "OnServerInvoke", function(player, amount) ... end)` | found without configuration: any call with an `"OnServerEvent"`/`"OnServerInvoke"` string and a function (not with a `Bindable*` class string) |
+| A decoder | `local d = msgpack.decode(blob)`, `HttpService:JSONDecode(s)`, `buffer.readu32(b, 0)` | the decoded value is the client's value; own decoders go under `decoders` |
 
 What a helper does with a parameter is summarised once per function (and cached
 for the whole scan): sinks (RL004), changes of a client Instance (RL003), damage

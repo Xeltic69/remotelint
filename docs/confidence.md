@@ -9,14 +9,47 @@ exploitable problem and not a style remark.
 | `medium` | A check exists but does not protect the reported use (it comes after it, covers only some paths, has the wrong direction, bounds one side only), or the value reaches the sink through a field or a helper. | at most `warning` |
 | `low` | Small impact or an indirect match (a wrong type only makes the handler throw, a `MarketplaceService` call, costly work behind a helper). | `note` |
 
-Two rules cap confidence by context rather than by shape: findings in a
-folder named `benchmark(s)`, `bench`, `test(s)`, `spec(s)`, `example(s)` or
-`demo(s)` (or a `.spec.`/`.test.` file) are capped at `low` and say so in the
-message, because that code is not the shipped game; and RL001/RL002 findings
-of a handler that lets only one fixed player through (`if player ~= Owner then
-return end`) are `low`. RL006 is graded by what a silent client stalls (loop:
-`high`, plain call: `medium`, spawned thread, `pcall`, wrapper or spec file:
-`low`).
+Some rules cap confidence by context rather than by shape:
+
+* **Not the shipped game.** Findings in a folder named `benchmark(s)`,
+  `bench`, `test(s)`, `testing`, `spec(s)`, `fixture(s)`, `mock(s)`,
+  `example*` (also `example-games`), `demo(s)`, `sample(s)`, `reference(s)`,
+  `vendor(ed)` or `third_party`, or in a `.spec.`/`.test.` file, are capped
+  at `low` and say so in the message.
+* **Who can use the handler.** A finding in code that only owners, admins or
+  listed users reach is `low` ("only owners, admins or listed users pass the
+  sender check"). That covers `isAdmin(player)`, a rank in a group, a
+  comparison with `game.CreatorId`, a membership in a list named like an
+  owner or allow list (`table.find(Settings.GuiOwners, plr.Name)`, `Admins[plr.UserId]`),
+  and a same-file helper (`isOwner(plr)`) whose body does one of those. A
+  deny list (`table.find(Banned, plr.Name)`) is not a rights check. RL001/RL002
+  findings of a handler that lets only one fixed player through
+  (`if player ~= Owner then return end`) are `low` as well.
+* **RL001 needs a consequence to be high.** A value that is only indexed,
+  iterated or computed with, and never reaches a state write, a sink or a
+  client-chosen target of the same handler, is `medium`: a wrong type most
+  likely only makes the handler throw. A raw value stored in server state
+  (assigned to a non-local, or handed to a `Set*`/`Save*`/`Insert*` call),
+  used as a table key in a write or as a loop bound, a broken guard, or a
+  value that also has an RL003/RL004 finding stays `high`.
+* **RL006 is graded by what a silent client stalls** (loop: `high`, plain
+  call: `medium`, spawned thread, `pcall`, wrapper or spec file: `low`), and a
+  loop in a named function that nothing in the scanned code calls (no other
+  mention of the name in the file or in any scanned script) is `low`: it is
+  not on any handler path. A library method that is only called by games you
+  do not scan is graded `low` for that reason.
+
+### Which folders count (the scan root does not matter)
+
+The folder names above are read from the path **relative to the project
+root**: the nearest folder with a `.git` between the file and the scan root,
+or the scan root itself when there is none. So a repository gets the same
+grades whether you scan the repository or a folder above it (a corpus folder
+named `samples` that holds several repositories does not cap them), and
+folders above the project never count. Scanning a folder *inside* a
+project (`remotelint examples/rojo-game`) treats that folder as the game:
+only the folders below it count, so an example project scanned on its own
+is graded like a game. Scan the whole repository to have `examples/` capped.
 
 Only `high` findings can be errors, and uncertain shapes are never above `note`/`warning`.
 The text report ends every line with `(high confidence)`, the JSON report has a

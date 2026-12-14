@@ -9,7 +9,7 @@ All notable changes to this project are documented here. The format follows
 Detection precision release. This entry is self-contained: it lists every
 change since 0.7.0. The command line, the config file and the output formats
 stay compatible (new fields only: `confidence` in JSON and SARIF,
-`min_confidence`, `sinks`, `listeners`).
+`min_confidence`, `sinks`, `listeners`, `decoders`).
 
 Install: `cargo install --git https://github.com/Xeltic69/remotelint --tag v0.8.0 --locked remotelint`,
 the release zips, or `uses: Xeltic69/remotelint@v0.8.0` in GitHub Actions.
@@ -22,7 +22,53 @@ louder by 6 low-impact findings and grades its levels more honestly. Nine
 real bugs in unflagged handlers of those repositories are still missed.
 Details and caveats: README and `docs/real-world-check.md`.
 
-Fixed after that test:
+Fixed after that test (the 26 repositories are now tuning data; the
+numbers above are those of the build before these changes):
+
+- **Confidence is calibrated against all labelled findings** (188: the 129
+  sampled tuning findings and the 59 of the independent test). The high
+  group went from 43 findings with 21 abusable (49%) to 25 with 20
+  abusable (80%); medium kept its 20 abusable findings, one abusable RL006
+  (a library method that loops `InvokeClient` and is never called in the
+  scanned code) moved from high to low. The rules were written while reading
+  these findings, so 80% is in-sample; a new unseen set must measure it.
+  What changed: a finding in code only owners, admins or listed users reach
+  (`if isOwner(plr) then`, an owner or allow list searched with
+  `table.find`, a same-file helper that does that) is low; RL006 in a loop
+  of a function nothing calls is low; RL001 on a value that is only indexed,
+  iterated or computed with and never stored or used by a sink is medium
+  (a stored raw value, a table key, a loop bound or a broken guard stays
+  high); folders named `reference`, `vendor`, `sample`, `fixture`, `mock`,
+  `example*` and similar join the benchmark/test/example cap.
+- The benchmark/test/example/vendored cap reads the path relative to the
+  project root (the nearest folder with a `.git`), so the same repository is
+  graded the same from the repository or from a folder above it, and folders
+  above the project never count. A folder scanned on its own is treated as
+  the game (see `docs/confidence.md`).
+- Handlers registered by a string are found without configuration:
+  `network:create(name, "RemoteFunction", "OnServerInvoke", fn)` or any call
+  with an `"OnServerEvent"`/`"OnServerInvoke"` string and a function (a
+  `Bindable*` class string excludes it). One scanned game went from 15 to 125
+  analysed handlers. A scan with many scripts that mention remotes but few
+  recognised handlers says so and points to `listeners`.
+- A value that passes through a decoder (`msgpack.decode`, `JSONDecode`,
+  `deserialize*`, `unpack*`, `buffer.read*`) stays client-controlled; own
+  decoders go under the new `decoders` setting.
+- RL003 (note, medium): `player:Kick()` without `return` followed by a write
+  of the rejected value.
+- RL004 (medium, or low for a table of handlers): a call to a member the
+  client picks by name, `Service[name](Service, ...)` or through a local; a
+  membership check of the name silences it, and the lookup that picks the
+  member is no membership check.
+- RL003 (note, low): a client item name looked up only in a global table by
+  an equip remote, with no ownership word anywhere in the handler.
+- False positives: a checker object built by a type library
+  (`local C = gt.build(spec)`, `C:assert(x)`, `:Check`, `:Validate`) validates
+  its argument; a loop over a server list that must match the client value
+  before the code goes on (`found = true` ... `if not found then return end`)
+  validates it.
+- Docs: README held-out row (the 41 findings are the pre-release build, the
+  released 0.7.0 gives 36), the cap no longer depends on the scan root.
 
 - RL004/RL005: a leaderstats value object kept in a local
   (`local s = player.leaderstats.Coins; s.Value = s.Value + n`) is a
