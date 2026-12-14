@@ -22,8 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 mod follow;
-pub(crate) use follow::ModuleInfo;
 use crate::modules::ModCtx;
+pub(crate) use follow::ModuleInfo;
 use follow::{EffectKind, Env, Found};
 
 /// Facts a guard leaf establishes (name, signature) and the positions it covers.
@@ -1683,9 +1683,28 @@ struct EntityUse {
 /// condition mentioning one of them next to the client value is taken as an
 /// ownership, turn or membership check.
 const OWNERSHIP_WORDS: &[&str] = &[
-    "owner", "own", "member", "turn", "team", "party", "host", "creator", "allowed", "permit",
-    "whitelist", "unlocked", "inventory", "purchased", "equipped", "friend", "invited", "joined",
-    "participant", "authorized", "access", "player",
+    "owner",
+    "own",
+    "member",
+    "turn",
+    "team",
+    "party",
+    "host",
+    "creator",
+    "allowed",
+    "permit",
+    "whitelist",
+    "unlocked",
+    "inventory",
+    "purchased",
+    "equipped",
+    "friend",
+    "invited",
+    "joined",
+    "participant",
+    "authorized",
+    "access",
+    "player",
 ];
 
 /// Names of fields that store what the player has equipped.
@@ -2591,9 +2610,13 @@ impl<'c> HandlerAnalysis<'c> {
                 }
             }
             // `player.Data.Equipped.Value = itemName`.
-            let root = text.split(['.', '[', ':']).next().unwrap_or_default().to_string();
-            let own = self.sender.as_deref() == Some(root.as_str())
-                || self.sender_locals.contains(&root);
+            let root = text
+                .split(['.', '[', ':'])
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let own =
+                self.sender.as_deref() == Some(root.as_str()) || self.sender_locals.contains(&root);
             let field = last_segment(&text).to_ascii_lowercase();
             let field = if field == "value" {
                 let head = text.trim_end_matches(|c| c != '.').trim_end_matches('.');
@@ -2870,7 +2893,10 @@ impl<'c> HandlerAnalysis<'c> {
 
     /// The object an assignment target hangs off: `e.Field` of an entity
     /// local, or `T[id].Field`.
-    fn entity_of_target(&self, ve: &full_moon::ast::VarExpression) -> Option<((String, String), Option<String>)> {
+    fn entity_of_target(
+        &self,
+        ve: &full_moon::ast::VarExpression,
+    ) -> Option<((String, String), Option<String>)> {
         let Prefix::Name(t) = ve.prefix() else {
             return None;
         };
@@ -3714,12 +3740,13 @@ impl Visitor for HandlerAnalysis<'_> {
             }
             // `player:SetAttribute("EquippedSkin", skin)`.
             if call.method.as_deref() == Some("SetAttribute")
-                && call
-                    .root
-                    .as_ref()
-                    .is_some_and(|r| self.sender.as_ref() == Some(r) || self.sender_locals.contains(r))
+                && call.root.as_ref().is_some_and(|r| {
+                    self.sender.as_ref() == Some(r) || self.sender_locals.contains(r)
+                })
                 && let Some(name) = args.first().and_then(|a| string_literal(a))
-                && EQUIP_WORDS.iter().any(|w| name.to_ascii_lowercase().contains(w))
+                && EQUIP_WORDS
+                    .iter()
+                    .any(|w| name.to_ascii_lowercase().contains(w))
                 && let Some(value) = args.get(1)
             {
                 for (n, _) in self.flows_of(value) {
@@ -3745,6 +3772,12 @@ impl Visitor for HandlerAnalysis<'_> {
                     }
                 }
                 _ => {}
+            }
+            // A call that receives the sender together with the client's
+            // object (`validateTag(player, humanoid, rayResult)`) is read as
+            // an ownership check by the entity detection.
+            if !void && args.len() >= 2 {
+                self.cond_refs.push((call.pos, referenced_names(call.args)));
             }
             let arg_params = self.params_in(call.args);
             let direct_args: Vec<String> = args.iter().filter_map(|e| self.param_of(e)).collect();
@@ -4797,7 +4830,6 @@ fn lint_parsed(
     // ByteNet `listen`, Blink/Zap `On`, BridgeNet2 `ReferenceBridge`) only
     // count in a file without client evidence.
     let names: HashSet<&str> = ast.nodes().tokens().filter_map(ident).collect();
-    let report_mentions_remotes;
     let client_evidence = [
         "LocalPlayer",
         "FireServer",
@@ -4807,7 +4839,7 @@ fn lint_parsed(
     ]
     .iter()
     .any(|n| names.contains(n));
-    report_mentions_remotes = [
+    let report_mentions_remotes = [
         "RemoteEvent",
         "RemoteFunction",
         "UnreliableRemoteEvent",
@@ -4883,12 +4915,23 @@ fn lint_parsed(
             _ => (&env, None),
         };
         let before = findings.len();
-        analyze_handler(site, body, wrap, cfg, path, &file_facts, henv, &mut findings);
+        analyze_handler(
+            site,
+            body,
+            wrap,
+            cfg,
+            path,
+            &file_facts,
+            henv,
+            &mut findings,
+        );
         if let Some(shown) = foreign {
             for f in &mut findings[before..] {
                 if f.rule_id != "RL005" {
-                    f.message
-                        .push_str(&format!(" (the handler body is in {shown}, line {})", f.line));
+                    f.message.push_str(&format!(
+                        " (the handler body is in {shown}, line {})",
+                        f.line
+                    ));
                 }
                 f.line = site.pos.0;
                 f.column = site.pos.1;
@@ -5607,7 +5650,13 @@ fn analyze_handler(
             cond: *cond,
             level: *level,
         };
-        let msg = sink_message(&ap.root, "", &origin(&ap.root), &hit, Some(&ap.effect.chain));
+        let msg = sink_message(
+            &ap.root,
+            "",
+            &origin(&ap.root),
+            &hit,
+            Some(&ap.effect.chain),
+        );
         let conf = sink_confidence(&hit, ap.via_field, true, std::iter::empty::<&Facts>());
         report_sink(&mut found, &ap.root, &hit, msg, conf);
     }
@@ -5790,7 +5839,14 @@ fn analyze_handler(
                     Confidence::Medium,
                 )
             };
-            let mut fd = make_finding("RL003", msg, path, u.pos, Some(u.key.clone()), remote.clone());
+            let mut fd = make_finding(
+                "RL003",
+                msg,
+                path,
+                u.pos,
+                Some(u.key.clone()),
+                remote.clone(),
+            );
             fd.confidence = conf;
             found.push(fd);
         }
@@ -5803,19 +5859,28 @@ fn analyze_handler(
         let (rule, msg) = match &ap.effect.kind {
             EffectKind::Mutation(what) => (
                 "RL003",
-                format!("client-supplied Instance `{p}` is modified ({what}) in {at} without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison with the sender)"),
+                format!(
+                    "client-supplied Instance `{p}` is modified ({what}) in {at} without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison with the sender)"
+                ),
             ),
             EffectKind::Hostile(what) => (
                 "RL003",
-                format!("client-chosen target `{p}` is damaged ({what}) in {at} without a distance or hit check: an exploiter can hit any target anywhere"),
+                format!(
+                    "client-chosen target `{p}` is damaged ({what}) in {at} without a distance or hit check: an exploiter can hit any target anywhere"
+                ),
             ),
             EffectKind::PlayerAction(what) => (
                 "RL003",
-                format!("client-chosen Player `{p}` is the target of {what} in {at} without an admin or permission check: any player can do this to any other player"),
+                format!(
+                    "client-chosen Player `{p}` is the target of {what} in {at} without an admin or permission check: any player can do this to any other player"
+                ),
             ),
             EffectKind::Use(kind) => (
                 "RL001",
-                format!("argument `{p}` of the {label} handler for `{}` is {kind} in {at} without a type check (typeof/type/tonumber/assert/t/validator)", site.remote),
+                format!(
+                    "argument `{p}` of the {label} handler for `{}` is {kind} in {at} without a type check (typeof/type/tonumber/assert/t/validator)",
+                    site.remote
+                ),
             ),
             EffectKind::Sink { .. } => continue,
         };

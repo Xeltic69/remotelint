@@ -441,6 +441,8 @@ exact comment and says which line to paste it above.
 ```toml
 validators = ["Guard.number", "isValidItem"]   # count as full validation
 rate_limiters = ["RateLimiter.consume"]       # silence RL005
+sinks = ["removeMoney=decrease", "*.damage=always"]  # your own money/damage helpers (RL004)
+listeners = ["NetworkGuard.Listen"]           # your own handler registration wrappers
 exclude = ["**/Vendor/**"]                     # globs relative to the scanned root
 client_dirs = ["UI"]                           # extra client-only folder names
 include_client = false
@@ -715,13 +717,17 @@ Tests: unit tests, CLI tests, a SARIF schema test and golden vectors in
   only where it dominates the use (before it, in a block that still holds,
   rejecting in the right direction; see [docs/confidence.md](docs/confidence.md)).
   Conditions that can never both hold (`x ~= x and x == math.huge`) and
-  one-sided bounds are not reasoned about. RL004 follows local copies, arithmetic,
-  fields of client tables, loop variables and one level of same-file helper
-  functions; deeper call chains and other modules are not followed.
-* Validation done in another function is invisible; arguments that are only
-  forwarded to another module are therefore not reported (fewer false
-  positives, more misses). Damage or currency changed through custom helper
-  APIs (`stats:updateProperty("health", ...)`) is not seen as a sink.
+  one-sided bounds are not reasoned about. Client values are followed through local
+  copies, arithmetic, fields of client tables, loop variables, helper
+  functions of the file and of `require`d modules inside the scanned tree (up to
+  4 levels, cycle-safe), return values and methods of objects a lookup returned
+  ([docs/following.md](docs/following.md)).
+* Following stops at values stored in tables and read elsewhere, closures,
+  `pcall(fn, value)` / `task.spawn(fn, value)`, functions held in variables, and
+  modules outside the scan (assets, packages). A module name that matches more
+  than one script is not followed. Damage or currency changed through custom helper
+  APIs (`stats:updateProperty("health", ...)`) is a sink once it is listed under
+  `sinks` in `remotelint.toml`; a registration wrapper under `listeners`.
 * Varargs are only tracked through `local a, b = ...` and
   `local a, b = select(n, ...)` (literal `n`); `{...}` and `table.unpack` are not. Wrappers are not modelled: any wrapper
   is assumed to rate-limit, and a schema-like argument (table, call or

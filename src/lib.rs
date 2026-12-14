@@ -14,8 +14,8 @@
 //! ```
 
 pub mod analyze;
-pub mod modules;
 pub mod config;
+pub mod modules;
 pub mod output;
 pub mod place;
 pub mod rojo;

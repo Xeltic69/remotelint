@@ -16,6 +16,27 @@ Detection engine (0.8.0 line):
   Same-file helper functions are judged by what their body checks, not by
   their name; `assert(...)`, `else` exits, local copies, `rawget` and
   distances kept in locals are understood.
+- **Client values are followed across functions and modules.** A value
+  that reaches a helper is tracked into it (sinks, changes of client
+  Instances, damage, actions on a client Player, raw table keys and loop
+  bounds), up to 4 levels deep and cycle-safe, through return values
+  (`local total = priceOf(item, qty)`), into methods of objects a lookup
+  returned (`Rounds[id]:Play(move)`) and into functions of `require`d
+  modules inside the scanned tree (relative, service and string paths;
+  ambiguous names are not followed; modules are parsed lazily and once).
+  A handler whose body is in another module is analysed and reported at its
+  registration. Works for Rojo trees and place files. See `docs/following.md`.
+- **`sinks` and `listeners` in `remotelint.toml`.** `sinks = ["removeMoney=decrease",
+  "*.damage=always"]` makes your own money/damage helpers RL004 sinks (kinds
+  `bounded`, `decrease`, `always`); `listeners = ["NetworkGuard.Listen"]`
+  registers your own handler wrappers. A scan that finds remotes but 0
+  handlers now says how to register a wrapper (`stats.files_mentioning_remotes`
+  in JSON).
+- RL003: a client id that picks an object out of a server table and then
+  changes it with client data, with no ownership or turn condition, and a
+  client name stored as the sender's equipped item without an ownership
+  condition (note). Conservative: sender-keyed tables, sender-aware calls
+  and ownership words suppress it.
 - **Confidence levels** (`high`, `medium`, `low`) on every finding, shown in
   text, JSON (`confidence`), SARIF (`properties.confidence`, `rank`) and the
   desktop app (column and filter). Only high-confidence definite shapes stay

@@ -79,3 +79,13 @@ R.EquipSkin.OnServerEvent:Connect(function(player, skin)
 	if not owned or not owned[skin] then return end
 	player:SetAttribute("EquippedSkin", skin)
 end)
+
+R.Tag.OnServerEvent:Connect(function(player, entityId, text)
+	if Cooldown.active(player) then return end
+	if typeof(entityId) ~= "string" or typeof(text) ~= "string" then return end
+	local e = Entities[entityId]
+	if not e then return end
+	local allowed = canTag(player, text, e)
+	if not allowed then return end
+	e.Tag = text
+end)

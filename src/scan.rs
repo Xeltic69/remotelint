@@ -1,8 +1,8 @@
 //! Recursive file discovery for Rojo-style layouts and place/model files.
 
 use crate::analyze::{Finding, ParseFailure, ScriptRef, lint_source_in};
-use crate::modules::{ModCtx, ModuleIndex, script_path};
 use crate::config::Config;
+use crate::modules::{ModCtx, ModuleIndex, script_path};
 use crate::place::{self, PlaceScript, Role, is_place_file};
 use crate::rojo::{Context, RojoProject, find_project, locate, plain_display};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -343,7 +343,11 @@ fn lint_place(
         );
         let ctx = ModCtx {
             index: &index,
-            script: script.names.iter().map(|n| n.to_ascii_lowercase()).collect(),
+            script: script
+                .names
+                .iter()
+                .map(|n| n.to_ascii_lowercase())
+                .collect(),
         };
         match lint_source_in(&script.source, shown, cfg, Some(&ctx)) {
             Ok(r) => {

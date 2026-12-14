@@ -23,6 +23,13 @@ pub(super) const MAX_FOLLOW_DEPTH: usize = 4;
 /// Modules whose methods are searched for a method called on an object.
 const MAX_METHOD_SEARCH_MODULES: usize = 12;
 
+/// Function summaries by (function key, parameter shift).
+type SummaryCache = HashMap<(String, usize), Option<Arc<Summary>>>;
+
+/// Parameters a returned expression flows from (name, via a field) and the
+/// checks that travel with it.
+pub(super) type RetFlows = (Vec<(String, bool)>, Vec<Chk>);
+
 /// Functions of one script (the linted file, or a module found through
 /// `require`) and what is needed to look further.
 pub(crate) struct ModuleInfo {
@@ -36,7 +43,7 @@ pub(crate) struct ModuleInfo {
     pub(super) shown: String,
     /// Summaries by function (key, index), shared by every file that follows
     /// into this module.
-    summaries: Mutex<HashMap<(String, usize), Option<Arc<Summary>>>>,
+    summaries: Mutex<SummaryCache>,
 }
 
 type SummaryKey = (usize, String, usize);
@@ -223,7 +230,11 @@ impl Found {
     }
 
     pub(super) fn id(&self) -> SummaryKey {
-        (Arc::as_ptr(&self.owner) as usize, self.key.clone(), self.idx)
+        (
+            Arc::as_ptr(&self.owner) as usize,
+            self.key.clone(),
+            self.idx,
+        )
     }
 }
 
@@ -583,7 +594,8 @@ impl<'a> Env<'a> {
         for hit in &h.sinks {
             for (p, names) in h.roots(&hit.name) {
                 let Some(param) = index_of(&p) else { continue };
-                let via_field = hit.via_field || names.iter().any(|n| h.alias_via_field.contains(n));
+                let via_field =
+                    hit.via_field || names.iter().any(|n| h.alias_via_field.contains(n));
                 let facts: Vec<(&Facts, Pos)> =
                     path_facts(&h, &names).map(|f| (f, hit.pos)).collect();
                 if !effect_fires(
@@ -661,7 +673,8 @@ impl<'a> Env<'a> {
                 .direct_uses
                 .iter()
                 .find(|(at, kind)| {
-                    HIGH_IMPACT_USES.contains(kind) && !(f.at(Chk::Typed, *at) || f.at(Chk::Owned, *at))
+                    HIGH_IMPACT_USES.contains(kind)
+                        && !(f.at(Chk::Typed, *at) || f.at(Chk::Owned, *at))
                 })
                 .copied()
             {
@@ -700,7 +713,10 @@ impl<'a> Env<'a> {
                 for (p, names) in h.roots(n) {
                     let Some(i) = index_of(&p) else { continue };
                     any = true;
-                    from.push((i, *field || names.iter().any(|x| h.alias_via_field.contains(x))));
+                    from.push((
+                        i,
+                        *field || names.iter().any(|x| h.alias_via_field.contains(x)),
+                    ));
                     checks.retain(|c| path_facts(&h, &names).any(|f| f.at(*c, *pos)));
                 }
             }
@@ -845,7 +861,7 @@ impl HandlerAnalysis<'_> {
     /// The parameters (as flows) and carried checks of the value returned by
     /// the call `e`, when it is a call to a function that returns (part of)
     /// its argument.
-    pub(super) fn ret_flows(&self, e: &Expression) -> Option<(Vec<(String, bool)>, Vec<Chk>)> {
+    pub(super) fn ret_flows(&self, e: &Expression) -> Option<RetFlows> {
         let env = self.env?;
         let Expression::FunctionCall(fc) = strip(e) else {
             return None;

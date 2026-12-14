@@ -15,6 +15,12 @@ The text report ends every line with `(high confidence)`, the JSON report has a
 (high 90, medium 60, low 25), and the desktop app shows a Confidence column and
 a "Confidence: low+ / medium+ / high+" filter.
 
+Findings that come through a call are never `high` unless the shape is definite
+whatever the checks are (damage, a currency gain): a helper, a module or a
+return value in between makes a `medium`. Client-chosen entities (a client id
+that picks a server object that is then changed) are `medium`; a client name
+stored as the equipped item is `low`. See [following.md](following.md).
+
 ## Choosing what you see
 
 ```toml

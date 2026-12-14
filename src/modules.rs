@@ -189,7 +189,11 @@ impl ModuleIndex {
         {
             let mut want: Vec<String> = from[..base].to_vec();
             want.extend(names.iter().cloned());
-            if let Some(id) = candidates.iter().copied().find(|i| self.entries[*i].path == want) {
+            if let Some(id) = candidates
+                .iter()
+                .copied()
+                .find(|i| self.entries[*i].path == want)
+            {
                 return Some(id);
             }
         }
@@ -345,7 +349,10 @@ mod tests {
         let got = i.resolve(&from, "replicatedstorage.shared.util").unwrap();
         assert_eq!(i.path(got), path("ReplicatedStorage/Shared/Util"));
         // Two `Util` modules: `Util` alone is ambiguous when equally far.
-        let got = i.resolve(&from, "replicatedstorage:waitforchild(\"shared\"):waitforchild(\"util\")");
+        let got = i.resolve(
+            &from,
+            "replicatedstorage:waitforchild(\"shared\"):waitforchild(\"util\")",
+        );
         assert!(got.is_some());
         // Unknown module.
         assert!(i.resolve(&from, "script.parent.missing").is_none());
@@ -355,7 +362,10 @@ mod tests {
     fn ambiguous_names_resolve_to_nothing() {
         let i = idx(&["A/Util", "B/Util", "C/Main"]);
         assert!(i.resolve(&path("C/Main"), "script.parent.util").is_none());
-        assert!(i.resolve(&path("C/Main"), "serverscriptservice.util").is_none());
+        assert!(
+            i.resolve(&path("C/Main"), "serverscriptservice.util")
+                .is_none()
+        );
     }
 
     #[test]

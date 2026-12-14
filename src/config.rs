@@ -151,7 +151,9 @@ impl Config {
 
     /// True if `callee` registers a server handler (a configured `listeners` entry).
     pub fn is_listener(&self, callee: &str) -> bool {
-        self.listeners.iter().any(|n| matches_pattern(n.trim(), callee))
+        self.listeners
+            .iter()
+            .any(|n| matches_pattern(n.trim(), callee))
     }
 
     /// True if `callee` (e.g. `Guard.number`, `isValid`) matches a configured validator.
@@ -309,7 +311,10 @@ listeners = ["NetworkGuard.Listen", "listen"]
         )
         .unwrap();
         assert_eq!(cfg.custom_sink("removeMoney"), Some(SinkKind::Decrease));
-        assert_eq!(cfg.custom_sink("Shop.removeMoney"), Some(SinkKind::Decrease));
+        assert_eq!(
+            cfg.custom_sink("Shop.removeMoney"),
+            Some(SinkKind::Decrease)
+        );
         assert_eq!(cfg.custom_sink("combat:damage"), Some(SinkKind::Always));
         assert_eq!(cfg.custom_sink("damage"), None);
         assert_eq!(cfg.custom_sink("Economy.add"), Some(SinkKind::Bounded));
