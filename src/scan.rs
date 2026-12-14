@@ -1,6 +1,7 @@
 //! Recursive file discovery for Rojo-style layouts and place/model files.
 
-use crate::analyze::{FileReport, Finding, ParseFailure, ScriptRef, lint_source};
+use crate::analyze::{Finding, ParseFailure, ScriptRef, lint_source_in};
+use crate::modules::{ModCtx, ModuleIndex, script_path};
 use crate::config::Config;
 use crate::place::{self, PlaceScript, Role, is_place_file};
 use crate::rojo::{Context, RojoProject, find_project, locate, plain_display};
@@ -55,6 +56,8 @@ pub struct Report {
     /// Place/model files found in a directory that uses a Rojo project and
     /// therefore not scanned (usually a `rojo build` output of the same code).
     pub place_files_skipped: usize,
+    /// Scripts that mention remotes (`RemoteEvent`, `FireClient`, ...).
+    pub files_mentioning_remotes: usize,
 }
 
 fn is_luau(path: &Path) -> bool {
@@ -312,6 +315,13 @@ fn lint_place(
     };
     report.place_files += 1;
     let excludes = build_excludes(cfg);
+    // Modules a script can `require` live in the same file.
+    let index = ModuleIndex::from_scripts(
+        scripts
+            .iter()
+            .filter(|s| place::classify(s, cfg) != Role::Vendor)
+            .map(|s| (s.names.clone(), s.source.clone())),
+    );
     for script in scripts {
         let instance = script.instance_path();
         if excludes.is_match(script.exclude_path()) {
@@ -331,10 +341,15 @@ fn lint_place(
             &crate::output::located(shown, Some(&instance)),
             report,
         );
-        match lint_source(&script.source, shown, cfg) {
+        let ctx = ModCtx {
+            index: &index,
+            script: script.names.iter().map(|n| n.to_ascii_lowercase()).collect(),
+        };
+        match lint_source_in(&script.source, shown, cfg, Some(&ctx)) {
             Ok(r) => {
                 report.handlers += r.handlers;
                 report.unresolved_handlers += r.unresolved_handlers;
+                report.files_mentioning_remotes += usize::from(r.mentions_remotes);
                 let lines: Vec<&str> = script.source.lines().collect();
                 let mut seen: std::collections::HashMap<(String, u64), usize> =
                     std::collections::HashMap::new();
@@ -486,6 +501,8 @@ pub fn lint_roots_with_progress(
     let total = planned.iter().map(|(_, files)| files.len()).sum();
     let mut done = 0;
     for (base, files) in planned {
+        // The scripts `require` can reach: the files of this root.
+        let index = ModuleIndex::from_files(&base, &files);
         for file in files {
             let shown = display_path(&base, &file);
             let step = ScanProgress {
@@ -514,15 +531,16 @@ pub fn lint_roots_with_progress(
             };
             report.files_scanned += 1;
             suppression_warnings(&source, &shown, &mut report);
-            match lint_source(&source, &shown, cfg) {
-                Ok(FileReport {
-                    findings,
-                    handlers,
-                    unresolved_handlers,
-                }) => {
-                    report.findings.extend(findings);
-                    report.handlers += handlers;
-                    report.unresolved_handlers += unresolved_handlers;
+            let ctx = ModCtx {
+                index: &index,
+                script: script_path(&base, &file),
+            };
+            match lint_source_in(&source, &shown, cfg, Some(&ctx)) {
+                Ok(r) => {
+                    report.files_mentioning_remotes += usize::from(r.mentions_remotes);
+                    report.findings.extend(r.findings);
+                    report.handlers += r.handlers;
+                    report.unresolved_handlers += r.unresolved_handlers;
                 }
                 Err(e) => report.parse_failures.push(e),
             }

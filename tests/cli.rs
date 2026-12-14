@@ -541,3 +541,95 @@ fn malformed_suppression_is_reported() {
     assert!(stderr.contains("unknown rule `RL05`"), "{stderr}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `sinks` and `listeners` in remotelint.toml: a client value that reaches a
+/// game's own money or damage helper is reported, and a handler registered
+/// through the game's own wrapper is found.
+#[test]
+fn custom_sinks_and_listeners() {
+    let dir = std::env::temp_dir().join(format!("rl-custom-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Shop.server.luau");
+    std::fs::write(
+        &file,
+        r#"local R = game.ReplicatedStorage.Remotes
+NetworkGuard.Listen(R.Pay, function(player, cost)
+	if Cooldown.active(player) then return end
+	if typeof(cost) ~= "number" or cost ~= cost then return end
+	removeMoney(player, cost)
+end)
+NetworkGuard.Listen(R.PayChecked, function(player, cost)
+	if Cooldown.active(player) then return end
+	if typeof(cost) ~= "number" or cost ~= cost then return end
+	if cost < 1 or cost > 500 then return end
+	removeMoney(player, cost)
+end)
+R.Hit.OnServerEvent:Connect(function(player, amount)
+	if Cooldown.active(player) then return end
+	if typeof(amount) ~= "number" or amount ~= amount then return end
+	if amount > 10 then return end
+	Combat:damage(player, amount)
+end)
+"#,
+    )
+    .unwrap();
+    let run = |config: &str| {
+        let cfg = dir.join("remotelint.toml");
+        std::fs::write(&cfg, config).unwrap();
+        let out = bin()
+            .args(["--format", "json", "--fail-on", "never", "--config"])
+            .arg(&cfg)
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let lines = |v: &serde_json::Value| -> Vec<u64> {
+        v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["rule_id"] == "RL004")
+            .map(|f| f["line"].as_u64().unwrap())
+            .collect()
+    };
+    // Nothing configured: the wrapper is unknown and the helpers are plain calls.
+    let plain = run("");
+    assert_eq!(plain["stats"]["handlers"], 1);
+    assert!(lines(&plain).is_empty(), "{plain}");
+    // Configured: `removeMoney` needs a lower bound; any client value to `damage` is wrong.
+    let cfg = run(
+        "sinks = [\"removeMoney=decrease\", \"*.damage=always\"]\nlisteners = [\"NetworkGuard.Listen\"]\n",
+    );
+    assert_eq!(cfg["stats"]["handlers"], 3);
+    assert_eq!(lines(&cfg), vec![5, 17]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Remotes without a recognised handler: the report says how to register
+/// a wrapper.
+#[test]
+fn zero_handlers_hint_names_the_listeners_setting() {
+    let dir = std::env::temp_dir().join(format!("rl-hint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Net.server.luau");
+    std::fs::write(
+        &file,
+        "local R = Instance.new(\"RemoteEvent\")\nGuard.on(R, function(player, x)\n\tplayer.leaderstats.Coins.Value += x\nend)\nR:FireAllClients(1)\n",
+    )
+    .unwrap();
+    let out = bin().arg(&file).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("`listeners`"), "{stdout}");
+    // Registered: the hint goes away and the handler is analysed.
+    let cfg = dir.join("remotelint.toml");
+    std::fs::write(&cfg, "listeners = [\"Guard.on\"]\n").unwrap();
+    let out = bin().arg("--config").arg(&cfg).arg(&file).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("`listeners`"), "{stdout}");
+    assert!(stdout.contains("RL004"), "{stdout}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

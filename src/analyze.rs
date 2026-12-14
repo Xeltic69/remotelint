@@ -6,7 +6,7 @@
 //! same-file helper functions are judged by what their bodies check. Every
 //! finding carries a confidence (see docs/confidence.md).
 
-use crate::config::{Config, RuleSetting, last_segment};
+use crate::config::{Config, RuleSetting, SinkKind, last_segment};
 use crate::rules::{Confidence, Level, find_rule};
 use full_moon::LuaVersion;
 use full_moon::ast::{
@@ -19,6 +19,12 @@ use full_moon::tokenizer::{TokenReference, TokenType};
 use full_moon::visitors::{Visit, Visitor};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+mod follow;
+pub(crate) use follow::ModuleInfo;
+use crate::modules::ModCtx;
+use follow::{EffectKind, Env, Found};
 
 /// Facts a guard leaf establishes (name, signature) and the positions it covers.
 type LeafSigs = (BTreeSet<(String, Sig)>, Vec<Pos>);
@@ -69,6 +75,10 @@ pub struct FileReport {
     pub handlers: usize,
     /// Handlers found but not analysable (e.g. wrapped in a call).
     pub unresolved_handlers: usize,
+    /// The file mentions remotes (`RemoteEvent`, `FireClient`, ...): used to
+    /// hint at a missing `listeners` entry when no handler was found.
+    #[serde(skip)]
+    pub mentions_remotes: bool,
 }
 
 /// Parse error for one file.
@@ -769,9 +779,49 @@ struct Discovery {
     /// Display names of chained library objects, keyed like
     /// `Bindings::set_chained`: `Warp.Server()` → `Warp.Server("Buy")`.
     chained_names: HashMap<String, String>,
+    /// `listeners` of the config: calls that register a server handler.
+    listeners: Vec<String>,
 }
 
 impl Discovery {
+    /// A call to a configured listener (`NetworkGuard.Listen(remote, fn)`,
+    /// `net:on("Buy", fn)`): the handler is the last argument that is a
+    /// function or a name, the remote the first argument (or the callee).
+    fn custom_listener(&mut self, callee: &str, args: &[&Expression], pos: Pos) {
+        if !self
+            .listeners
+            .iter()
+            .any(|n| crate::config::matches_pattern(n.trim(), callee))
+        {
+            return;
+        }
+        let Some(at) = args.iter().rposition(|a| {
+            matches!(
+                strip(a),
+                Expression::Function(_) | Expression::Var(_) | Expression::FunctionCall(_)
+            )
+        }) else {
+            return;
+        };
+        let remote = if at > 0 {
+            match string_literal(args[0]) {
+                Some(n) => format!("{callee}({n:?})"),
+                None => compact(args[0]),
+            }
+        } else {
+            callee.to_string()
+        };
+        let target = Discovery::target_from_expr(args[at]);
+        if !matches!(target, HandlerTarget::Unresolvable) {
+            self.handlers.push(HandlerSite::new(
+                remote,
+                HandlerKind::Library("custom listener"),
+                pos,
+                target,
+            ));
+        }
+    }
+
     fn target_from_expr(e: &Expression) -> HandlerTarget {
         match strip(e) {
             Expression::Function(f) => HandlerTarget::Body(Box::new(f.body().clone())),
@@ -1080,6 +1130,7 @@ impl Visitor for Discovery {
                         self.invoke_client.push((pos_of(s), path.clone()));
                     }
                     let callee = format!("{path}:{m}");
+                    self.custom_listener(&callee, &arg_exprs(mc.args()), pos_of(fc));
                     path.push(':');
                     path.push_str(&m);
                     path.push_str("()");
@@ -1105,6 +1156,7 @@ impl Visitor for Discovery {
                         ));
                     }
                     self.library_call(&callee, &args, pos_of(fc));
+                    self.custom_listener(&callee, &args, pos_of(fc));
                     path.push_str("()");
                     self.chain_call(&callee, &args, path.clone());
                 }
@@ -1471,6 +1523,9 @@ enum SinkCond {
     /// The credit side of a transfer (the same client value was debited from
     /// another counter first): needs a lower and an upper bound.
     IfTransfer,
+    /// A configured sink (`sinks` in remotelint.toml): needs a lower and an
+    /// upper bound, or a lookup in a server table.
+    IfBounds,
 }
 
 struct SinkHit {
@@ -1492,8 +1547,6 @@ struct HelperCall {
     pos: Pos,
     /// Tracked names flowing into each argument.
     args: Vec<Vec<(String, bool)>>,
-    /// Index of the argument that is the sender itself.
-    sender_arg: Option<usize>,
 }
 
 struct HandlerAnalysis<'c> {
@@ -1593,9 +1646,52 @@ struct HandlerAnalysis<'c> {
     dist_locals: HashMap<String, HashSet<String>>,
     /// Same-file functions, to look into validators (the file's own).
     functions: Option<&'c Functions>,
+    /// `local e = T[id]` / `local e = getEntity(id)`: a server object picked
+    /// by a client value: local -> (client argument, table or getter).
+    entity_locals: HashMap<String, (String, String)>,
+    /// Changes of such objects with client data, and client values stored as
+    /// the sender's equipped item (see [`EntityUse`]).
+    entity_uses: Vec<EntityUse>,
+    /// Names in every condition: (where, names).
+    cond_refs: Vec<(Pos, HashSet<String>)>,
+    /// Functions of this script and of the modules it requires, for
+    /// following calls and return values.
+    env: Option<&'c Env<'c>>,
+    /// `return` statements of the analysed function (not of closures in it):
+    /// where, and the tracked names flowing into the value.
+    returns: Vec<(Pos, Vec<(String, bool)>)>,
+    /// Nesting of function bodies being visited.
+    fn_depth: usize,
     /// Nesting of helper analyses (a helper's helpers are not followed).
     depth: u8,
 }
+
+/// A server object chosen by a client value that is changed with client
+/// data, or a client value stored as the sender's equipped item.
+struct EntityUse {
+    /// The client argument that picks the object / is equipped.
+    key: String,
+    /// The local holding the object, if any.
+    local: Option<String>,
+    pos: Pos,
+    what: String,
+    /// `true`: an equip of an item the sender may not own (low confidence).
+    equip: bool,
+}
+
+/// Words in an identifier that say what the sender owns or may do: a
+/// condition mentioning one of them next to the client value is taken as an
+/// ownership, turn or membership check.
+const OWNERSHIP_WORDS: &[&str] = &[
+    "owner", "own", "member", "turn", "team", "party", "host", "creator", "allowed", "permit",
+    "whitelist", "unlocked", "inventory", "purchased", "equipped", "friend", "invited", "joined",
+    "participant", "authorized", "access", "player",
+];
+
+/// Names of fields that store what the player has equipped.
+const EQUIP_WORDS: &[&str] = &[
+    "equipped", "equip", "loadout", "outfit", "skin", "cosmetic", "costume",
+];
 
 /// What the `if` around a condition leaf establishes.
 struct LeafCtx {
@@ -2066,6 +2162,12 @@ impl<'c> HandlerAnalysis<'c> {
             write_targets: HashSet::new(),
             dist_locals: HashMap::new(),
             functions: None,
+            entity_locals: HashMap::new(),
+            entity_uses: Vec::new(),
+            cond_refs: Vec::new(),
+            env: None,
+            returns: Vec::new(),
+            fn_depth: 0,
             depth: 0,
         }
     }
@@ -2345,6 +2447,12 @@ impl<'c> HandlerAnalysis<'c> {
                     for a in arg_exprs(call.args) {
                         self.flow_into(a, out);
                     }
+                } else if let Some((flows, checks)) = self.ret_flows(e)
+                    && checks.is_empty()
+                {
+                    // A function that returns (part of) its argument; one that
+                    // checks it first is followed through `local x = f(a)`.
+                    out.extend(flows);
                 }
             }
             _ => {}
@@ -2470,6 +2578,43 @@ impl<'c> HandlerAnalysis<'c> {
     ) {
         let pos = pos_of(var);
         let mut state_target = false;
+        if let (Var::Expression(ve), Some(rhs)) = (var, rhs) {
+            let text = compact(var);
+            // `e.Position = data.Position` on an object picked by a client id.
+            if let Some((src, local)) = self.entity_of_target(ve) {
+                let payload = self
+                    .flows_of(rhs)
+                    .into_iter()
+                    .any(|(n, _)| self.canon(&n) != self.canon(&src.0));
+                if payload && !self.names_sender(&referenced_names(rhs)) {
+                    self.entity_use(src, local, pos, format!("assignment to `{text}`"));
+                }
+            }
+            // `player.Data.Equipped.Value = itemName`.
+            let root = text.split(['.', '[', ':']).next().unwrap_or_default().to_string();
+            let own = self.sender.as_deref() == Some(root.as_str())
+                || self.sender_locals.contains(&root);
+            let field = last_segment(&text).to_ascii_lowercase();
+            let field = if field == "value" {
+                let head = text.trim_end_matches(|c| c != '.').trim_end_matches('.');
+                last_segment(head).to_ascii_lowercase()
+            } else {
+                field
+            };
+            if compound_op.is_none() && own && EQUIP_WORDS.iter().any(|w| field.contains(w)) {
+                for (n, _) in self.flows_of(rhs) {
+                    for (key, _) in self.roots(&n) {
+                        self.entity_uses.push(EntityUse {
+                            key,
+                            local: None,
+                            pos,
+                            what: format!("assignment to `{text}`"),
+                            equip: true,
+                        });
+                    }
+                }
+            }
+        }
         if let Var::Expression(ve) = var {
             let suffixes: Vec<&Suffix> = ve.suffixes().collect();
             // `p.X = ...`: change of a client value.
@@ -2646,6 +2791,136 @@ impl<'c> HandlerAnalysis<'c> {
         }
     }
 
+    /// Whether the sender (or a local made from it) is named.
+    fn names_sender(&self, names: &HashSet<String>) -> bool {
+        self.sender.as_ref().is_some_and(|s| names.contains(s))
+            || self.sender_locals.iter().any(|l| names.contains(l))
+    }
+
+    /// `T[id]` or `getX(id)` with a client argument as the key, in a table
+    /// that does not belong to the sender: the client argument and the table.
+    fn entity_source(&self, e: &Expression) -> Option<(String, String)> {
+        match strip(e) {
+            Expression::Var(Var::Expression(ve)) => {
+                let suffixes: Vec<&Suffix> = ve.suffixes().collect();
+                let Some(Suffix::Index(Index::Brackets { expression, .. })) = suffixes.last()
+                else {
+                    return None;
+                };
+                let key = self.param_of(expression)?;
+                let mut names = referenced_names(e);
+                names.remove(&key);
+                if self.names_sender(&names) || names.iter().any(|n| self.tracked(n)) {
+                    return None;
+                }
+                let text = compact(e);
+                Some((key, text[..text.rfind('[')?].to_string()))
+            }
+            Expression::FunctionCall(fc) => {
+                let chain = call_chain(fc);
+                let [call] = chain.as_slice() else {
+                    return None;
+                };
+                self.getter_key(call)
+            }
+            _ => None,
+        }
+    }
+
+    /// `getRound(id)`, `Rounds.get(id)`: a lookup function of the project
+    /// with a client argument first.
+    fn getter_key(&self, call: &CallInfo) -> Option<(String, String)> {
+        let last = last_segment(&call.callee).to_ascii_lowercase();
+        if pure_call(&call.callee)
+            || call.callee.contains(['(', '['])
+            || !["get", "find", "fetch", "lookup", "resolve"]
+                .iter()
+                .any(|w| last.starts_with(w))
+        {
+            return None;
+        }
+        let args = arg_exprs(call.args);
+        let key = self.param_of(args.first()?)?;
+        let names = referenced_names(call.args);
+        if self.names_sender(&names) || self.names_sender(&call.receiver_names) {
+            return None;
+        }
+        Some((key, call.callee.clone()))
+    }
+
+    /// `T[id]` as the receiver or prefix of a use: the client argument and
+    /// the table, when the table is not the sender's own.
+    fn bracket_entity(&self, text: &str) -> Option<(String, String)> {
+        let inner_end = text.strip_suffix(']')?;
+        let open = inner_end.rfind('[')?;
+        let (table, key) = (&inner_end[..open], &inner_end[open + 1..]);
+        if table.is_empty() || !self.tracked(key) {
+            return None;
+        }
+        let names: HashSet<String> = table
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if self.names_sender(&names) || names.iter().any(|n| self.tracked(n)) {
+            return None;
+        }
+        Some((key.to_string(), table.to_string()))
+    }
+
+    /// The object an assignment target hangs off: `e.Field` of an entity
+    /// local, or `T[id].Field`.
+    fn entity_of_target(&self, ve: &full_moon::ast::VarExpression) -> Option<((String, String), Option<String>)> {
+        let Prefix::Name(t) = ve.prefix() else {
+            return None;
+        };
+        let n = ident(t)?;
+        let suffixes: Vec<&Suffix> = ve.suffixes().collect();
+        if let Some(src) = self.entity_locals.get(n)
+            && matches!(suffixes.first(), Some(Suffix::Index(Index::Dot { .. })))
+        {
+            return Some((src.clone(), Some(n.to_string())));
+        }
+        if let Some(Suffix::Index(Index::Brackets { expression, .. })) = suffixes.first()
+            && suffixes.len() >= 2
+            && let Some(key) = self.param_of(expression)
+            && !self.tracked(n)
+            && !self.names_sender(&HashSet::from([n.to_string()]))
+        {
+            return Some(((key, n.to_string()), None));
+        }
+        None
+    }
+
+    /// A condition before `pos` that ties the client value `key` (or the
+    /// object picked with it) to the sender, or names an ownership word.
+    fn ownership_evidence(&self, key: &str, local: Option<&str>, pos: Pos) -> bool {
+        let f = &self.facts[&self.canon(key)];
+        if f.has(Chk::Owned) || f.has(Chk::Validated) {
+            return true;
+        }
+        self.cond_refs.iter().any(|(at, names)| {
+            *at < pos
+                && (names.contains(key) || local.is_some_and(|l| names.contains(l)))
+                && (self.names_sender(names)
+                    || names.iter().any(|n| {
+                        let l = n.to_ascii_lowercase();
+                        OWNERSHIP_WORDS.iter().any(|w| l.contains(w))
+                    }))
+        })
+    }
+
+    /// Record a change of an object picked by a client value.
+    fn entity_use(&mut self, src: (String, String), local: Option<String>, pos: Pos, what: String) {
+        self.entity_uses.push(EntityUse {
+            key: src.0,
+            local,
+            pos,
+            what: format!("{what}, an entry of `{}`", src.1),
+            equip: false,
+        });
+    }
+
     /// `local x = e` / `x = e` / loop variables: track aliases and derived
     /// locals of client values.
     fn bind_local(&mut self, n: &str, e: Option<&Expression>, via_field: bool) {
@@ -2666,12 +2941,21 @@ impl<'c> HandlerAnalysis<'c> {
                 self.copy_of.remove(n);
             }
         }
+        self.entity_locals.remove(n);
         let Some(e) = e else {
             self.aliases.remove(n);
             self.derived.remove(n);
             return;
         };
-        let flows = self.flows_of(e);
+        if let Some(src) = self.entity_source(e) {
+            self.entity_locals.insert(n.to_string(), src);
+        }
+        // `local n = clampQty(qty)`: the value of a function that returns its
+        // argument carries the checks the function made.
+        let (flows, ret_checks) = match self.ret_flows(e) {
+            Some((f, c)) if !c.is_empty() => (f, c),
+            _ => (self.flows_of(e), Vec::new()),
+        };
         if flows.is_empty() {
             self.aliases.remove(n);
             self.alias_via_field.remove(n);
@@ -2682,6 +2966,9 @@ impl<'c> HandlerAnalysis<'c> {
             self.aliases
                 .insert(n.to_string(), flows.into_iter().map(|(p, _)| p).collect());
             self.facts.entry(n.to_string()).or_default();
+            for c in ret_checks {
+                self.mark_all(n, c);
+            }
         }
         self.call_derived.remove(n);
         self.decrements.remove(n);
@@ -3387,9 +3674,66 @@ impl Visitor for HandlerAnalysis<'_> {
             }
         }
 
+        let mut getter_prev: Option<(String, (String, String))> = None;
         for call in call_chain(fc) {
             let last = last_segment(&call.callee).to_string();
             let args = arg_exprs(call.args);
+            // A server object picked by a client value and changed with
+            // client data (`Rounds[id]:Play(move)`, `getRound(id):Play(move)`).
+            if call.method.is_none() {
+                getter_prev = self
+                    .getter_key(&call)
+                    .map(|k| (format!("{}()", call.callee), k));
+            } else if let (Some(m), Some((recv, _))) =
+                (call.method.as_deref(), call.callee.rsplit_once(':'))
+            {
+                let src = self
+                    .entity_locals
+                    .get(recv)
+                    .map(|s| (s.clone(), Some(recv.to_string())))
+                    .or_else(|| {
+                        getter_prev
+                            .as_ref()
+                            .filter(|(p, _)| p == recv)
+                            .map(|(_, k)| (k.clone(), None))
+                    })
+                    .or_else(|| self.bracket_entity(recv).map(|k| (k, None)));
+                if let Some((src, local)) = src
+                    && !follow::builtin_method(m)
+                {
+                    let arg_names = referenced_names(call.args);
+                    let payload = args
+                        .iter()
+                        .flat_map(|a| self.flows_of(a))
+                        .any(|(n, _)| self.canon(&n) != self.canon(&src.0));
+                    if payload && !self.names_sender(&arg_names) {
+                        self.entity_use(src, local, call.pos, format!("`:{m}()` with client data"));
+                    }
+                }
+                getter_prev = None;
+            }
+            // `player:SetAttribute("EquippedSkin", skin)`.
+            if call.method.as_deref() == Some("SetAttribute")
+                && call
+                    .root
+                    .as_ref()
+                    .is_some_and(|r| self.sender.as_ref() == Some(r) || self.sender_locals.contains(r))
+                && let Some(name) = args.first().and_then(|a| string_literal(a))
+                && EQUIP_WORDS.iter().any(|w| name.to_ascii_lowercase().contains(w))
+                && let Some(value) = args.get(1)
+            {
+                for (n, _) in self.flows_of(value) {
+                    for (root, _) in self.roots(&n) {
+                        self.entity_uses.push(EntityUse {
+                            key: root,
+                            local: None,
+                            pos: call.pos,
+                            what: format!("`:SetAttribute(\"{name}\", ...)` on the sender"),
+                            equip: true,
+                        });
+                    }
+                }
+            }
             // Checks inside `print(...)`, an `assert` message or a broken
             // guard do not count.
             let void = within(call.pos, &self.void_ranges);
@@ -3408,6 +3752,8 @@ impl Visitor for HandlerAnalysis<'_> {
                 && let Some(first) = args.first()
             {
                 self.cond_ranges.push(range_of(*first));
+                self.cond_refs
+                    .push((pos_of(*first), referenced_names(*first)));
                 let end = self.block_ends.last().copied().unwrap_or(ALL.1);
                 self.register_guard(first, true, end);
             }
@@ -3575,8 +3921,19 @@ impl Visitor for HandlerAnalysis<'_> {
             if method == "FireAllClients" && !flows.is_empty() {
                 self.mark_costly("relay to all clients", call.pos, false);
             }
+            let custom = self.cfg.custom_sink(&call.callee);
+            if custom.is_some() {
+                self.mark_costly(&format!("{}()", call.callee), call.pos, false);
+            }
             for hit in flows.iter().cloned() {
-                if method == "TakeDamage" {
+                if let Some(kind) = custom {
+                    let (cond, level) = match kind {
+                        SinkKind::Always => (SinkCond::Always, Some(Level::Error)),
+                        SinkKind::Decrease => (SinkCond::IfNoLowerBound, None),
+                        SinkKind::Bounded => (SinkCond::IfBounds, None),
+                    };
+                    self.sink(hit, &format!("`{}()`", call.callee), call.pos, cond, level);
+                } else if method == "TakeDamage" {
                     self.sink(
                         hit,
                         "`:TakeDamage()`",
@@ -3651,19 +4008,19 @@ impl Visitor for HandlerAnalysis<'_> {
                     }
                 }
             }
-            // Calls that may be same-file helpers (followed for RL004).
-            if !pure_call(&call.callee) && !call.callee.contains(['(', '[']) {
+            // Calls that may be helpers of this script or of a required
+            // module (followed, see `follow`). A method called on an object
+            // (`Rounds[id]:MakeMove(m)`) is looked up by its name.
+            if !pure_call(&call.callee)
+                && (!call.callee.contains(['(', '[']) || call.method.is_some())
+            {
                 let per_arg: Vec<Vec<(String, bool)>> =
                     args.iter().map(|a| self.flows_of(a)).collect();
-                let sender_arg = args
-                    .iter()
-                    .position(|a| as_name(a).is_some_and(|n| self.sender.as_deref() == Some(n)));
                 if per_arg.iter().any(|a| !a.is_empty()) {
                     self.helper_calls.push(HelperCall {
                         callee: call.callee.clone(),
                         pos: call.pos,
                         args: per_arg,
-                        sender_arg,
                     });
                 }
             }
@@ -3982,7 +4339,23 @@ impl Visitor for HandlerAnalysis<'_> {
         }
     }
 
+    fn visit_function_body(&mut self, _: &FunctionBody) {
+        self.fn_depth += 1;
+    }
+
+    fn visit_function_body_end(&mut self, _: &FunctionBody) {
+        self.fn_depth -= 1;
+    }
+
     fn visit_return(&mut self, r: &full_moon::ast::Return) {
+        if self.fn_depth == 1 {
+            for e in r.returns() {
+                let flows = self.flows_of(e);
+                if !flows.is_empty() {
+                    self.returns.push((pos_of(e), flows));
+                }
+            }
+        }
         // A helper's `return v >= m` is a check that holds when true.
         if self.depth > 0 {
             for e in r.returns() {
@@ -3993,9 +4366,13 @@ impl Visitor for HandlerAnalysis<'_> {
 
     fn visit_if(&mut self, node: &If) {
         self.cond_ranges.push(range_of(node.condition()));
+        self.cond_refs
+            .push((pos_of(node.condition()), referenced_names(node.condition())));
         if let Some(ei) = node.else_if() {
             for e in ei {
                 self.cond_ranges.push(range_of(e.condition()));
+                self.cond_refs
+                    .push((pos_of(e.condition()), referenced_names(e.condition())));
             }
         }
         self.guard_if(node);
@@ -4315,6 +4692,17 @@ pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 /// analysis run on a helper thread with a large stack, so the caller's stack
 /// size does not matter. A leading UTF-8 byte order mark is ignored.
 pub fn lint_source(source: &str, path: &str, cfg: &Config) -> Result<FileReport, ParseFailure> {
+    lint_source_in(source, path, cfg, None)
+}
+
+/// Like [`lint_source`], with the project the file belongs to: `require`
+/// calls to scripts in the index are followed (see [`crate::modules`]).
+pub fn lint_source_in(
+    source: &str,
+    path: &str,
+    cfg: &Config,
+    mods: Option<&ModCtx<'_>>,
+) -> Result<FileReport, ParseFailure> {
     let fail = |message: String| ParseFailure {
         path: path.to_string(),
         instance: None,
@@ -4335,7 +4723,7 @@ pub fn lint_source(source: &str, path: &str, cfg: &Config) -> Result<FileReport,
         std::thread::Builder::new()
             .name(ANALYSIS_THREAD_NAME.to_string())
             .stack_size(ANALYSIS_STACK_SIZE)
-            .spawn_scoped(scope, || lint_parsed(source, path, cfg))
+            .spawn_scoped(scope, || lint_parsed(source, path, cfg, mods))
             .map(|handle| handle.join())
     });
     match joined {
@@ -4345,11 +4733,16 @@ pub fn lint_source(source: &str, path: &str, cfg: &Config) -> Result<FileReport,
             panic_text(payload.as_ref())
         ))),
         // No thread available: analyse on the caller's stack.
-        Err(_) => lint_parsed(source, path, cfg),
+        Err(_) => lint_parsed(source, path, cfg, mods),
     }
 }
 
-fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, ParseFailure> {
+fn lint_parsed(
+    source: &str,
+    path: &str,
+    cfg: &Config,
+    mods: Option<&ModCtx<'_>>,
+) -> Result<FileReport, ParseFailure> {
     let result = full_moon::parse_fallible(source, LuaVersion::luau());
     if let Some(err) = result.errors().first() {
         return Err(ParseFailure {
@@ -4371,6 +4764,7 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
     let mut disc = Discovery {
         bindings,
         wrappers,
+        listeners: cfg.listeners.clone(),
         ..Discovery::default()
     };
     ast.nodes().visit(&mut disc);
@@ -4403,12 +4797,24 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
     // ByteNet `listen`, Blink/Zap `On`, BridgeNet2 `ReferenceBridge`) only
     // count in a file without client evidence.
     let names: HashSet<&str> = ast.nodes().tokens().filter_map(ident).collect();
+    let report_mentions_remotes;
     let client_evidence = [
         "LocalPlayer",
         "FireServer",
         "InvokeServer",
         "OnClientEvent",
         "OnClientInvoke",
+    ]
+    .iter()
+    .any(|n| names.contains(n));
+    report_mentions_remotes = [
+        "RemoteEvent",
+        "RemoteFunction",
+        "UnreliableRemoteEvent",
+        "OnServerEvent",
+        "OnServerInvoke",
+        "FireClient",
+        "FireAllClients",
     ]
     .iter()
     .any(|n| names.contains(n));
@@ -4421,7 +4827,10 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
         }
     }
 
-    let mut report = FileReport::default();
+    let mut report = FileReport {
+        mentions_remotes: report_mentions_remotes,
+        ..FileReport::default()
+    };
     let mut findings = Vec::new();
     let file_facts = FileFacts {
         resets: reset_names(ast.nodes()),
@@ -4429,18 +4838,26 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
         studio_only: studio_only_ranges(ast.nodes()),
     };
 
+    let scope = Arc::new(ModuleInfo::new(
+        std::mem::take(&mut disc.functions),
+        follow::requires_of(&disc.bindings),
+        mods.map(|m| m.script.clone()).unwrap_or_default(),
+        path.to_string(),
+    ));
+    let env = Env::new(cfg, scope.clone(), mods.map(|m| m.index));
     for site in &disc.handlers {
         // A test remote registered only in Studio is not live.
         if within(site.pos, &file_facts.studio_only) {
             continue;
         }
         let mut wrap = Wrap::default();
-        let Some(body) = resolve_target(&disc, &site.target, site.pos.0, &mut wrap) else {
+        let Some(resolved) = resolve_target(&env, &site.target, site.pos.0, &mut wrap) else {
             if site.player_hint.is_none() {
                 report.unresolved_handlers += 1;
             }
             continue;
         };
+        let body = resolved.body();
         if let Some(i) = site.player_hint {
             let name = body
                 .parameters()
@@ -4455,16 +4872,28 @@ fn lint_parsed(source: &str, path: &str, cfg: &Config) -> Result<FileReport, Par
             }
         }
         report.handlers += 1;
-        analyze_handler(
-            site,
-            body,
-            wrap,
-            cfg,
-            path,
-            &file_facts,
-            &disc.functions,
-            &mut findings,
-        );
+        // A handler defined in another module is analysed in that module's
+        // scope; its findings are reported at the registration.
+        let module_env;
+        let (henv, foreign) = match &resolved {
+            Resolved::There(f) if !Arc::ptr_eq(&f.owner, &scope) => {
+                module_env = env.child(f.owner.clone());
+                (&module_env, Some(f.owner.shown.clone()))
+            }
+            _ => (&env, None),
+        };
+        let before = findings.len();
+        analyze_handler(site, body, wrap, cfg, path, &file_facts, henv, &mut findings);
+        if let Some(shown) = foreign {
+            for f in &mut findings[before..] {
+                if f.rule_id != "RL005" {
+                    f.message
+                        .push_str(&format!(" (the handler body is in {shown}, line {})", f.line));
+                }
+                f.line = site.pos.0;
+                f.column = site.pos.1;
+            }
+        }
     }
 
     for (pos, path_text) in &disc.invoke_client {
@@ -4518,29 +4947,50 @@ struct Wrap {
     has_schema: bool,
 }
 
+/// A handler body, in this file or in a module it requires.
+enum Resolved<'d> {
+    Here(&'d FunctionBody),
+    There(Found),
+}
+
+impl Resolved<'_> {
+    fn body(&self) -> &FunctionBody {
+        match self {
+            Resolved::Here(b) => b,
+            Resolved::There(f) => f.body(),
+        }
+    }
+}
+
 fn resolve_target<'d>(
-    disc: &'d Discovery,
+    env: &'d Env,
     target: &'d HandlerTarget,
     line: usize,
     wrap: &mut Wrap,
-) -> Option<&'d FunctionBody> {
+) -> Option<Resolved<'d>> {
     match target {
-        HandlerTarget::Body(b) => Some(b.as_ref()),
-        HandlerTarget::Named(n) => disc.functions.get(n).and_then(|cands| {
-            cands
-                .iter()
-                .rev()
-                .find(|(l, _)| *l <= line)
-                .or_else(|| cands.first())
-                .map(|(_, b)| b)
-        }),
+        HandlerTarget::Body(b) => Some(Resolved::Here(b.as_ref())),
+        HandlerTarget::Named(n) => env
+            .scope
+            .functions
+            .get(n)
+            .and_then(|cands| {
+                cands
+                    .iter()
+                    .rev()
+                    .find(|(l, _)| *l <= line)
+                    .or_else(|| cands.first())
+                    .map(|(_, b)| Resolved::Here(b))
+            })
+            // `Handlers.buy` of a required module.
+            .or_else(|| env.resolve(n).map(Resolved::There)),
         HandlerTarget::Wrapped {
             candidates,
             has_schema,
         } => {
             let body = candidates
                 .iter()
-                .find_map(|c| resolve_target(disc, c, line, wrap))?;
+                .find_map(|c| resolve_target(env, c, line, wrap))?;
             wrap.wrapped = true;
             wrap.has_schema |= *has_schema;
             Some(body)
@@ -4718,7 +5168,7 @@ impl Visitor for VarargLocals {
 }
 
 /// Function declarations of a file by name: (line, body).
-type Functions = HashMap<String, Vec<(usize, FunctionBody)>>;
+pub(crate) type Functions = HashMap<String, Vec<(usize, FunctionBody)>>;
 
 /// A same-file function called as `callee`: `give(...)` -> `local function
 /// give`, `Shop:Add(...)` -> `function Shop:Add`, and `self:Add(...)` /
@@ -4763,7 +5213,7 @@ fn sink_fires<'a>(cond: SinkCond, facts: impl Iterator<Item = (&'a Facts, Pos)> 
             .clone()
             .any(|(f, at)| f.at(Chk::Bounded, at) || f.at(Chk::Owned, at)),
         SinkCond::IfNoLowerBound => !facts.clone().any(|(f, at)| f.at(Chk::Lower, at)),
-        SinkCond::IfTransfer => {
+        SinkCond::IfTransfer | SinkCond::IfBounds => {
             !facts.clone().any(|(f, at)| f.at(Chk::Bounded, at))
                 || !facts.clone().any(|(f, at)| f.at(Chk::Lower, at))
         }
@@ -4797,7 +5247,7 @@ fn sink_confidence<'a>(
             .clone()
             .any(|f| f.has(Chk::Bounded) || f.has(Chk::Owned)),
         SinkCond::IfNoLowerBound => facts.clone().any(|f| f.has(Chk::Lower)),
-        SinkCond::IfTransfer => facts
+        SinkCond::IfTransfer | SinkCond::IfBounds => facts
             .clone()
             .any(|f| f.has(Chk::Lower) || f.has(Chk::Bounded)),
     };
@@ -4820,9 +5270,6 @@ fn sink_message(
     } else {
         format!(" (through `{via}`)")
     };
-    let place = helper
-        .map(|h| format!(" in `{h}()`, called by the handler,"))
-        .unwrap_or_default();
     let tail = match hit.cond {
         SinkCond::Always => "; the server should decide this value",
         SinkCond::IfNoLowerBound => {
@@ -4831,8 +5278,17 @@ fn sink_message(
         SinkCond::IfTransfer => {
             " without both a lower and an upper bound (a transfer of a client amount: a negative amount takes from the receiver)"
         }
+        SinkCond::IfBounds => {
+            " without both a lower and an upper bound or a lookup in a server table (a sink from `sinks` in remotelint.toml)"
+        }
         _ => " without a bounds or membership check",
     };
+    let place = helper
+        .map(|h| {
+            let comma = if tail.starts_with(';') { "" } else { "," };
+            format!(" in `{h}`, called by the handler{comma}")
+        })
+        .unwrap_or_default();
     format!(
         "client-controlled argument `{param}`{origin}{through} reaches {}{place}{tail}",
         hit.sink
@@ -4854,9 +5310,10 @@ fn analyze_handler(
     cfg: &Config,
     path: &str,
     file: &FileFacts,
-    functions: &Functions,
+    env: &Env,
     out: &mut Vec<Finding>,
 ) {
+    let functions = &env.scope.functions;
     // The sending Player is injected by the engine or library: the first
     // parameter after `skip_params` (`self`), or the second for libraries that
     // pass `(data, player)` (ByteNet), whose only client value comes first.
@@ -4941,6 +5398,7 @@ fn analyze_handler(
 
     let mut ha = HandlerAnalysis::new(cfg, sender, params);
     ha.functions = Some(functions);
+    ha.env = Some(env);
     // Vararg arguments come into scope at their `local x = ...` declaration.
     ha.dead.extend(vararg_params.iter().cloned());
     ha.vararg_params = vararg_params;
@@ -5132,88 +5590,29 @@ fn analyze_handler(
         }
     }
 
-    // One level of same-file helpers that receive client values.
-    for call in &ha.helper_calls {
-        let Some(hb) = resolve_helper(functions, &call.callee) else {
+    // Calls to helpers (of this script or of required modules) that receive
+    // client values: what the helper does with them, minus what the checks
+    // before the call cover.
+    ha.admin_words(body.block());
+    let applied = env.compose(&ha);
+    for ap in &applied {
+        let EffectKind::Sink { sink, cond, level } = &ap.effect.kind else {
             continue;
         };
-        if hb.start_position() == body.start_position() {
-            continue;
-        }
-        let hp: Vec<Option<String>> = hb
-            .parameters()
-            .iter()
-            .map(|p| match p {
-                Parameter::Name(t) => ident(t).map(str::to_string),
-                _ => None,
-            })
-            .collect();
-        let h_sender = call.sender_arg.and_then(|i| hp.get(i).cloned().flatten());
-        let mut h_params = Vec::new();
-        let mut sources: HashMap<String, &Vec<(String, bool)>> = HashMap::new();
-        for (i, flows) in call.args.iter().enumerate() {
-            if let Some(Some(n)) = hp.get(i)
-                && !flows.is_empty()
-                && h_sender.as_deref() != Some(n.as_str())
-            {
-                h_params.push(n.clone());
-                sources.insert(n.clone(), flows);
-            }
-        }
-        if h_params.is_empty() {
-            continue;
-        }
-        let mut h = HandlerAnalysis::new(cfg, h_sender, h_params);
-        hb.visit(&mut h);
-        let helper_name = last_segment(&call.callee).to_string();
-        for hit in &h.sinks {
-            for (hp_name, h_names) in h.roots(&hit.name) {
-                let h_facts: Vec<(&Facts, Pos)> =
-                    path_facts(&h, &h_names).map(|f| (f, hit.pos)).collect();
-                let h_field =
-                    hit.via_field || h_names.iter().any(|n| h.alias_via_field.contains(n));
-                for (src, src_field) in sources[&hp_name] {
-                    for (p, names) in ha.roots(src) {
-                        let facts: Vec<(&Facts, Pos)> = path_facts(&ha, &names)
-                            .map(|f| (f, call.pos))
-                            .chain(h_facts.iter().copied())
-                            .collect();
-                        let via_field = h_field
-                            || *src_field
-                            || names.iter().any(|n| ha.alias_via_field.contains(n));
-                        if via_field && facts.iter().any(|(f, _)| f.instance_evidence) {
-                            continue;
-                        }
-                        if !sink_fires(hit.cond, facts.iter().copied()) {
-                            continue;
-                        }
-                        let msg = sink_message(&p, "", &origin(&p), hit, Some(&helper_name));
-                        let conf =
-                            sink_confidence(hit, via_field, true, facts.iter().map(|(f, _)| *f));
-                        report_sink(&mut found, &p, hit, msg, conf);
-                    }
-                }
-            }
-        }
+        let hit = SinkHit {
+            name: String::new(),
+            via_field: ap.via_field,
+            sink: sink.clone(),
+            pos: ap.report_at(env),
+            cond: *cond,
+            level: *level,
+        };
+        let msg = sink_message(&ap.root, "", &origin(&ap.root), &hit, Some(&ap.effect.chain));
+        let conf = sink_confidence(&hit, ap.via_field, true, std::iter::empty::<&Facts>());
+        report_sink(&mut found, &ap.root, &hit, msg, conf);
     }
 
     let admin_anywhere = admin_evidence(body.block());
-    // Admin words outside conditions (`local isAdmin = ...`) count from there on.
-    {
-        let mut prev_is_access = false;
-        let toks: Vec<&TokenReference> = body.block().tokens().collect();
-        for t in toks {
-            if let Some(n) = ident(t)
-                && !prev_is_access
-                && admin_word(n)
-                && !within(pos_of(t), &ha.cond_ranges)
-            {
-                ha.admin.add((pos_of(t), ALL.1));
-            }
-            let text = t.token().to_string();
-            prev_is_access = text == "." || text == ":";
-        }
-    }
     for p in &ha.params {
         let f = &ha.facts[p];
         let hostile = f
@@ -5361,6 +5760,89 @@ fn analyze_handler(
             };
             found.push(fd);
         }
+    }
+    // A server object picked by a client id and changed with client data,
+    // or a client value stored as the equipped item, with no ownership,
+    // turn or membership check against the sender.
+    if !admin_anywhere {
+        let mut seen = HashSet::new();
+        for u in &ha.entity_uses {
+            if rl003_params.contains(&u.key)
+                || !seen.insert(u.key.clone())
+                || ha.ownership_evidence(&u.key, u.local.as_deref(), u.pos)
+            {
+                continue;
+            }
+            let (msg, conf) = if u.equip {
+                (
+                    format!(
+                        "client-chosen `{}` is stored as the sender's equipped item ({}) without an ownership or unlock check: any item can be equipped",
+                        u.key, u.what
+                    ),
+                    Confidence::Low,
+                )
+            } else {
+                (
+                    format!(
+                        "client-chosen `{}` picks a server object that is changed with client data ({}) without an ownership, turn or membership check against the sender: any player can act on any entry",
+                        u.key, u.what
+                    ),
+                    Confidence::Medium,
+                )
+            };
+            let mut fd = make_finding("RL003", msg, path, u.pos, Some(u.key.clone()), remote.clone());
+            fd.confidence = conf;
+            found.push(fd);
+        }
+    }
+    // Effects of called helpers on client Instances, Players and uses that
+    // need a type check (RL004 sinks were reported above).
+    for ap in &applied {
+        let p = &ap.root;
+        let at = format!("`{}`, called by the handler,", ap.effect.chain);
+        let (rule, msg) = match &ap.effect.kind {
+            EffectKind::Mutation(what) => (
+                "RL003",
+                format!("client-supplied Instance `{p}` is modified ({what}) in {at} without an ownership check (IsDescendantOf, GetPlayerFromCharacter, owner comparison with the sender)"),
+            ),
+            EffectKind::Hostile(what) => (
+                "RL003",
+                format!("client-chosen target `{p}` is damaged ({what}) in {at} without a distance or hit check: an exploiter can hit any target anywhere"),
+            ),
+            EffectKind::PlayerAction(what) => (
+                "RL003",
+                format!("client-chosen Player `{p}` is the target of {what} in {at} without an admin or permission check: any player can do this to any other player"),
+            ),
+            EffectKind::Use(kind) => (
+                "RL001",
+                format!("argument `{p}` of the {label} handler for `{}` is {kind} in {at} without a type check (typeof/type/tonumber/assert/t/validator)", site.remote),
+            ),
+            EffectKind::Sink { .. } => continue,
+        };
+        let duplicate = if rule == "RL003" {
+            rl003_params.contains(p)
+        } else {
+            rl003_params.contains(p)
+                || found
+                    .iter()
+                    .any(|f| f.rule_id == rule && f.param.as_deref() == Some(p.as_str()))
+        };
+        if duplicate {
+            continue;
+        }
+        if rule == "RL003" {
+            rl003_params.insert(p.clone());
+        }
+        let mut fd = make_finding(
+            rule,
+            msg,
+            path,
+            ap.report_at(env),
+            Some(p.clone()),
+            remote.clone(),
+        );
+        fd.confidence = Confidence::Medium;
+        found.push(fd);
     }
     // RL004 already reports the argument on that line.
     let rl004: HashSet<(Option<String>, usize)> = found

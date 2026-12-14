@@ -14,6 +14,7 @@
 //! ```
 
 pub mod analyze;
+pub mod modules;
 pub mod config;
 pub mod output;
 pub mod place;
@@ -23,7 +24,7 @@ pub mod scan;
 pub mod subprocess;
 pub mod suppress;
 
-pub use analyze::{FileReport, Finding, ParseFailure, lint_source};
+pub use analyze::{FileReport, Finding, ParseFailure, lint_source, lint_source_in};
 pub use config::Config;
 pub use rules::{Level, RULES, Rule};
 pub use scan::{

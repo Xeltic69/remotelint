@@ -151,6 +151,16 @@ const INIT_CONFIG: &str = r#"# remotelint.toml: settings for remotelint (https:/
 # silences RL005 for that handler.
 # rate_limiters = ["RateLimiter.consume", "checkCooldown"]
 
+# Your own helpers that change money, health or other state. A client value
+# that reaches one is reported (RL004) unless it is checked first. Add `=decrease`
+# for a charge (needs a check that rejects values <= 0) or `=always` for damage
+# or a grant (any client value is wrong). `*` matches any text.
+# sinks = ["removeMoney=decrease", "addMoney", "*.damage=always"]
+
+# Your own functions that register a server handler (a networking wrapper):
+# `NetworkGuard.Listen(remote, function(player, ...) end)`.
+# listeners = ["NetworkGuard.Listen"]
+
 # Globs (relative to the scanned folder) to skip.
 # exclude = ["**/Vendor/**", "**/*.spec.luau"]
 

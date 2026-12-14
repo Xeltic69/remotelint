@@ -220,6 +220,14 @@ fn text(report: &Report, st: &Styles) -> String {
             "{}No OnServerEvent/OnServerInvoke handlers were found. Scan the folder or place file with your server scripts; client folders and LocalScripts are skipped (--include-client).{}\n",
             st.dim, st.reset
         ));
+        if report.files_mentioning_remotes > 0 {
+            s.push_str(&format!(
+                "{}Hint: {} mention remotes, but no handler was recognised. If your game registers handlers through its own wrapper (for example `Net.listen(name, fn)`), list it under `listeners` in remotelint.toml (`remotelint --init` writes one).{}\n",
+                st.dim,
+                count(report.files_mentioning_remotes, "script"),
+                st.reset
+            ));
+        }
     }
     s
 }
@@ -247,6 +255,7 @@ pub fn to_json(report: &Report) -> Value {
             "unresolved_handlers": report.unresolved_handlers,
             "place_files": report.place_files,
             "place_files_skipped": report.place_files_skipped,
+            "files_mentioning_remotes": report.files_mentioning_remotes,
         },
         "rojo_projects": report.rojo_projects,
         "warnings": report.warnings,
